@@ -31,6 +31,9 @@ async fn readable_repo_ids_and_readers_of_repo() {
     let collab = user(&db, "u-collab", "collab").await;
     let orgowner = user(&db, "u-orgowner", "orgowner").await;
     let orgmember = user(&db, "u-orgmember", "orgmember").await;
+    let totp_member = user(&db, "u-totp-member", "totpmember").await;
+    let passkey_member = user(&db, "u-passkey-member", "passkeymember").await;
+    let unconfirmed_member = user(&db, "u-unconfirmed-member", "unconfirmedmember").await;
 
     let public_repo = db
         .insert_repository("r-pub", &owner.id, "user", "pubrepo", "public", "", "main")
@@ -53,6 +56,11 @@ async fn readable_repo_ids_and_readers_of_repo() {
     db.insert_org_member(&org.id, &orgmember.id, "member")
         .await
         .expect("org member");
+    for member in [&totp_member, &passkey_member, &unconfirmed_member] {
+        db.insert_org_member(&org.id, &member.id, "member")
+            .await
+            .expect("org member with two-factor credential");
+    }
     let org_repo = db
         .insert_repository("r-org", &org.id, "org", "orgrepo", "private", "", "main")
         .await
@@ -158,6 +166,42 @@ async fn readable_repo_ids_and_readers_of_repo() {
     db.update_organization_settings(&org.id, None, None, Some(true))
         .await
         .expect("require two-factor");
+    db.totp_upsert(&totp_member.id, "sealed-totp-secret")
+        .await
+        .expect("totp credential");
+    db.totp_confirm(&totp_member.id)
+        .await
+        .expect("confirm totp credential");
+    db.totp_upsert(&unconfirmed_member.id, "sealed-unconfirmed-secret")
+        .await
+        .expect("unconfirmed totp credential");
+    let credential_pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("credential db");
+    sqlx::query(
+        "INSERT INTO webauthn_credentials (id, user_id, credential_id, passkey_json) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind("passkey-credential")
+    .bind(&passkey_member.id)
+    .bind("credential-id")
+    .bind("{}")
+    .execute(&credential_pool)
+    .await
+    .expect("passkey credential");
+
+    for eligible in [&totp_member, &passkey_member] {
+        let set = db
+            .readable_repo_ids(&eligible.id, &ids)
+            .await
+            .expect("confirmed two-factor member readable");
+        assert!(has(&set, &org_repo.id));
+    }
+    let set = db
+        .readable_repo_ids(&unconfirmed_member.id, &ids)
+        .await
+        .expect("unconfirmed two-factor member readable");
+    assert!(!has(&set, &org_repo.id));
 
     let set = db
         .readable_repo_ids(&orgmember.id, &ids)
@@ -168,12 +212,22 @@ async fn readable_repo_ids_and_readers_of_repo() {
     let readers = db
         .readers_of_repo(
             &org_repo.id,
-            &[collab.id.clone(), orgowner.id.clone(), orgmember.id.clone()],
+            &[
+                collab.id.clone(),
+                orgowner.id.clone(),
+                orgmember.id.clone(),
+                totp_member.id.clone(),
+                passkey_member.id.clone(),
+                unconfirmed_member.id.clone(),
+            ],
         )
         .await
         .expect("readers after org lockout");
     assert!(readers.contains(&collab.id));
+    assert!(readers.contains(&totp_member.id));
+    assert!(readers.contains(&passkey_member.id));
     assert!(!readers.contains(&orgowner.id) && !readers.contains(&orgmember.id));
+    assert!(!readers.contains(&unconfirmed_member.id));
 
     // Empty inputs short-circuit.
     assert!(db
