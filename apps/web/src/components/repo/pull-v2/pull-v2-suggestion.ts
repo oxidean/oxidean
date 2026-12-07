@@ -63,6 +63,7 @@ export function commentBodySegments(body: string): SuggestionSegment[] {
   };
   while (i < lines.length) {
     const line = lines[i];
+    const openerIndex = i;
     let indent = 0;
     while (line[indent] === " ") indent++;
     const stripped = line.slice(indent);
@@ -83,8 +84,8 @@ export function commentBodySegments(body: string): SuggestionSegment[] {
       buf.push(stripIndent(lines[i], indent));
       i++;
     }
-    i++; // closer (or EOF)
-    pushMd(i - (buf.length + 1) - 1); // md before the opener line
+    if (i < lines.length) i++; // consume the closer; EOF already ends the body
+    pushMd(openerIndex);
     out.push({ kind: "suggestion", text: buf.join("\n"), index: index++ });
     mdStart = i;
   }
@@ -102,8 +103,9 @@ export function suggestionBlockCount(body: string): number {
  * not-outdated comment anchored on a RIGHT-side line/range carrying at
  * least one suggestion fence. The server re-validates everything.
  */
-export function suggestionAppliable(c: PullCommentPublic): boolean {
+export function suggestionAppliable(c: PullCommentPublic, currentHeadSha?: string | null): boolean {
   if (c.pending || c.outdated || c.line == null || !c.path) return false;
   if (c.side !== "RIGHT") return false;
+  if (!currentHeadSha || c.commit_sha !== currentHeadSha) return false;
   return suggestionBlockCount(c.body) > 0;
 }

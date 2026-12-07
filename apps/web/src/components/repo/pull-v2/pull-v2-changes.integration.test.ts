@@ -101,6 +101,7 @@ function comment(overrides: Record<string, unknown> = {}) {
     author_id: "u1",
     author_username: "ada",
     body: "note",
+    commit_sha: "abc123def",
     path: "src/main.rs",
     side: "RIGHT",
     line: 2,
@@ -426,6 +427,25 @@ describe("PullV2Changes suggestion blocks (COL-08)", () => {
         comments: [
           comment({ id: "sg-old", body: SUGGESTION_BODY, outdated: true }),
           comment({ id: "sg-pen", body: SUGGESTION_BODY, pending: true }),
+        ],
+      },
+    });
+    renderChanges();
+    await screen.findByTestId("pull-v2-line-comment");
+    expect(screen.queryByTestId("pull-v2-suggestion-commit-open")).toBeNull();
+    expect(screen.queryByTestId("pull-v2-suggestion-batch")).toBeNull();
+  });
+
+  it("hides apply controls when a comment is anchored to a different head commit", async () => {
+    commentsListMock.mockResolvedValue({
+      ok: true,
+      data: {
+        comments: [
+          comment({
+            id: "sg-stale-head",
+            body: SUGGESTION_BODY,
+            commit_sha: "older-head",
+          }),
         ],
       },
     });

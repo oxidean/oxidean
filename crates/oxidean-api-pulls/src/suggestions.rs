@@ -12,7 +12,7 @@ use oxidean_core::{
     ApplyPullSuggestionRequest, ApplyPullSuggestionResponse,
 };
 use oxidean_db::{PullCommentRow, PullRow, UserRow};
-use oxidean_git::{FileChange, TreeEntry, TreeEntryKind};
+use oxidean_git::{DiffResult, FileChange, FlatTreeEntry, TreeEntry, TreeEntryKind};
 
 use oxidean_api_core::auth::gate::require_verified;
 use oxidean_api_core::git::{bare_repo_path, branch_tip, web_flow::ensure_web_flow_key};
@@ -23,6 +23,13 @@ use oxidean_api_core::repo::{capability_env_label, meets, not_found, Capability}
 use oxidean_api_core::rpc::RpcCtx;
 
 use crate::update_branch::resolve_head;
+
+/// Maximum number of comments accepted by one `apply_batch` call.
+pub const MAX_BATCH_SUGGESTIONS: usize = 30;
+/// Maximum contents of a file that can be loaded for a suggestion rewrite.
+const MAX_SUGGESTION_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum bounded tree metadata output read to discover a target blob's size.
+const MAX_HEAD_TREE_METADATA_BYTES: usize = 8 * 1024 * 1024;
 
 fn suggestion_not_found() -> AppError {
     AppError::new(
@@ -44,6 +51,23 @@ fn validate_suggestion_target(entry: &TreeEntry) -> Result<(), AppError> {
     Ok(())
 }
 
+fn head_tree_entry(entries: Vec<FlatTreeEntry>, path: &str) -> Result<FlatTreeEntry, AppError> {
+    entries
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| suggestion_invalid("suggestion target path is absent from the head tree"))
+}
+
+fn validate_suggestion_blob_size(size: u64) -> Result<(), AppError> {
+    if size > MAX_SUGGESTION_FILE_BYTES {
+        return Err(suggestion_invalid(format!(
+            "suggestion target exceeds the {} MiB size limit",
+            MAX_SUGGESTION_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 fn suggestion_out_of_range() -> AppError {
     AppError::new(
         "pull.suggestion_out_of_range",
@@ -55,6 +79,20 @@ fn suggestion_overlap() -> AppError {
     AppError::new(
         "pull.suggestion_overlap",
         "suggestions in the same file must not overlap",
+    )
+}
+
+fn suggestion_noop(path: &str, line: i64) -> AppError {
+    AppError::new(
+        "pull.suggestion_noop",
+        format!("suggestion for {path}:{line} makes no change; remove it from the batch"),
+    )
+}
+
+fn suggestion_batch_too_large() -> AppError {
+    AppError::new(
+        "rpc.bad_input",
+        format!("comment_ids exceeds the limit of {MAX_BATCH_SUGGESTIONS}"),
     )
 }
 
@@ -122,6 +160,32 @@ pub fn suggestion_blocks(body: &str) -> Vec<SuggestionBlock> {
     out
 }
 
+/// Parse the inclusive new-side line range from a unified-diff hunk header.
+fn new_hunk_range(header: &str) -> Option<(i64, i64)> {
+    let fields = header.strip_prefix("@@ ")?.split_once(" @@")?.0;
+    let new_range = fields.split_whitespace().nth(1)?.strip_prefix('+')?;
+    let (start, count) = match new_range.split_once(',') {
+        Some((start, count)) => (start.parse::<i64>().ok()?, count.parse::<i64>().ok()?),
+        None => (new_range.parse::<i64>().ok()?, 1),
+    };
+    if start < 1 || count < 1 {
+        return None;
+    }
+    let end = start.checked_add(count.checked_sub(1)?)?;
+    Some((start, end))
+}
+
+/// True only when the entire RIGHT-side anchor is contained by one diff hunk.
+fn anchor_in_diff_hunks(patch: &str, start_line: i64, end_line: i64) -> bool {
+    if start_line < 1 || end_line < start_line {
+        return false;
+    }
+    patch
+        .lines()
+        .filter_map(new_hunk_range)
+        .any(|(start, end)| start_line >= start && end_line <= end)
+}
+
 /// Leading fence marker on a trimmed line: ` ``` `/` ~~~ ` runs of length ≥3.
 /// Returns `(fence_char, run_length)`.
 fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
@@ -160,6 +224,7 @@ fn strip_indent(line: &str, indent: usize) -> &str {
 }
 
 /// The anchor + replacement extracted from one comment row.
+#[derive(Clone)]
 struct ResolvedSuggestion {
     path: String,
     /// 1-based first line of the replaced range.
@@ -298,6 +363,11 @@ async fn gate(
         return Err(not_found());
     }
     let head_bare = bare_repo_path(&ctx.repos_dir, &head_slug, &head_repo.name)?;
+    let base_bare = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    )?;
     let head_tip = branch_tip(ctx.git.as_ref(), &head_bare, &pull.head_ref)
         .await?
         .ok_or_else(|| AppError::new("pull.head_unavailable", "head branch is unavailable"))?;
@@ -314,6 +384,7 @@ async fn gate(
             head_slug,
             head_cap,
             head_bare,
+            base_bare,
             head_tip,
         },
     ))
@@ -326,7 +397,48 @@ struct ApplyContextParts {
     head_slug: String,
     head_cap: Option<Capability>,
     head_bare: std::path::PathBuf,
+    base_bare: std::path::PathBuf,
     head_tip: String,
+}
+
+/// Reject comments whose complete RIGHT-side range is not represented by a
+/// hunk in the pull request diff at the current head tip. Any failed or
+/// truncated diff read fails closed.
+async fn current_pull_diff(
+    ctx: &RpcCtx,
+    pull: &PullRow,
+    parts: &ApplyContextParts,
+) -> Result<DiffResult, AppError> {
+    let diff = ctx
+        .git
+        .diff(&parts.base_bare, &pull.base_sha, &parts.head_tip)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "could not verify suggestion against pull diff");
+            suggestion_invalid("could not verify suggestion anchor against the pull request diff")
+        })?;
+    if diff.truncated {
+        return Err(suggestion_invalid(
+            "pull request diff was truncated; suggestion anchor cannot be verified",
+        ));
+    }
+    Ok(diff)
+}
+
+fn validate_diff_anchor(
+    diff: &DiffResult,
+    suggestion: &ResolvedSuggestion,
+) -> Result<(), AppError> {
+    let valid = diff.files.iter().any(|file| {
+        file.path == suggestion.path
+            && anchor_in_diff_hunks(&file.patch, suggestion.start_line, suggestion.end_line)
+    });
+    if !valid {
+        return Err(suggestion_invalid(
+            "suggestion anchor is outside the current pull request diff",
+        ));
+    }
+    Ok(())
 }
 
 /// Read the UTF-8 file text at the head tip.
@@ -335,14 +447,26 @@ async fn head_file_text(
     parts: &ApplyContextParts,
     path: &str,
 ) -> Result<String, AppError> {
-    if let Some(entry) = ctx
+    let entries = ctx
         .git
-        .ls_tree_entry(&parts.head_bare, &parts.head_tip, path)
+        .tree_flat(
+            &parts.head_bare,
+            &parts.head_tip,
+            MAX_HEAD_TREE_METADATA_BYTES,
+        )
         .await
-        .map_err(file_git_err)?
-    {
-        validate_suggestion_target(&entry)?;
-    }
+        .map_err(|error| {
+            tracing::warn!(%error, "could not inspect head tree for suggestion target");
+            suggestion_invalid("could not safely inspect the head tree for this suggestion")
+        })?;
+    let entry = head_tree_entry(entries, path)?;
+    validate_suggestion_target(&TreeEntry {
+        mode: entry.mode,
+        kind: entry.kind,
+        oid: entry.oid,
+        name: path.to_string(),
+    })?;
+    validate_suggestion_blob_size(entry.size)?;
     let bytes = ctx
         .git
         .cat_blob(&parts.head_bare, &parts.head_tip, path)
@@ -560,6 +684,8 @@ pub async fn apply(
     if new_content == content {
         return Err(suggestion_invalid("suggestion makes no change"));
     }
+    let diff = current_pull_diff(ctx, &pull, &parts).await?;
+    validate_diff_anchor(&diff, &suggestion)?;
     let base_message = req
         .message
         .as_deref()
@@ -602,6 +728,9 @@ pub async fn apply_batch(
     if req.comment_ids.is_empty() {
         return Err(AppError::new("rpc.bad_input", "comment_ids is empty"));
     }
+    if req.comment_ids.len() > MAX_BATCH_SUGGESTIONS {
+        return Err(suggestion_batch_too_large());
+    }
     let (pull, parts) = gate(ctx, &req.owner, &req.name, req.number).await?;
 
     // Resolve + group per path. Descending application order inside a file
@@ -623,7 +752,8 @@ pub async fn apply_batch(
     }
     let mut changes = Vec::with_capacity(by_path.len());
     let mut applied = 0;
-    for (path, mut group) in by_path {
+    for (path, group) in &by_path {
+        let mut group = group.clone();
         // Reject overlapping ranges in the same file — GitHub refuses the
         // batch rather than guessing intent.
         group.sort_by_key(|s| s.start_line);
@@ -636,21 +766,26 @@ pub async fn apply_batch(
         let mut next = content.clone();
         for s in group.iter().rev() {
             let updated = splice_lines(&next, s.start_line, s.end_line, &s.suggestion)?;
-            if updated != next {
-                applied += 1;
-                authors.push(s.author_id.clone());
+            if updated == next {
+                return Err(suggestion_noop(&path, s.start_line));
             }
+            applied += 1;
+            authors.push(s.author_id.clone());
             next = updated;
         }
         if next != content {
             changes.push(FileChange::Upsert {
-                path,
+                path: path.clone(),
                 content: next.into_bytes(),
             });
         }
     }
     if changes.is_empty() {
         return Err(suggestion_invalid("suggestions make no change"));
+    }
+    let diff = current_pull_diff(ctx, &pull, &parts).await?;
+    for suggestion in by_path.values().flatten() {
+        validate_diff_anchor(&diff, suggestion)?;
     }
     let applied = applied as i64;
     let base_message = req
@@ -740,6 +875,46 @@ mod tests {
         let blocks = suggestion_blocks(body);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].body, "a ``` b");
+    }
+
+    #[test]
+    fn diff_anchor_must_fit_entirely_inside_one_new_side_hunk() {
+        let patch =
+            "@@ -2,4 +2,4 @@ heading\n context\n-old\n+new\n context\n@@ -20 +20 @@\n-old\n+new\n";
+        assert!(super::anchor_in_diff_hunks(patch, 2, 5));
+        assert!(super::anchor_in_diff_hunks(patch, 20, 20));
+        assert!(!super::anchor_in_diff_hunks(patch, 1, 2));
+        assert!(!super::anchor_in_diff_hunks(patch, 4, 20));
+        assert!(!super::anchor_in_diff_hunks("@@ -1,0 +0,0 @@", 1, 1));
+    }
+
+    #[test]
+    fn batch_limit_is_thirty_comment_ids() {
+        assert!(super::suggestion_batch_too_large().message.contains("30"));
+        assert_eq!(super::MAX_BATCH_SUGGESTIONS, 30);
+    }
+
+    #[test]
+    fn missing_head_tree_entry_has_a_domain_error() {
+        let error = super::head_tree_entry(Vec::new(), "missing.txt").unwrap_err();
+        assert_eq!(error.code, "pull.suggestion_invalid");
+        assert!(error.message.contains("absent from the head tree"));
+    }
+
+    #[test]
+    fn target_blob_size_is_checked_before_blob_contents_are_loaded() {
+        assert!(super::validate_suggestion_blob_size(super::MAX_SUGGESTION_FILE_BYTES).is_ok());
+        let error =
+            super::validate_suggestion_blob_size(super::MAX_SUGGESTION_FILE_BYTES + 1).unwrap_err();
+        assert_eq!(error.code, "pull.suggestion_invalid");
+        assert!(error.message.contains("8 MiB size limit"));
+    }
+
+    #[test]
+    fn no_op_batch_error_identifies_the_unapplied_anchor() {
+        let error = super::suggestion_noop("src/main.rs", 8);
+        assert_eq!(error.code, "pull.suggestion_noop");
+        assert!(error.message.contains("src/main.rs:8"));
     }
 
     #[test]

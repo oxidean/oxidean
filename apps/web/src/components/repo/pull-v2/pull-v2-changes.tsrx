@@ -44,6 +44,7 @@ import {
 import { PullV2DiffFile } from "./pull-v2-diff-file";
 import { PullV2FileTree } from "./pull-v2-file-tree";
 import { PullV2ReviewBar } from "./pull-v2-review-bar";
+import { suggestionAppliable } from "./pull-v2-suggestion";
 
 type PullV2ChangesProps = {
   owner: string;
@@ -235,6 +236,11 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
   const allComments: PullCommentPublic[] = commentsQ.data?.comments ?? [];
   const pendingComments = useMemo(() => allComments.filter((c) => c.pending), [allComments]);
   const submittedComments = useMemo(() => allComments.filter((c) => !c.pending), [allComments]);
+  const currentBatchIds = batchIds.filter((id) =>
+    submittedComments.some(
+      (comment) => comment.id === id && suggestionAppliable(comment, props.headSha),
+    ),
+  );
 
   // Any scoped view (sha / range / since-with-review) drops viewed marks.
   const scopedView = scope.kind !== "none" && !noPriorReview;
@@ -455,7 +461,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
   }
 
   async function applyBatch(): Promise<boolean> {
-    if (applyBusy || batchIds.length === 0) return false;
+    if (applyBusy || currentBatchIds.length === 0) return false;
     setApplyBusy(true);
     setApplyError(null);
     try {
@@ -463,7 +469,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
         owner: props.owner,
         name: props.repoName,
         number: props.number,
-        commentIds: batchIds,
+        commentIds: currentBatchIds,
         message: batchMessage.trim() || null,
       });
       if (!res.ok) {
@@ -960,14 +966,14 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
           </DropdownMenu>
         </div>
 
-        @if (batchIds.length > 0) {
+        @if (currentBatchIds.length > 0) {
           <div
             className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2"
             data-testid="pull-v2-suggestion-batch-strip"
           >
             <span className="text-[13px] text-foreground">
               {
-                `${batchIds.length} suggestion${batchIds.length === 1 ? "" : "s"} added to batch` as string
+                `${currentBatchIds.length} suggestion${currentBatchIds.length === 1 ? "" : "s"} added to batch` as string
               }
             </span>
             <div className="ml-auto flex items-center gap-1.5">
@@ -1099,7 +1105,8 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
                       canApplySuggestions={
                         props.canApplySuggestions ?? props.canWrite ?? false
                       }
-                      suggestionBatch={batchIds}
+                      headSha={props.headSha}
+                      suggestionBatch={currentBatchIds}
                       applyBusy={applyBusy}
                       applyError={applyError}
                       onApplySuggestion={applySuggestion}

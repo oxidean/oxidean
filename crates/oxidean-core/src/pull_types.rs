@@ -430,6 +430,7 @@ pub struct ApplyPullSuggestionBatchRequest {
     pub owner: String,
     pub name: String,
     pub number: i64,
+    /// Comment IDs to apply (maximum 30).
     #[serde(rename = "commentIds", alias = "comment_ids")]
     pub comment_ids: Vec<String>,
     /// Commit message; defaults to "Apply suggestions from code review".

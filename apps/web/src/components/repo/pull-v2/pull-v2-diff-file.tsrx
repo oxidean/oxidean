@@ -341,6 +341,7 @@ function CommentNote(props: {
   canInteract: boolean;
   canWrite: boolean;
   canApplySuggestions: boolean;
+  headSha?: string;
   /** newNo → head-side line text, for the `-` half of the suggested diff. */
   rightLines: Map<number, string>;
   inBatch: boolean;
@@ -355,7 +356,7 @@ function CommentNote(props: {
 }) @{
   const c = props.comment;
   const rangeLabel = commentRangeLabel(c);
-  const appliable = suggestionAppliable(c) && props.canApplySuggestions;
+  const appliable = suggestionAppliable(c, props.headSha) && props.canApplySuggestions;
   // The suggested-diff `-` rows: the comment's anchored RIGHT lines as they
   // appear in this diff. `null` when the rendered hunks no longer cover the
   // anchor (outdated comment, scoped view) — the `+` half still renders.
@@ -466,6 +467,7 @@ function RowNotes(props: {
   /** Write+ — hides the pending-draft "Add review comment" path. */
   canWrite: boolean;
   canApplySuggestions: boolean;
+  headSha?: string;
   minimizeComments: boolean;
   rightLines: Map<number, string>;
   suggestionBatch: string[];
@@ -506,6 +508,7 @@ function RowNotes(props: {
           canInteract={props.canInteract}
           canWrite={props.canWrite}
           canApplySuggestions={props.canApplySuggestions}
+          headSha={props.headSha}
           rightLines={props.rightLines}
           inBatch={props.suggestionBatch.includes(c.id)}
           applyBusy={props.applyBusy}
@@ -542,6 +545,7 @@ export function PullV2DiffFile(props: {
   /** Write+ capability — pending review drafts are Write-gated (#263). */
   canWrite?: boolean;
   canApplySuggestions?: boolean;
+  headSha?: string;
   minimizeComments: boolean;
   /** Server-side pending drafts anchored to this file. */
   pending: PullCommentPublic[];
@@ -905,6 +909,7 @@ export function PullV2DiffFile(props: {
           minimizeComments={props.minimizeComments}
           rightLines={rightLines}
           canApplySuggestions={props.canApplySuggestions ?? false}
+          headSha={props.headSha}
           suggestionBatch={props.suggestionBatch ?? []}
           applyBusy={props.applyBusy ?? false}
           applyError={props.applyError ?? null}
@@ -1052,6 +1057,7 @@ export function PullV2DiffFile(props: {
                       minimizeComments={props.minimizeComments}
                       rightLines={rightLines}
                       canApplySuggestions={props.canApplySuggestions ?? false}
+                      headSha={props.headSha}
                       suggestionBatch={props.suggestionBatch ?? []}
                       applyBusy={props.applyBusy ?? false}
                       applyError={props.applyError ?? null}
@@ -1199,6 +1205,7 @@ export function PullV2DiffFile(props: {
                       minimizeComments={props.minimizeComments}
                       rightLines={rightLines}
                       canApplySuggestions={props.canApplySuggestions ?? false}
+                      headSha={props.headSha}
                       suggestionBatch={props.suggestionBatch ?? []}
                       applyBusy={props.applyBusy ?? false}
                       applyError={props.applyError ?? null}

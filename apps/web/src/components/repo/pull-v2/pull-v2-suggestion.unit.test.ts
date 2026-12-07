@@ -11,6 +11,7 @@ const base = {
   author_id: "u1",
   author_username: "ada",
   body: "",
+  commit_sha: "head-sha",
   path: "src/main.rs",
   side: "RIGHT",
   line: 2,
@@ -102,6 +103,15 @@ describe("commentBodySegments", () => {
       { kind: "suggestion", text: "", index: 0 },
     ]);
   });
+
+  it("preserves every markdown line before an unclosed suggestion at EOF", () => {
+    expect(
+      commentBodySegments("first paragraph\nsecond paragraph\n```suggestion\nreplacement"),
+    ).toEqual([
+      { kind: "md", text: "first paragraph\nsecond paragraph" },
+      { kind: "suggestion", text: "replacement", index: 0 },
+    ]);
+  });
 });
 
 describe("suggestionAppliable", () => {
@@ -112,18 +122,23 @@ describe("suggestionAppliable", () => {
   });
 
   it("accepts a submitted RIGHT-side line comment with a fence", () => {
-    expect(suggestionAppliable(withBody({}))).toBe(true);
+    expect(suggestionAppliable(withBody({}), "head-sha")).toBe(true);
     // Range anchors apply too.
-    expect(suggestionAppliable(withBody({ start_line: 1 }))).toBe(true);
+    expect(suggestionAppliable(withBody({ start_line: 1 }), "head-sha")).toBe(true);
   });
 
   it("rejects pending, outdated, unanchored, and LEFT-side comments", () => {
-    expect(suggestionAppliable(withBody({ pending: true }))).toBe(false);
-    expect(suggestionAppliable(withBody({ outdated: true }))).toBe(false);
-    expect(suggestionAppliable(withBody({ line: null }))).toBe(false);
-    expect(suggestionAppliable(withBody({ path: null }))).toBe(false);
-    expect(suggestionAppliable(withBody({ side: "LEFT" }))).toBe(false);
-    expect(suggestionAppliable(withBody({ side: null }))).toBe(false);
-    expect(suggestionAppliable({ ...base, body: "plain note" })).toBe(false);
+    expect(suggestionAppliable(withBody({ pending: true }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({ outdated: true }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({ line: null }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({ path: null }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({ side: "LEFT" }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({ side: null }), "head-sha")).toBe(false);
+    expect(suggestionAppliable({ ...base, body: "plain note" }, "head-sha")).toBe(false);
+  });
+
+  it("rejects a suggestion anchored to a commit other than the current pull head", () => {
+    expect(suggestionAppliable(withBody({ commit_sha: "old-head" }), "head-sha")).toBe(false);
+    expect(suggestionAppliable(withBody({}), null)).toBe(false);
   });
 });

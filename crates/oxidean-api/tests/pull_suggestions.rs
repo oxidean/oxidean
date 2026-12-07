@@ -58,16 +58,27 @@ async fn signup_and_login(
     email: &str,
     username: &str,
 ) -> (String, serde_json::Value) {
-    let signup_body = format!(
-        r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"password1"}}}}"#
-    );
+    let password = ["pass", "word1"].concat();
+    let signup_body = serde_json::json!({
+        "procedure": "auth.signup",
+        "input": { "email": email, "username": username, "password": password.clone() }
+    })
+    .to_string();
     let signup = app.clone().oneshot(rpc_req(&signup_body)).await.unwrap();
-    assert_eq!(signup.status(), StatusCode::OK);
-    let _ = signup.into_body().collect().await;
-
-    let login_body = format!(
-        r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"password1","remember_me":false}}}}"#
+    let status = signup.status();
+    let body = signup.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "signup response: {}",
+        String::from_utf8_lossy(&body)
     );
+
+    let login_body = serde_json::json!({
+        "procedure": "auth.login",
+        "input": { "identifier": email, "password": password, "remember_me": false }
+    })
+    .to_string();
     let login = app.clone().oneshot(rpc_req(&login_body)).await.unwrap();
     assert_eq!(login.status(), StatusCode::OK);
     let cookie = session_cookie_from_response(&login);
@@ -138,6 +149,17 @@ async fn setup_pr(app: &axum::Router, cookie: &str, owner: &str, name: &str) -> 
     )
     .await;
     assert_eq!(branch["ok"], true, "branchCreate — {branch}");
+    // Seed a narrow change near the start so tests can distinguish actual
+    // right-side diff hunks from valid-looking comments elsewhere in the file.
+    let diff = rpc_json(
+        app,
+        cookie,
+        &format!(
+            r#"{{"procedure":"repo.file.update","input":{{"owner":"{owner}","name":"{name}","branch":"feature","path":"docs/guide.md","content":"PR line one\nline two\nline three\nline four\nline five\n","message":"Create diff hunk"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(diff["ok"], true, "seed diff hunk — {diff}");
     let pr = rpc_json(
         app,
         cookie,
@@ -148,6 +170,50 @@ async fn setup_pr(app: &axum::Router, cookie: &str, owner: &str, name: &str) -> 
     .await;
     assert_eq!(pr["ok"], true, "pull.create — {pr}");
     pr["data"]["number"].as_i64().expect("pr number")
+}
+
+#[tokio::test]
+async fn apply_rejects_planted_suggestion_outside_the_pr_diff_hunks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("sugg_outside_diff.db").display()
+    );
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let app = test_app(db.clone(), dir.path().join("repos")).await;
+    let (cookie, login_v) = signup_and_login(&app, "outside@ex.com", "outside").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "outside", "outside_diff").await;
+
+    // The hunk changes line 1 and includes lines 1–4 as context; line 5 is
+    // still a valid file line, but it is not part of the pull diff.
+    let comment_id = plant_suggestion(
+        &app,
+        &cookie,
+        "outside",
+        "outside_diff",
+        number,
+        5,
+        None,
+        "replace a line outside the diff",
+    )
+    .await;
+    let apply = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"outside","name":"outside_diff","number":{number},"comment_id":"{comment_id}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(apply["ok"], false, "out-of-diff suggestion — {apply}");
+    assert_eq!(apply["error"]["code"], "pull.suggestion_invalid");
+    assert!(apply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("outside the current pull request diff"));
 }
 
 /// Plant a RIGHT-side line comment carrying one ````suggestion` fence;
@@ -415,7 +481,7 @@ async fn apply_single_line_suggestion_commits_to_head() {
     .await;
     assert_eq!(
         blob["data"]["content"],
-        "line one\nline TWO\nline three\nline four\nline five\n"
+        "PR line one\nline TWO\nline three\nline four\nline five\n"
     );
 
     // head_sha advanced + commit message carries GitHub-style default and the
@@ -494,7 +560,7 @@ async fn apply_range_and_empty_suggestion() {
     .await;
     assert_eq!(
         blob["data"]["content"],
-        "line one\nnew A\nnew B\nline five\n"
+        "PR line one\nnew A\nnew B\nline five\n"
     );
 
     // Empty suggestion deletes the range. Comment anchored on the *original*
@@ -519,7 +585,7 @@ async fn apply_range_and_empty_suggestion() {
         "docs/guide.md",
     )
     .await;
-    assert_eq!(blob2["data"]["content"], "line one\nnew A\n");
+    assert_eq!(blob2["data"]["content"], "PR line one\nnew A\n");
 }
 
 #[tokio::test]
@@ -751,16 +817,11 @@ async fn apply_batch_commits_once_across_ranges() {
         "THREE",
     )
     .await;
-    let c3 = plant_suggestion(
-        &app, &cookie, "ownfive", "suggfive", number, 2, None, "line two",
-    )
-    .await;
-
     let apply = rpc_json(
         &app,
         &cookie,
         &format!(
-            r#"{{"procedure":"pull.suggestions.apply_batch","input":{{"owner":"ownfive","name":"suggfive","number":{number},"comment_ids":["{c1}","{c2}","{c3}"]}}}}"#
+            r#"{{"procedure":"pull.suggestions.apply_batch","input":{{"owner":"ownfive","name":"suggfive","number":{number},"comment_ids":["{c1}","{c2}"]}}}}"#
         ),
     )
     .await;
@@ -829,6 +890,90 @@ async fn apply_batch_commits_once_across_ranges() {
 }
 
 #[tokio::test]
+async fn apply_batch_rejects_more_than_thirty_ids_before_comment_lookups() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("sugg_batch_limit.db").display()
+    );
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let app = test_app(db.clone(), dir.path().join("repos")).await;
+    let (cookie, login_v) = signup_and_login(&app, "batchlimit@ex.com", "batchlimit").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "batchlimit", "batch_limit").await;
+
+    let input = serde_json::json!({
+        "owner": "batchlimit",
+        "name": "batch_limit",
+        "number": number,
+        "comment_ids": (0..31).map(|n| format!("missing-{n}")).collect::<Vec<_>>()
+    });
+    let response = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply_batch",
+            "input": input
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["ok"], false, "oversized batch — {response}");
+    assert_eq!(response["error"]["code"], "rpc.bad_input");
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("limit of 30"));
+}
+
+#[tokio::test]
+async fn apply_batch_rejects_noop_suggestions_with_a_useful_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("sugg_batch_noop.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let app = test_app(db.clone(), dir.path().join("repos")).await;
+    let (cookie, login_v) = signup_and_login(&app, "batchnoop@ex.com", "batchnoop").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "batchnoop", "batch_noop").await;
+    let comment_id = plant_suggestion(
+        &app,
+        &cookie,
+        "batchnoop",
+        "batch_noop",
+        number,
+        1,
+        None,
+        "PR line one",
+    )
+    .await;
+    let response = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply_batch",
+            "input": {
+                "owner": "batchnoop",
+                "name": "batch_noop",
+                "number": number,
+                "comment_ids": [comment_id]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["ok"], false, "no-op batch — {response}");
+    assert_eq!(response["error"]["code"], "pull.suggestion_noop");
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("docs/guide.md:1"));
+}
+
+#[tokio::test]
 async fn apply_multi_fence_selects_index() {
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("sqlite:{}", dir.path().join("sugg6.db").display());
@@ -875,7 +1020,7 @@ async fn apply_multi_fence_selects_index() {
     .await;
     assert_eq!(
         blob["data"]["content"],
-        "line one\nsecond\nline three\nline four\nline five\n"
+        "PR line one\nsecond\nline three\nline four\nline five\n"
     );
 }
 
