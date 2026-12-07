@@ -16,6 +16,7 @@ pub struct QueueMergeClaim {
     pub expected_head_sha: String,
     pub base_ref: String,
     pub claim_id: String,
+    pub publication_confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,7 @@ pub struct QueueMergeFinalization {
     pub merge_commit_sha: String,
     pub merged_by: String,
     pub claim_id: String,
+    pub publication_confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1133,21 +1135,21 @@ pub async fn claim_merge_queue_group(
             }
             for claim in claims {
                 let changed = sqlx::query(
-                    "UPDATE pull_requests SET merge_claim_id = $1 WHERE id = $2 AND state = 'open' \
-                     AND draft = false AND head_sha = $3 AND base_ref = $4 \
+                    "UPDATE pull_requests SET merge_claim_id = $1 WHERE id = $2 \
                      AND (merge_claim_id IS NULL OR merge_claim_id = $1) \
-                     AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $5 \
-                       AND e.pull_id = pull_requests.id AND e.group_id = $6 AND e.state = 'queued')",
+                     AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $3 \
+                       AND e.pull_id = pull_requests.id AND e.group_id = $4 AND e.state = 'queued') \
+                     AND ($5 OR (state = 'open' AND draft = false AND head_sha = $6 AND base_ref = $7))",
                 )
-                .bind(&claim.claim_id).bind(&claim.pull_id).bind(&claim.expected_head_sha)
-                .bind(&claim.base_ref).bind(&claim.entry_id).bind(group_id)
+                .bind(&claim.claim_id).bind(&claim.pull_id).bind(&claim.entry_id).bind(group_id)
+                .bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
                 .execute(&mut *tx).await.map_err(|e| format!("claim merge group pull: {e}"))?;
                 let already_owned = if changed.rows_affected() == 1 {
                     true
                 } else {
                     sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM pull_requests WHERE id = $1 AND state = 'open' AND draft = false AND head_sha = $2 AND base_ref = $3 AND merge_claim_id = $4 AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $5 AND e.pull_id = pull_requests.id AND e.group_id = $6 AND e.state = 'queued')",
-                    ).bind(&claim.pull_id).bind(&claim.expected_head_sha).bind(&claim.base_ref).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id)
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = $1 AND merge_claim_id = $2 AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $3 AND e.pull_id = pull_requests.id AND e.group_id = $4 AND e.state = 'queued') AND ($5 OR (state = 'open' AND draft = false AND head_sha = $6 AND base_ref = $7))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
                         .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
                 };
                 if !already_owned {
@@ -1195,19 +1197,20 @@ pub async fn claim_merge_queue_group(
             }
             for claim in claims {
                 let changed = sqlx::query(
-                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? AND state = 'open' \
-                     AND draft = 0 AND head_sha = ? AND base_ref = ? \
+                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
                      AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
                      AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
-                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued')",
+                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
+                     AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
                 )
                 .bind(&claim.claim_id)
                 .bind(&claim.pull_id)
-                .bind(&claim.expected_head_sha)
-                .bind(&claim.base_ref)
                 .bind(&claim.claim_id)
                 .bind(&claim.entry_id)
                 .bind(group_id)
+                .bind(claim.publication_confirmed)
+                .bind(&claim.expected_head_sha)
+                .bind(&claim.base_ref)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("claim merge group pull: {e}"))?;
@@ -1215,8 +1218,8 @@ pub async fn claim_merge_queue_group(
                     true
                 } else {
                     sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued')",
-                    ).bind(&claim.pull_id).bind(&claim.expected_head_sha).bind(&claim.base_ref).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id)
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
                         .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
                 };
                 if !already_owned {
@@ -1263,19 +1266,20 @@ pub async fn claim_merge_queue_group(
             }
             for claim in claims {
                 let changed = sqlx::query(
-                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? AND state = 'open' \
-                     AND draft = 0 AND head_sha = ? AND base_ref = ? \
+                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
                      AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
                      AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
-                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued')",
+                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
+                     AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
                 )
                 .bind(&claim.claim_id)
                 .bind(&claim.pull_id)
-                .bind(&claim.expected_head_sha)
-                .bind(&claim.base_ref)
                 .bind(&claim.claim_id)
                 .bind(&claim.entry_id)
                 .bind(group_id)
+                .bind(claim.publication_confirmed)
+                .bind(&claim.expected_head_sha)
+                .bind(&claim.base_ref)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("claim merge group pull: {e}"))?;
@@ -1283,8 +1287,8 @@ pub async fn claim_merge_queue_group(
                     true
                 } else {
                     sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued')",
-                    ).bind(&claim.pull_id).bind(&claim.expected_head_sha).bind(&claim.base_ref).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id)
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
                         .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
                 };
                 if !already_owned {
@@ -1353,8 +1357,8 @@ pub async fn finalize_merge_queue_group(
                 return Ok(false);
             }
             for item in finalizations {
-                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = $1, merge_commit_sha = $2, merge_method = 'merge', merged_at = $3::timestamptz, closed_at = $3::timestamptz, closed_by = $1, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = now() WHERE id = $4 AND state = 'open' AND head_sha = $5 AND merge_claim_id = $6")
-                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(&item.pull_id).bind(&item.expected_head_sha).bind(&item.claim_id)
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = $1, merge_commit_sha = $2, merge_method = 'merge', merged_at = $3::timestamptz, closed_at = $3::timestamptz, closed_by = $1, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = now() WHERE id = $4 AND merge_claim_id = $6 AND ($7 OR (state = 'open' AND head_sha = $5))")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(&item.pull_id).bind(&item.expected_head_sha).bind(&item.claim_id).bind(item.publication_confirmed)
                     .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
                 let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', updated_at = now() WHERE id = $1 AND group_id = $2 AND state = 'queued'")
                     .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;
@@ -1419,8 +1423,8 @@ pub async fn finalize_merge_queue_group(
                 return Ok(false);
             }
             for item in finalizations {
-                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND head_sha = ? AND merge_claim_id = ?")
-                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(&item.expected_head_sha).bind(&item.claim_id)
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND (? OR (state = 'open' AND head_sha = ?)) AND merge_claim_id = ?")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(item.publication_confirmed).bind(&item.expected_head_sha).bind(&item.claim_id)
                     .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
                 let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', queued_pull = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND group_id = ? AND state = 'queued'")
                     .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;
@@ -1490,8 +1494,8 @@ pub async fn finalize_merge_queue_group(
                 return Ok(false);
             }
             for item in finalizations {
-                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = ?, closed_at = ?, closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND state = 'open' AND head_sha = ? AND merge_claim_id = ?")
-                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(&item.expected_head_sha).bind(&item.claim_id)
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = ?, closed_at = ?, closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND (? OR (state = 'open' AND head_sha = ?)) AND merge_claim_id = ?")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(item.publication_confirmed).bind(&item.expected_head_sha).bind(&item.claim_id)
                     .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
                 let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND group_id = ? AND state = 'queued'")
                     .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;

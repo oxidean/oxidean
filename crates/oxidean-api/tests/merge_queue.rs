@@ -638,6 +638,7 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         expected_head_sha: entry.tested_head_sha.clone(),
         base_ref: entry.base_ref.clone(),
         claim_id: group_id.clone(),
+        publication_confirmed: false,
     };
     assert!(t
         .db
@@ -668,6 +669,40 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         .await
         .expect("advance base after publication");
     let later_base = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+    assert!(t
+        .db
+        .release_pull_merge_claim(&pull.id, &group_id)
+        .await
+        .unwrap());
+    t.git
+        .commit_files(
+            &bare,
+            "feature",
+            "feature",
+            "advance pull head after publication",
+            &[FileChange::Upsert {
+                path: "later-pull.txt".into(),
+                content: b"later pull\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("advance pull head after publication");
+    let later_pull_head = t.git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+    t.db.update_pull_head_sha(&pull.id, &later_pull_head)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.db.find_pull_by_repo_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha,
+        later_pull_head
+    );
     suite(&t.db, &repo.id, &group_head, "completed", Some("success")).await;
     after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
 
@@ -677,13 +712,16 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         t.git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
         later_base
     );
-    assert_eq!(
+    let merged_pull =
         t.db.find_pull_by_repo_number(&repo.id, number)
             .await
             .unwrap()
-            .unwrap()
-            .state,
-        "merged"
+            .unwrap();
+    assert_eq!(merged_pull.state, "merged");
+    assert_eq!(merged_pull.head_sha, later_pull_head);
+    assert_eq!(
+        merged_pull.merge_commit_sha.as_deref(),
+        Some(entry.chain_sha.as_str())
     );
 }
 
@@ -731,6 +769,7 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
         expected_head_sha: entry.tested_head_sha.clone(),
         base_ref: entry.base_ref.clone(),
         claim_id: group_id.clone(),
+        publication_confirmed: false,
     };
     assert!(t
         .db

@@ -701,6 +701,7 @@ pub async fn land_group(
             expected_head_sha: entry.tested_head_sha.clone(),
             base_ref: entry.base_ref.clone(),
             claim_id: claim_id.clone(),
+            publication_confirmed: already_published,
         });
         finalizations.push(oxidean_db::QueueMergeFinalization {
             entry_id: entry.id.clone(),
@@ -709,6 +710,7 @@ pub async fn land_group(
             merge_commit_sha: merge_sha,
             merged_by: entry.enqueued_by.clone(),
             claim_id,
+            publication_confirmed: already_published,
         });
         members.push((entry.clone(), pull));
     }

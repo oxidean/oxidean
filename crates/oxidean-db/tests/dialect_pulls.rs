@@ -1020,6 +1020,7 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
                 expected_head_sha: pull.head_sha.clone(),
                 base_ref: pull.base_ref.clone(),
                 claim_id: format!("{prefix}:{}", pull.id),
+                publication_confirmed: false,
             })
             .collect::<Vec<_>>()
     };
@@ -1101,6 +1102,7 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
             merge_commit_sha: "chain-sha".into(),
             merged_by: user.id.clone(),
             claim_id: claim.claim_id.clone(),
+            publication_confirmed: claim.publication_confirmed,
         })
         .collect::<Vec<_>>();
     let mut invalid_finalizations = finalizations.clone();
