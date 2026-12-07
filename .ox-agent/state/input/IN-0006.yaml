@@ -1,0 +1,14 @@
+schema_version: 1
+request_id: IN-0006
+work_item_id: WI-0002
+kind: decision
+question: 'For the durable work-item record: does the earlier instruction to action PR #290 authorize retaining WI-0002 in shipped state now that PR #290 is merged?'
+options:
+    - Yes; the prior instruction authorized recording shipped after the merge.
+    - No; keep the work item in shipping.
+status: answered
+answer: Yes; the prior instruction authorized recording shipped after the merge.
+created_by: cli
+answered_by: JesseKoldewijn
+created_at: "2026-12-07T16:13:11Z"
+answered_at: "2026-12-07T16:13:23Z"
