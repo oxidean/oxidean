@@ -32,7 +32,7 @@ Spec: `artifacts/spec.md`. Direction per `context/decisions/auto-merge-core-orch
 
 ## Stage 4 — seams
 
-Fire seams: `check.runs.create`/`update` completed branches (`api-check/handlers.rs`); `project_check_run_for_job` completed transition (`api-core/webhook/dispatch.rs`); `upsert_job_status` (`api-core/actions/statuses.rs`); `repo.commitStatus.create` (`api-repo/commit_status.rs`); `pull.reviews.submit`; `pull.update` draft true→false.
+Fire seams: `check.runs.create`/`update` completed branches (`api-check/handlers.rs`); `project_check_run_for_job` completed transition (`api-core/webhook/dispatch.rs`); Actions terminal transitions after scheduler recomputation (runner finalization, review/approval/requeue RPCs, deadline sweeps); `repo.commitStatus.create` (`api-repo/commit_status.rs`); `pull.reviews.submit`; `pull.update` draft true→false.
 
 Disable seams: `synchronize_pull_after_head_move` (`api-core/pull/mod.rs`); `pull.update` `head_changed` + `base_changed`; `pull.close` (silent `clear_pull_auto_merge`).
 

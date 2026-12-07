@@ -42,7 +42,9 @@ machinery rather than a parallel system.
   (author/enabler/Write+; unarmed → `pull.invalid_state`).
 - **Fire seams**: `emit_suite_completed_if_due` (check suites),
   `repo.commitStatus.create`, `pull.reviews.submit`, `.dismiss`,
-  `pull.comments.resolve`, `pull.update` (draft→ready + any edit).
+  `pull.comments.resolve`, `pull.update` (draft→ready + any edit), runner
+  finalization, review/approval/requeue scheduler transitions, and deadline
+  sweeps after scheduler recomputation.
 - **Disarm seams**: `synchronize_pull_after_head_move` (covers push /
   `pull.updateBranch` / `repo.syncFork`), `pull.update` head-move +
   retarget, `pull.close` (silent clear), explicit `pull.auto_merge.disable`,
@@ -70,12 +72,13 @@ machinery rather than a parallel system.
 
 ## Test evidence
 
-`crates/oxidean-api/tests/pull_auto_merge.rs` — 7 integration tests:
+`crates/oxidean-api/tests/pull_auto_merge.rs` — 8 integration tests:
 enable validation (flag/method/state/disable-idempotency), fires on
 required status green (armed method honored, merged_by = enabler),
 fires on check-run completion, fires on review approval, disarms on
 head push (green on new head does not merge), draft arm + ready-fire,
-queue-required rejection. All 7 pass.
+queue-required rejection, and a deadline timeout that skips a required
+scheduler-dependent job. All 8 pass.
 
 Full `cargo nextest -p oxidean-api` (1089) and touched-crate suites
 (db/core/api-core/pulls/check/repo/merge-queue/rest, 431) green;

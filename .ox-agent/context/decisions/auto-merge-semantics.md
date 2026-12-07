@@ -1,4 +1,4 @@
-# ADR: auto-merge semantics — event-driven fire on every check/status writer, disable-on-push
+# ADR: auto-merge semantics — event-driven fire after gate transitions, disable-on-head-move
 
 - **Status**: accepted (WI-0003 / COL-07)
 - **Date**: 2026-11-22
@@ -12,10 +12,11 @@ re-evaluates armed pulls, and head movement **disarms** them.
 - **Fire seams (re-evaluate + merge when `evaluate_merge_gate` passes)** —
   every writer that can satisfy a required context or approval:
   `check.runs.create/update` terminal transitions (api-check), the
-  Actions job→check-run projection (`webhook/dispatch.rs`), the Actions
-  job→commit-status writer (`actions/statuses.rs::upsert_job_status`),
-  `repo.commitStatus.create`, `pull.reviews.submit`, and
-  `pull.update` draft→ready.
+  Actions job→check-run projection (`webhook/dispatch.rs`), Actions terminal
+  job transitions after scheduler recomputation (runner finalization,
+  review/approval/requeue RPCs, and deadline sweeps; statuses are published by
+  `actions/statuses.rs::publish_from_job_update`), `repo.commitStatus.create`,
+  `pull.reviews.submit`, and `pull.update` draft→ready.
 - **Disarm seams** — head moves (`synchronize_pull_after_head_move` plus
   `pull.update`'s direct head refresh), base retarget, close (silent
   clear), explicit `pull.auto_merge.disable`.
@@ -24,14 +25,13 @@ re-evaluates armed pulls, and head movement **disarms** them.
 
 ## Rationale
 
-- GitHub disables auto-merge when the PR head is pushed; the work item
-  prescribes "disable-on-push semantics like GitHub". Disarm beats
-  re-evaluate here because the stored head/verified tree is what the
-  enabler armed.
-- Actions-bound checks bypass `api-check` handlers entirely (they
-  project via `webhook/dispatch.rs` + `actions/statuses.rs`), so
-  hooking only the RPC writers would silently miss the most common CI
-  producer — the seam set must cover all four status/check writers.
+- The work item chooses disable-on-any-head-move semantics: the arm is bound
+  to the exact head tree the enabler accepted, including routine branch
+  updates. This is stricter than GitHub's behavior for maintainer pushes.
+- Actions-bound checks bypass `api-check` handlers entirely. Scheduler passes
+  can also resolve dependent jobs to skipped or roll up reusable-workflow
+  callers after the original job update, so re-evaluation runs after the
+  scheduler reaches a fixpoint at runner, RPC, and deadline-sweep boundaries.
 - Event-driven matches the merge queue's own resolution model
   (`after_suite_completed` et al.) — no new scheduler machinery.
 

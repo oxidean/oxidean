@@ -151,7 +151,7 @@ pub async fn enable(ctx: &RpcCtx, input: Value) -> Result<PullPublic, AppError> 
 }
 
 /// `pull.auto_merge.disable` — Author, the arming user, or Write+.
-/// Idempotent: disarming an unarmed pull returns it unchanged.
+/// Returns `pull.invalid_state` when auto-merge is not enabled on the pull.
 pub async fn disable(ctx: &RpcCtx, input: Value) -> Result<PullPublic, AppError> {
     let user = require_verified(ctx).await?;
     let req: PullRefRequest = serde_json::from_value(input).map_err(|e| {

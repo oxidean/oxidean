@@ -621,6 +621,106 @@ jobs:
     );
 }
 
+#[tokio::test]
+async fn auto_merge_fires_when_scheduler_skips_required_job_after_timeout() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "am-timeout-skip@ex.com", "amtimeouts", "core").await;
+    allow_auto_merge(&t, &cookie, "amtimeouts", "core").await;
+    protect_status(&t, &cookie, "amtimeouts", "core", "CI / deploy").await;
+    let pr = open_pr(&t, &cookie, "amtimeouts", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let head_sha = pr["head_sha"].as_str().unwrap().to_string();
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let armed = arm(&t, &cookie, "amtimeouts", "core", number, "squash").await;
+    assert_eq!(armed["ok"], true, "{armed}");
+
+    let workflow = parse_workflow_yaml(
+        br#"
+name: CI
+on: [pull_request]
+jobs:
+  timeout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 0
+    steps:
+      - run: echo timeout
+  deploy:
+    needs: timeout
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo deploy
+"#,
+    )
+    .unwrap();
+    let (run_id, _) = enqueue_run(
+        &t.db,
+        &repository_id,
+        ".github/workflows/ci.yml",
+        &workflow,
+        "pull_request",
+        &head_sha,
+        "refs/heads/feature",
+        Some(&uid),
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let runner_id = "auto-merge-timeout-runner";
+    t.db.insert_action_runner(
+        runner_id,
+        "auto-merge-timeout-runner",
+        "auto-merge-timeout-token",
+        "[\"ubuntu-latest\"]",
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let claimed =
+        t.db.claim_queued_action_job_for_labels(runner_id, &["ubuntu-latest".to_string()])
+            .await
+            .unwrap()
+            .expect("claim timeout job");
+    assert_eq!(claimed.job_key, "timeout");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (timed_out, requeued) = oxidean_api::actions::sweeps::sweep_stale_action_jobs(
+        &t.db,
+        &t.git,
+        &t.repos_dir,
+        300,
+        "development",
+    )
+    .await;
+    assert_eq!((timed_out, requeued), (1, 0));
+    let jobs = t.db.list_action_jobs_for_run(&run_id).await.unwrap();
+    assert_eq!(
+        jobs.iter()
+            .find(|job| job.job_key == "deploy")
+            .unwrap()
+            .status,
+        "skipped"
+    );
+
+    let mut merged = false;
+    for _ in 0..40 {
+        if get_pull(&t, &cookie, "amtimeouts", "core", number).await["state"] == "merged" {
+            merged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        merged,
+        "auto-merge did not fire after the scheduler resolved a skipped required job"
+    );
+}
+
 /// Actions runner completion publishes the commit status and check-run gate,
 /// then fires an armed pull on the same head.
 #[tokio::test]

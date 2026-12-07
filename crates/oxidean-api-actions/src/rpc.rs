@@ -74,6 +74,21 @@ fn db_err(e: String) -> AppError {
     }
 }
 
+async fn recheck_auto_merge_for_run(ctx: &RpcCtx, run_id: &str) {
+    match ctx.db.find_action_run_by_id(run_id).await {
+        Ok(Some(run)) => {
+            let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+            oxidean_api_core::auto_merge::spawn_maybe_fire_for_head(
+                deps,
+                run.repository_id,
+                run.head_sha,
+            );
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(error = %error, run_id, "auto-merge run lookup failed"),
+    }
+}
+
 /// Coalesce the `approval_hold` flag into the public `waiting_approval`
 /// status — terminal stored statuses always win (a cancelled held run is
 /// `cancelled`, not `waiting_approval`).
@@ -1707,6 +1722,7 @@ async fn review_held_job(
     if let Err(e) = ctx.db.recompute_action_run_status(&job.run_id).await {
         tracing::warn!(error = %e, run_id = %job.run_id, "post-review rollup failed");
     }
+    recheck_auto_merge_for_run(ctx, &job.run_id).await;
     oxidean_api_core::actions::task_wake::wake();
     let job = ctx
         .db
@@ -2744,6 +2760,7 @@ pub async fn approve_run(
     if let Err(e) = ctx.db.recompute_action_run_status(&run.id).await {
         tracing::warn!(error = %e, run_id = %run.id, "post-approval rollup failed");
     }
+    recheck_auto_merge_for_run(ctx, &run.id).await;
     oxidean_api_core::actions::task_wake::wake();
     run_mutation_response(ctx, &accessible, &req.run_id).await
 }
@@ -2853,6 +2870,7 @@ pub async fn rerun_run(
         if let Err(e) = ctx.db.recompute_action_run_status(&req.run_id).await {
             tracing::warn!(error = %e, run_id = %req.run_id, "post-requeue rollup failed");
         }
+        recheck_auto_merge_for_run(ctx, &req.run_id).await;
         // Rerun re-announces each reset job at its new lifecycle state —
         // `queued` for runnable legs, `waiting` for re-gated ones.
         for job in &jobs {

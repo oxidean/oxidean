@@ -66,7 +66,7 @@ Re-evaluation (call `maybe_fire` / `maybe_fire_pull`):
 
 1. `check.runs.create` when `status=="completed"` and `check.runs.update` transition→completed (`oxidean-api-check` handlers ~L719/L803) — armed pulls on the run's head_sha.
 2. `project_check_run_for_job` terminal transition (`oxidean-api-core/webhook/dispatch.rs` ~L1047 `action=="completed"`) — Actions-driven check runs, armed pulls on `run.head_sha`.
-3. `upsert_job_status` (`oxidean-api-core/actions/statuses.rs` ~L63) — Actions commit statuses, armed pulls on `head_sha`.
+3. Actions job terminal transitions re-evaluate armed pulls after scheduler recomputation, including runner finalization, review/approval/requeue RPCs, and deadline sweeps; `publish_from_job_update` publishes the resulting commit statuses for the run head.
 4. `repo.commitStatus.create` (`oxidean-api-repo/commit_status.rs`) — external statuses, armed pulls on `req.sha`.
 5. `pull.reviews.submit` — approval lands; `maybe_fire_pull` on this PR.
 6. `pull.update` draft true→false — `maybe_fire_pull` (gate's draft reason clears).
@@ -95,9 +95,9 @@ Repo flag semantics: `allow_auto_merge=false` gates the *enable* RPC and hides t
 
 1. `repo.mergeSettings.{get,update}` round-trips `allow_auto_merge` (default false; admin-only update).
 2. `pull.auto_merge.enable`: Write+ only; rejects when repo flag off, method disallowed, PR non-open, base queue-required; allowed on drafts; sets armed state visible on `pull.get` (`auto_merge` embed with method + enabler).
-3. Armed PR merges automatically — same merge result shape as `pull.merge` (merged_by = enabler, `merge_commit_sha`, `merge_method`) — when the gate turns green via: `repo.commitStatus.create`, Actions `upsert_job_status`, RPC check-run completion, Actions check-run projection completion, `pull.reviews.submit`, draft→ready `pull.update`.
+3. Armed PR merges automatically — same merge result shape as `pull.merge` (merged_by = enabler, `merge_commit_sha`, `merge_method`) — when the gate turns green via: `repo.commitStatus.create`, RPC check-run completion, Actions check-run projection completion, Actions terminal job transitions after scheduler recomputation (including skipped dependents and reusable-workflow rollups), `pull.reviews.submit`, draft→ready `pull.update`.
 4. Merge honors armed method + stored commit title/message.
-5. Head move (push to head branch, same-repo or fork, or `pull.update` head refresh) clears auto-merge and emits `pull_request` `auto_merge_disabled` (+ Actions activity).
+5. Any head move (push to head branch, same-repo or fork, `pull.update` head refresh, or Update branch) clears auto-merge and emits `pull_request` `auto_merge_disabled` (+ Actions activity).
 6. Base retarget disables (event); `pull.close` clears armed state; explicit `pull.auto_merge.disable` clears + emits event.
 7. Gate still red after a fire attempt ⇒ stays armed (no disable, no error surfaced to the seam caller).
 8. `auto_merge_enabled`/`auto_merge_disabled` appear in `pull_request` webhook payloads and Actions `pull_request` activity matching.
