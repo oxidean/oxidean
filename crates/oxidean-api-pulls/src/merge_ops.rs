@@ -314,8 +314,22 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
                     "merge queue is required for the base branch — add this pull request to the merge queue instead",
                 ));
             }
+            let bare = bare_repo_path(
+                &ctx.repos_dir,
+                &accessible.owner_username,
+                &accessible.row.name,
+            )?;
+            oxidean_api_core::pull::ensure_head_objects_in_base(
+                &ctx.db,
+                ctx.git.as_ref(),
+                &ctx.repos_dir,
+                &bare,
+                &row,
+            )
+            .await?;
             evaluate_merge_gate(
                 &ctx.db,
+                ctx.git.as_ref(),
                 &ctx.repos_dir,
                 &accessible,
                 &eff,

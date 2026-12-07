@@ -174,18 +174,6 @@ pub async fn enqueue(
     {
         return Err(conflict("pull request is already queued"));
     }
-    // Same gate `pull.merge` runs — reviews, threads, required contexts,
-    // up-to-date-head. The queue decides the method (`None` skips the
-    // repo's allowed-methods check).
-    oxidean_api_core::pull::merge_ops::evaluate_merge_gate(
-        &ctx.db,
-        &ctx.repos_dir,
-        &accessible,
-        &eff,
-        &pull,
-        None,
-    )
-    .await?;
     let bare = bare_repo_path(
         &ctx.repos_dir,
         &accessible.owner_username,
@@ -197,6 +185,19 @@ pub async fn enqueue(
         &ctx.repos_dir,
         &bare,
         &pull,
+    )
+    .await?;
+    // Same gate `pull.merge` runs — reviews, threads, required contexts,
+    // up-to-date-head. The queue decides the method (`None` skips the
+    // repo's allowed-methods check).
+    oxidean_api_core::pull::merge_ops::evaluate_merge_gate(
+        &ctx.db,
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &accessible,
+        &eff,
+        &pull,
+        None,
     )
     .await?;
     // GitHub's mergeable gate at enqueue: the PR must merge cleanly onto

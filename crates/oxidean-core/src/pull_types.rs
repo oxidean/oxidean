@@ -138,6 +138,26 @@ pub struct PullPublic {
     /// GitHub's PR `autoMergeRequest` embed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_merge: Option<PullAutoMergePublic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codeowners_status: Option<PullCodeownersStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PullCodeownersStatus {
+    pub required: bool,
+    pub file_present: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<PullCodeownersPathStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PullCodeownersPathStatus {
+    pub path: String,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    pub approved: bool,
 }
 
 /// Armed auto-merge state on a pull (COL-07).

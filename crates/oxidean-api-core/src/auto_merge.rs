@@ -113,6 +113,7 @@ pub async fn maybe_fire_pull(
 
     if evaluate_merge_gate(
         &deps.db,
+        deps.git.as_ref(),
         &deps.repos_dir,
         &accessible,
         &eff,
