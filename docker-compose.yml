@@ -58,7 +58,7 @@ services:
         OXIDEAN_CLI_DIST_URL: ${OXIDEAN_CLI_DIST_URL:-}
         OXIDEAN_SOURCE_COMMIT: ${OXIDEAN_SOURCE_COMMIT:-}
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://oxidean:***@postgres:5432/oxidean}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-oxidean}:${POSTGRES_PASSWORD:-oxidean}@postgres:5432/${POSTGRES_DB:-oxidean}}
       OXIDEAN_ENV: ${OXIDEAN_ENV:-compose}
       OXIDEAN_CORS_ORIGINS: ${OXIDEAN_CORS_ORIGINS:-http://localhost,http://127.0.0.1}
       # Browser-facing origin for magic links + SSO (Traefik :80). Prefer
