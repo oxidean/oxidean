@@ -190,6 +190,7 @@ pub struct TreeEntry {
     pub kind: TreeEntryKind,
     pub oid: String,
     pub name: String,
+    pub size: Option<u64>,
 }
 
 /// A ref from `git for-each-ref` / `show-ref`.
