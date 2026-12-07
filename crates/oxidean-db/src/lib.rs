@@ -3164,6 +3164,7 @@ impl Database {
             expected_group_id,
             group_id,
             chain_sha,
+            tested_head_sha,
         )
         .await
     }
