@@ -620,10 +620,14 @@ pub async fn land_group(
         let merger = username_of(&deps.db, &entry.enqueued_by)
             .await
             .unwrap_or_else(|| "oxidean[bot]".into());
-        deps.db
+        let marked = deps
+            .db
             .mark_pull_merged(&pull.id, &entry.enqueued_by, merge_sha, "merge", &now)
             .await
             .map_err(db_err)?;
+        if !marked {
+            continue;
+        }
         crate::pull::refs::sync_merge_ref(
             deps.git.as_ref(),
             &deps.repos_dir,

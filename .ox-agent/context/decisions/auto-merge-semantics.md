@@ -40,6 +40,9 @@ re-evaluates armed pulls, and head movement **disarms** them.
 - A required context satisfied mid-suite (sibling non-required runs
   still pending) fires immediately — check-run completion, not just
   suite completion, is the trigger granularity.
-- Fire attempts are soft-fail and idempotent by construction: the row
-  is re-loaded and re-verified (`state=="open"`, still armed) before
-  executing, and `evaluate_merge_gate` is the single green test.
+- Fire attempts are soft-fail. Each re-loads and re-verifies
+  (`state=="open"`, still armed) before executing, and
+  `evaluate_merge_gate` is the single green test. A repeated merge whose
+  result tree is already on the base returns the current base tip instead
+  of creating another commit. `mark_pull_merged` is a conditional
+  open-to-merged transition; losing attempts skip attribution and fan-out.

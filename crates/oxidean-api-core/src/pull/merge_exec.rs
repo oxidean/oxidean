@@ -96,13 +96,26 @@ pub async fn execute(
     })?;
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    deps.db
+    let marked = deps
+        .db
         .mark_pull_merged(&row.id, actor.id, &sha, options.method.as_str(), &now)
         .await
         .map_err(db_err)?;
-    // An armed auto-merge is consumed by the merge that satisfies it —
-    // clear the columns so `auto_merge` reads disarmed on the merged row.
-    let _ = deps.db.clear_pull_auto_merge(&row.id).await;
+    if !marked {
+        let current = deps
+            .db
+            .find_pull_by_id(&row.id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
+        if current.state == "merged" {
+            return Ok(current.merge_commit_sha.unwrap_or(sha));
+        }
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "pull request changed state before the merge was recorded",
+        ));
+    }
 
     // API-06: refs/pull/{N}/merge resolves to the recorded merge commit.
     refs::sync_merge_ref(

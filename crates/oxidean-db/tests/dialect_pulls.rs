@@ -599,3 +599,108 @@ async fn postgres_review_order_follows_insert_order_not_transaction_start() {
         .expect("drop isolated schema");
     pool.close().await;
 }
+
+#[tokio::test]
+async fn mark_pull_merged_only_records_the_first_merge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("pull_merge_cas.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+
+    let author = db
+        .create_user(
+            "u-merge-cas-author",
+            "merge-cas-author@example.com",
+            "mergecasauthor",
+            Some("hash"),
+            "Merge CAS Author",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create author");
+    let second_actor = db
+        .create_user(
+            "u-merge-cas-second",
+            "merge-cas-second@example.com",
+            "mergecassecond",
+            Some("hash"),
+            "Merge CAS Second",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create second actor");
+    let repo = db
+        .insert_repository(
+            "r-merge-cas",
+            &author.id,
+            "user",
+            "merge-cas-demo",
+            "private",
+            "",
+            "main",
+        )
+        .await
+        .expect("insert repo");
+    let number = db
+        .allocate_next_issue_number(&repo.id)
+        .await
+        .expect("allocate pull number");
+    let pull = db
+        .insert_pull(
+            "p-merge-cas",
+            &repo.id,
+            number,
+            "Merge CAS",
+            "body",
+            &author.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "feature",
+            "head-sha",
+            false,
+        )
+        .await
+        .expect("insert pull");
+    db.set_pull_auto_merge(&pull.id, "squash", &author.id, None, None)
+        .await
+        .expect("arm auto-merge");
+
+    let first_merge = db
+        .mark_pull_merged(
+            &pull.id,
+            &author.id,
+            "first-merge-sha",
+            "squash",
+            "2026-12-07T00:00:00Z",
+        )
+        .await
+        .expect("record first merge");
+    assert!(first_merge);
+    let second_merge = db
+        .mark_pull_merged(
+            &pull.id,
+            &second_actor.id,
+            "second-merge-sha",
+            "merge",
+            "2026-12-07T00:01:00Z",
+        )
+        .await
+        .expect("second merge attempt is idempotent");
+    assert!(!second_merge);
+
+    let merged = db
+        .find_pull_by_id(&pull.id)
+        .await
+        .expect("reload pull")
+        .expect("pull exists");
+    assert_eq!(merged.state, "merged");
+    assert_eq!(merged.merged_by.as_deref(), Some(author.id.as_str()));
+    assert_eq!(merged.merge_commit_sha.as_deref(), Some("first-merge-sha"));
+    assert_eq!(merged.merge_method.as_deref(), Some("squash"));
+    assert!(merged.auto_merge_method.is_none());
+}

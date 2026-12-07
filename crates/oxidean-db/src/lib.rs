@@ -1715,7 +1715,7 @@ impl Database {
         merge_commit_sha: &str,
         merge_method: &str,
         merged_at: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::mark_merged(
             self.require_pool()?,
             id,

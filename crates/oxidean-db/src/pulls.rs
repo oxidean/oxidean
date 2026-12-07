@@ -1434,13 +1434,15 @@ pub async fn mark_merged(
     merge_commit_sha: &str,
     merge_method: &str,
     merged_at: &str,
-) -> Result<(), String> {
-    match pool {
+) -> Result<bool, String> {
+    let affected = match pool {
         DbPool::Sqlite(p) => {
             sqlx::query(
                 "UPDATE pull_requests SET state = 'merged', merged_by = ?1, merge_commit_sha = ?2,
                  merge_method = ?3, merged_at = ?4, closed_at = ?4, closed_by = ?1,
-                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5",
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open'",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1449,13 +1451,16 @@ pub async fn mark_merged(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("mark merged failed: {e}"))?;
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
         }
         DbPool::Postgres(p) => {
             sqlx::query(
                 "UPDATE pull_requests SET state = 'merged', merged_by = $1, merge_commit_sha = $2,
                  merge_method = $3, merged_at = $4::timestamptz, closed_at = $4::timestamptz, closed_by = $1,
-                 updated_at = now() WHERE id = $5",
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = now() WHERE id = $5 AND state = 'open'",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1464,7 +1469,8 @@ pub async fn mark_merged(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("mark merged failed: {e}"))?;
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
         }
         DbPool::MySql(p) => {
             sqlx::query(
@@ -1472,7 +1478,9 @@ pub async fn mark_merged(
                  merge_method = ?,
                  merged_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
                  closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
-                 closed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                 closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open'",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1483,10 +1491,11 @@ pub async fn mark_merged(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("mark merged failed: {e}"))?;
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
         }
-    }
-    Ok(())
+    };
+    Ok(affected > 0)
 }
 
 #[derive(Debug, Clone)]

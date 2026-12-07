@@ -4691,6 +4691,16 @@ async fn merge_via_worktree(
     // Ensure head object is present (same-repo SHA already is).
     let _ = run_git(&["-C", work_s, "fetch", "origin", head_sha]).await;
 
+    let base_sha =
+        String::from_utf8_lossy(&run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?)
+            .trim()
+            .to_string();
+    let base_tree = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
+    )
+    .trim()
+    .to_string();
+
     match mode {
         MergeMode::MergeCommit => {
             if let Err(e) =
@@ -4711,7 +4721,10 @@ async fn merge_via_worktree(
                 }
                 return Err(e);
             }
-            run_git(&["-C", work_s, "commit", "-m", message]).await?;
+            let staged = run_git_stdout(&["-C", work_s, "diff", "--cached", "--name-only"]).await?;
+            if !staged.is_empty() {
+                run_git(&["-C", work_s, "commit", "-m", message]).await?;
+            }
         }
         MergeMode::Rebase => {
             run_git(&[
@@ -4734,6 +4747,15 @@ async fn merge_via_worktree(
             run_git(&["-C", work_s, "checkout", base_ref]).await?;
             run_git(&["-C", work_s, "merge", "--ff-only", "oxidean-rebase-head"]).await?;
         }
+    }
+
+    let merged_tree = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
+    )
+    .trim()
+    .to_string();
+    if merged_tree == base_tree {
+        return Ok(base_sha);
     }
 
     let sha_bytes = run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?;
@@ -5753,6 +5775,49 @@ mod tests {
             .await
             .expect("squash_merge");
         assert_eq!(sha.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn another_merge_method_does_not_remerge_squashed_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("squash-race.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(&bare, "feature", "main", "c.txt", b"sq\n", "sq").await;
+        let head = String::from_utf8_lossy(
+            &run_git_stdout(&[
+                "-C",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/feature",
+            ])
+            .await
+            .unwrap(),
+        )
+        .trim()
+        .to_string();
+        let first = git
+            .squash_merge(&bare, "main", &head, "Squash feature")
+            .await
+            .expect("squash merge");
+        let second = git
+            .merge_commit(&bare, "main", &head, "Merge feature")
+            .await
+            .expect("already-landed merge");
+
+        assert_eq!(second, first);
+        assert_eq!(
+            git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+            first
+        );
     }
 
     #[tokio::test]
