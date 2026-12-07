@@ -404,13 +404,7 @@ async fn form_group_once(
     for (entry, pull, chain_sha) in &survivors {
         let attached = match deps
             .db
-            .set_entry_group_and_chain(
-                &entry.id,
-                None,
-                Some(&group_id),
-                chain_sha,
-                &pull.head_sha,
-            )
+            .set_entry_group_and_chain(&entry.id, None, Some(&group_id), chain_sha, &pull.head_sha)
             .await
         {
             Ok(attached) => attached,
@@ -687,15 +681,8 @@ pub async fn land_group(
                 None
             };
             if let Some(reason) = reason {
-                dequeue_entry_for_pull(
-                    deps,
-                    &scope.repo_id,
-                    &pull,
-                    reason,
-                    "oxidean[bot]",
-                    "",
-                )
-                .await;
+                dequeue_entry_for_pull(deps, &scope.repo_id, &pull, reason, "oxidean[bot]", "")
+                    .await;
                 if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
                     tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
                 }
