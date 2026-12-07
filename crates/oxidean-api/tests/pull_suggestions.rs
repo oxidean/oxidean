@@ -458,6 +458,25 @@ async fn apply_single_line_suggestion_commits_to_head() {
     )
     .await;
 
+    let oversized = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply",
+            "input": {
+                "owner": "ownone",
+                "name": "suggone",
+                "number": number,
+                "comment_id": comment_id,
+                "message": "x".repeat(65_536)
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(oversized["ok"], false, "oversized message — {oversized}");
+    assert_eq!(oversized["error"]["code"], "rpc.bad_input");
+
     let apply = rpc_json(
         &app,
         &cookie,
@@ -736,7 +755,7 @@ async fn apply_rejects_invalid_targets() {
     )
     .await;
     assert_eq!(r["ok"], false, "beyond EOF — {r}");
-    assert_eq!(r["error"]["code"], "pull.suggestion_out_of_range");
+    assert_eq!(r["error"]["code"], "pull.suggestion_invalid");
 
     // Closed PR.
     let close = rpc_json(
@@ -821,7 +840,7 @@ async fn apply_batch_commits_once_across_ranges() {
         &app,
         &cookie,
         &format!(
-            r#"{{"procedure":"pull.suggestions.apply_batch","input":{{"owner":"ownfive","name":"suggfive","number":{number},"comment_ids":["{c1}","{c2}"]}}}}"#
+            r#"{{"procedure":"pull.suggestions.apply_batch","input":{{"owner":"ownfive","name":"suggfive","number":{number},"comment_ids":["{c1}","{c2}","{c1}"]}}}}"#
         ),
     )
     .await;

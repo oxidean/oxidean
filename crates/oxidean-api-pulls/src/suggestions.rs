@@ -12,7 +12,7 @@ use oxidean_core::{
     ApplyPullSuggestionRequest, ApplyPullSuggestionResponse,
 };
 use oxidean_db::{PullCommentRow, PullRow, UserRow};
-use oxidean_git::{DiffResult, FileChange, FlatTreeEntry, TreeEntry, TreeEntryKind};
+use oxidean_git::{DiffResult, FileChange, TreeEntry, TreeEntryKind};
 
 use oxidean_api_core::auth::gate::require_verified;
 use oxidean_api_core::git::{bare_repo_path, branch_tip, web_flow::ensure_web_flow_key};
@@ -28,8 +28,7 @@ use crate::update_branch::resolve_head;
 pub const MAX_BATCH_SUGGESTIONS: usize = 30;
 /// Maximum contents of a file that can be loaded for a suggestion rewrite.
 const MAX_SUGGESTION_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum bounded tree metadata output read to discover a target blob's size.
-const MAX_HEAD_TREE_METADATA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SUGGESTION_MESSAGE_BYTES: usize = 65_535;
 
 fn suggestion_not_found() -> AppError {
     AppError::new(
@@ -51,11 +50,8 @@ fn validate_suggestion_target(entry: &TreeEntry) -> Result<(), AppError> {
     Ok(())
 }
 
-fn head_tree_entry(entries: Vec<FlatTreeEntry>, path: &str) -> Result<FlatTreeEntry, AppError> {
-    entries
-        .into_iter()
-        .find(|entry| entry.path == path)
-        .ok_or_else(|| suggestion_invalid("suggestion target path is absent from the head tree"))
+fn head_tree_entry(entry: Option<TreeEntry>) -> Result<TreeEntry, AppError> {
+    entry.ok_or_else(|| suggestion_invalid("suggestion target path is absent from the head tree"))
 }
 
 fn validate_suggestion_blob_size(size: u64) -> Result<(), AppError> {
@@ -64,6 +60,16 @@ fn validate_suggestion_blob_size(size: u64) -> Result<(), AppError> {
             "suggestion target exceeds the {} MiB size limit",
             MAX_SUGGESTION_FILE_BYTES / (1024 * 1024)
         )));
+    }
+    Ok(())
+}
+
+fn validate_suggestion_message(message: &str) -> Result<(), AppError> {
+    if message.len() > MAX_SUGGESTION_MESSAGE_BYTES {
+        return Err(AppError::new(
+            "rpc.bad_input",
+            format!("commit message exceeds the {MAX_SUGGESTION_MESSAGE_BYTES} byte limit"),
+        ));
     }
     Ok(())
 }
@@ -476,26 +482,20 @@ async fn head_file_text(
     parts: &ApplyContextParts,
     path: &str,
 ) -> Result<String, AppError> {
-    let entries = ctx
+    let entry = ctx
         .git
-        .tree_flat(
-            &parts.head_bare,
-            &parts.head_tip,
-            MAX_HEAD_TREE_METADATA_BYTES,
-        )
+        .ls_tree_entry(&parts.head_bare, &parts.head_tip, path)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "could not inspect head tree for suggestion target");
             suggestion_invalid("could not safely inspect the head tree for this suggestion")
         })?;
-    let entry = head_tree_entry(entries, path)?;
-    validate_suggestion_target(&TreeEntry {
-        mode: entry.mode,
-        kind: entry.kind,
-        oid: entry.oid,
-        name: path.to_string(),
+    let entry = head_tree_entry(entry)?;
+    validate_suggestion_target(&entry)?;
+    let size = entry.size.ok_or_else(|| {
+        suggestion_invalid("could not safely inspect the head tree for this suggestion")
     })?;
-    validate_suggestion_blob_size(entry.size)?;
+    validate_suggestion_blob_size(size)?;
     let bytes = ctx
         .git
         .cat_blob(&parts.head_bare, &parts.head_tip, path)
@@ -667,6 +667,7 @@ mod suggestion_target_tests {
             kind,
             oid: String::new(),
             name: "file".into(),
+            size: None,
         }
     }
 
@@ -691,6 +692,9 @@ pub async fn apply(
             format!("invalid pull.suggestions.apply input: {e}"),
         )
     })?;
+    if let Some(message) = req.message.as_deref() {
+        validate_suggestion_message(message)?;
+    }
     let (pull, parts) = gate(ctx, &req.owner, &req.name, req.number).await?;
     let row = ctx
         .db
@@ -703,6 +707,8 @@ pub async fn apply(
         return Err(suggestion_not_found());
     }
     let suggestion = resolve_suggestion(&row, &pull, index as usize, &parts.head_tip)?;
+    let diff = current_pull_diff(ctx, &pull, &parts).await?;
+    validate_diff_anchor(&diff, &suggestion)?;
     let content = head_file_text(ctx, &parts, &suggestion.path).await?;
     let new_content = splice_lines(
         &content,
@@ -713,8 +719,6 @@ pub async fn apply(
     if new_content == content {
         return Err(suggestion_noop(&suggestion.path, suggestion.start_line));
     }
-    let diff = current_pull_diff(ctx, &pull, &parts).await?;
-    validate_diff_anchor(&diff, &suggestion)?;
     let base_message = req
         .message
         .as_deref()
@@ -723,6 +727,7 @@ pub async fn apply(
         .unwrap_or("Apply suggestion from code review");
     let message =
         message_with_coauthors(ctx, base_message, &[suggestion.author_id], &user.id).await;
+    validate_suggestion_message(&message)?;
     let sha = commit_to_head(
         ctx,
         &pull,
@@ -754,6 +759,9 @@ pub async fn apply_batch(
             format!("invalid pull.suggestions.apply_batch input: {e}"),
         )
     })?;
+    if let Some(message) = req.message.as_deref() {
+        validate_suggestion_message(message)?;
+    }
     if req.comment_ids.is_empty() {
         return Err(AppError::new("rpc.bad_input", "comment_ids is empty"));
     }
@@ -766,7 +774,11 @@ pub async fn apply_batch(
     // keeps earlier splices from shifting later anchors.
     let mut by_path: BTreeMap<String, Vec<ResolvedSuggestion>> = BTreeMap::new();
     let mut authors = Vec::with_capacity(req.comment_ids.len());
+    let mut seen_ids = BTreeSet::new();
     for id in &req.comment_ids {
+        if !seen_ids.insert(id) {
+            continue;
+        }
         let row = ctx
             .db
             .find_pull_comment_by_id(id)
@@ -778,6 +790,10 @@ pub async fn apply_batch(
             .entry(suggestion.path.clone())
             .or_default()
             .push(suggestion);
+    }
+    let diff = current_pull_diff(ctx, &pull, &parts).await?;
+    for suggestion in by_path.values().flatten() {
+        validate_diff_anchor(&diff, suggestion)?;
     }
     let mut changes = Vec::with_capacity(by_path.len());
     let mut applied = 0;
@@ -822,10 +838,6 @@ pub async fn apply_batch(
         };
         return Err(suggestion_noop(path, suggestion.start_line));
     }
-    let diff = current_pull_diff(ctx, &pull, &parts).await?;
-    for suggestion in by_path.values().flatten() {
-        validate_diff_anchor(&diff, suggestion)?;
-    }
     let applied = applied as i64;
     let base_message = req
         .message
@@ -834,6 +846,7 @@ pub async fn apply_batch(
         .filter(|s| !s.is_empty())
         .unwrap_or("Apply suggestions from code review");
     let message = message_with_coauthors(ctx, base_message, &authors, &user.id).await;
+    validate_suggestion_message(&message)?;
     let sha = commit_to_head(ctx, &pull, &parts, &user, &message, changes).await?;
     Ok(ApplyPullSuggestionBatchResponse {
         commit_sha: sha,
@@ -938,9 +951,22 @@ mod tests {
 
     #[test]
     fn missing_head_tree_entry_has_a_domain_error() {
-        let error = super::head_tree_entry(Vec::new(), "missing.txt").unwrap_err();
+        let error = super::head_tree_entry(None).unwrap_err();
         assert_eq!(error.code, "pull.suggestion_invalid");
         assert!(error.message.contains("absent from the head tree"));
+    }
+
+    #[test]
+    fn commit_message_is_bounded_by_the_vcs_message_limit() {
+        assert!(super::validate_suggestion_message(
+            &"x".repeat(super::MAX_SUGGESTION_MESSAGE_BYTES)
+        )
+        .is_ok());
+        let error = super::validate_suggestion_message(
+            &"x".repeat(super::MAX_SUGGESTION_MESSAGE_BYTES + 1),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "rpc.bad_input");
     }
 
     #[test]

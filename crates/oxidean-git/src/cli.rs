@@ -967,6 +967,7 @@ fn parse_ls_tree_line(line: &str) -> Option<TreeEntry> {
     let mode = parts.next()?.to_string();
     let kind = TreeEntryKind::parse(parts.next()?)?;
     let oid = parts.next()?.to_string();
+    let size = parts.next().and_then(|value| value.parse().ok());
     if name.is_empty() || name.contains('\0') {
         return None;
     }
@@ -975,6 +976,7 @@ fn parse_ls_tree_line(line: &str) -> Option<TreeEntry> {
         kind,
         oid,
         name: name.to_string(),
+        size,
     })
 }
 
@@ -2180,7 +2182,12 @@ impl GitBackend for CliGitBackend {
         let repo_str = repo.to_str().ok_or_else(|| {
             GitError::InvalidArg(format!("non-utf8 repo path: {}", repo.display()))
         })?;
-        match run_git_stdout(&["-C", repo_str, "ls-tree", "-z", treeish, "--", &path]).await {
+        let pathspec = format!(":(literal){path}");
+        match run_git_stdout(&[
+            "-C", repo_str, "ls-tree", "-l", "-z", treeish, "--", &pathspec,
+        ])
+        .await
+        {
             Ok(bytes) => {
                 for chunk in bytes.split(|b| *b == 0) {
                     if chunk.is_empty() {
