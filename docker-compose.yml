@@ -58,13 +58,16 @@ services:
         OXIDEAN_CLI_DIST_URL: ${OXIDEAN_CLI_DIST_URL:-}
         OXIDEAN_SOURCE_COMMIT: ${OXIDEAN_SOURCE_COMMIT:-}
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://oxidean:oxidean@postgres:5432/oxidean}
+      DATABASE_URL: ${DATABASE_URL:-postgres://oxidean:***@postgres:5432/oxidean}
       OXIDEAN_ENV: ${OXIDEAN_ENV:-compose}
       OXIDEAN_CORS_ORIGINS: ${OXIDEAN_CORS_ORIGINS:-http://localhost,http://127.0.0.1}
       # Browser-facing origin for magic links + SSO (Traefik :80). Prefer
       # OXIDEAN_COMPOSE_PUBLIC_ORIGIN so a host `make dev` value of
       # OXIDEAN_PUBLIC_ORIGIN=http://localhost:3000 in `.env` does not leak in.
       OXIDEAN_PUBLIC_ORIGIN: ${OXIDEAN_COMPOSE_PUBLIC_ORIGIN:-http://localhost}
+      OXIDEAN_SMTP_URL: ${OXIDEAN_SMTP_URL:-}
+      OXIDEAN_RESEND_API_KEY: ${OXIDEAN_RESEND_API_KEY:-}
+      OXIDEAN_MAIL_FROM: ${OXIDEAN_MAIL_FROM:-}
       OXIDEAN_NOTIFY_EMAIL_ENABLED: ${OXIDEAN_NOTIFY_EMAIL_ENABLED:-}
       API_BIND: 0.0.0.0:8080
       RUST_LOG: ${RUST_LOG:-info}

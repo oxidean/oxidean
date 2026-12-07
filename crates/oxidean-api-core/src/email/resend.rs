@@ -2,6 +2,7 @@
 
 use reqwest::Client;
 use serde_json::json;
+use std::time::Duration;
 
 use crate::email::{EmailError, EmailSender, OutboundEmail};
 
@@ -65,6 +66,7 @@ impl EmailSender for ResendSender {
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("User-Agent", USER_AGENT)
             .json(&body)
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| EmailError::Transport(sanitize_reqwest_error(&e)))?;
