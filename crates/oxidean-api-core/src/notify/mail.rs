@@ -61,7 +61,7 @@ async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, S
         return None;
     }
     let is_private = crate::repo::is_private_visibility(&repo.visibility);
-    let owner = if repo.owner_type == "org" {
+    let owner = if is_org_owner_type(&repo.owner_type) {
         match db.find_organization_by_id(&repo.owner_id).await {
             Ok(Some(o)) => o.slug,
             Ok(None) => return None,
@@ -86,6 +86,10 @@ async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, S
     Some((owner, repo.name, is_private))
 }
 
+fn is_org_owner_type(owner_type: &str) -> bool {
+    owner_type.eq_ignore_ascii_case("org")
+}
+
 /// Actor display name for the body — username, falling back to a neutral
 /// phrase when the actor no longer resolves.
 async fn actor_display_name(db: &Database, actor_id: &str) -> String {
@@ -100,11 +104,18 @@ async fn actor_display_name(db: &Database, actor_id: &str) -> String {
 /// the public origin).
 pub fn subject_path(subject: &NotifySubject, owner: &str, repo: &str) -> String {
     fn path_segment(value: &str) -> String {
-        let mut url = url::Url::parse("https://forge.invalid").expect("static URL");
-        url.path_segments_mut()
-            .expect("base URL supports path segments")
-            .push(value);
-        url.path().trim_start_matches('/').to_string()
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut encoded = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push('%');
+                encoded.push(char::from(HEX[(byte >> 4) as usize]));
+                encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+            }
+        }
+        encoded
     }
 
     match subject.kind {
@@ -404,6 +415,18 @@ mod tests {
             "/alice/app/releases/v1%23rc1"
         );
         assert_eq!(
+            subject_path(&subject("release", 0, "t", Some("v1[0]")), "alice", "app"),
+            "/alice/app/releases/v1%5B0%5D"
+        );
+        assert_eq!(
+            subject_path(
+                &subject("release", 0, "t", Some("a+b!~*'()é")),
+                "alice",
+                "app"
+            ),
+            "/alice/app/releases/a%2Bb!~*'()%C3%A9"
+        );
+        assert_eq!(
             subject_path(&subject("release", 0, "t", None), "alice", "app"),
             "/alice/app/releases"
         );
@@ -431,6 +454,13 @@ mod tests {
             ),
             "/alice/app/commits/refs/heads/feature%231"
         );
+    }
+
+    #[test]
+    fn organization_owner_type_is_case_insensitive() {
+        assert!(is_org_owner_type("org"));
+        assert!(is_org_owner_type("ORG"));
+        assert!(!is_org_owner_type("user"));
     }
 
     #[test]
