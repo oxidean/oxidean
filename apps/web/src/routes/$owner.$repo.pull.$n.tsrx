@@ -322,6 +322,7 @@ function PullDetailPageContent() @{
               repoName={repoName}
               number={number}
               canWrite={canWrite}
+              currentUserId={account.user?.id ?? ""}
               pullState={(pull.state as string) ?? "open"}
               codeownersStatus={pull.codeowners_status}
             />

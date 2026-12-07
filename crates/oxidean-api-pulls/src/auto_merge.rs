@@ -75,9 +75,12 @@ pub async fn enable(ctx: &RpcCtx, input: Value) -> Result<PullPublic, AppError> 
         ));
     }
 
-    ctx.db
+    let armed = ctx
+        .db
         .set_pull_auto_merge(
             &row.id,
+            &row.head_sha,
+            &row.base_ref,
             method.as_str(),
             &user.id,
             req.commit_title.as_deref(),
@@ -85,6 +88,12 @@ pub async fn enable(ctx: &RpcCtx, input: Value) -> Result<PullPublic, AppError> 
         )
         .await
         .map_err(db_err)?;
+    if !armed {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "pull request changed while auto-merge was being enabled",
+        ));
+    }
 
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     emit_pull_event(
@@ -186,7 +195,7 @@ pub async fn disable(ctx: &RpcCtx, input: Value) -> Result<PullPublic, AppError>
         &user.username,
         &user.id,
     )
-    .await;
+    .await?;
 
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     to_public(ctx, &updated).await

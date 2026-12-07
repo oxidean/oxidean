@@ -116,6 +116,17 @@ async fn dialect_pulls_migrate_0016_schema_presence() {
     assert!(settings.allow_merge_commit);
     assert!(settings.allow_squash_merge);
     assert!(settings.allow_rebase_merge);
+    db.patch_repo_merge_settings(&repo.id, Some(false), None, None, Some(true))
+        .await
+        .expect("patch merge settings");
+    let settings = db
+        .get_repo_merge_settings(&repo.id)
+        .await
+        .expect("patched merge settings");
+    assert!(!settings.allow_merge_commit);
+    assert!(settings.allow_squash_merge);
+    assert!(settings.allow_rebase_merge);
+    assert!(settings.allow_auto_merge);
 
     let n = db
         .allocate_next_issue_number(&repo.id)
@@ -666,13 +677,89 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         )
         .await
         .expect("insert pull");
-    db.set_pull_auto_merge(&pull.id, "squash", &author.id, None, None)
+    let claim_id = "claim-merge-cas";
+    assert!(db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            claim_id,
+        )
         .await
-        .expect("arm auto-merge");
+        .expect("claim open pull"));
+    assert!(!db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            "second-claim",
+        )
+        .await
+        .expect("reject competing claim"));
+    assert!(!db
+        .close_pull_and_clear_auto_merge(&pull.id, "2026-12-07T00:00:00Z", &author.id,)
+        .await
+        .expect("close loses to merge claim"));
+    assert!(db
+        .update_pull_head_sha(&pull.id, "racing-head")
+        .await
+        .is_err());
+    assert!(!db
+        .mark_pull_merged(
+            &pull.id,
+            &pull.head_sha,
+            &author.id,
+            "unclaimed-merge-sha",
+            "squash",
+            "2026-12-07T00:00:00Z",
+        )
+        .await
+        .expect("unclaimed write cannot finalize claimed pull"));
+    assert!(db
+        .release_pull_merge_claim(&pull.id, claim_id)
+        .await
+        .expect("release merge claim"));
+
+    assert!(db
+        .set_pull_auto_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            "squash",
+            &author.id,
+            None,
+            None,
+        )
+        .await
+        .expect("arm auto-merge"));
+    let armed = db
+        .list_armed_pulls_for_repo(&repo.id)
+        .await
+        .expect("list armed pulls for repo");
+    assert_eq!(
+        armed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        [pull.id.as_str()]
+    );
 
     db.update_pull_head_sha(&pull.id, "new-head-sha")
         .await
         .expect("advance stored head");
+    assert!(!db
+        .set_pull_auto_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            "squash",
+            &author.id,
+            None,
+            None,
+        )
+        .await
+        .expect("reject stale auto-merge arm"));
     let stale_merge = db
         .mark_pull_merged(
             &pull.id,
@@ -692,6 +779,104 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         .expect("pull exists");
     assert_eq!(still_open.state, "open");
     assert_eq!(still_open.head_sha, "new-head-sha");
+
+    let closed_number = db
+        .allocate_next_issue_number(&repo.id)
+        .await
+        .expect("allocate closed pull number");
+    let closed_pull = db
+        .insert_pull(
+            "p-merge-cas-closed",
+            &repo.id,
+            closed_number,
+            "Closed pull",
+            "body",
+            &author.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "closed-feature",
+            "closed-head",
+            false,
+        )
+        .await
+        .expect("insert pull to close");
+    assert!(db
+        .close_pull_and_clear_auto_merge(&closed_pull.id, "2026-12-07T00:00:00Z", &author.id,)
+        .await
+        .expect("close before merge"));
+    assert!(!db
+        .mark_pull_merged(
+            &closed_pull.id,
+            "closed-head",
+            &author.id,
+            "late-merge-sha",
+            "squash",
+            "2026-12-07T00:01:00Z",
+        )
+        .await
+        .expect("closed pull cannot be marked merged"));
+    let still_closed = db
+        .find_pull_by_id(&closed_pull.id)
+        .await
+        .expect("reload closed pull")
+        .expect("closed pull exists");
+    assert_eq!(still_closed.state, "closed");
+
+    let claimed_number = db
+        .allocate_next_issue_number(&repo.id)
+        .await
+        .expect("allocate claimed pull number");
+    let claimed_pull = db
+        .insert_pull(
+            "p-merge-cas-claimed",
+            &repo.id,
+            claimed_number,
+            "Claimed pull",
+            "body",
+            &author.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "claimed-feature",
+            "claimed-head",
+            false,
+        )
+        .await
+        .expect("insert claimed pull");
+    assert!(db
+        .claim_pull_merge(
+            &claimed_pull.id,
+            &claimed_pull.head_sha,
+            &claimed_pull.base_ref,
+            None,
+            None,
+            "finalizer-claim",
+        )
+        .await
+        .expect("claim finalizer pull"));
+    assert!(db
+        .mark_claimed_pull_merged(
+            &claimed_pull.id,
+            &claimed_pull.head_sha,
+            &author.id,
+            "claimed-merge-sha",
+            "squash",
+            "2026-12-07T00:02:00Z",
+            "finalizer-claim",
+        )
+        .await
+        .expect("finalize claimed pull"));
+    assert!(!db
+        .release_pull_merge_claim(&claimed_pull.id, "finalizer-claim")
+        .await
+        .expect("successful finalizer cleared claim"));
+    let claimed_merged = db
+        .find_pull_by_id(&claimed_pull.id)
+        .await
+        .expect("reload claimed merge")
+        .expect("claimed pull exists");
+    assert_eq!(claimed_merged.state, "merged");
 
     let first_merge = db
         .mark_pull_merged(
@@ -728,4 +913,243 @@ async fn mark_pull_merged_only_records_the_first_merge() {
     assert_eq!(merged.merge_commit_sha.as_deref(), Some("first-merge-sha"));
     assert_eq!(merged.merge_method.as_deref(), Some("squash"));
     assert!(merged.auto_merge_method.is_none());
+}
+
+#[tokio::test]
+async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditional() {
+    use oxidean_db::{QueueMergeClaim, QueueMergeFinalization};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("mq-claims.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    let raw = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("raw connection");
+    let user = db
+        .create_user(
+            "mq-user",
+            "mq-user@example.com",
+            "mquser",
+            Some("hash"),
+            "Queue User",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create user");
+    let repo = db
+        .insert_repository(
+            "mq-repo",
+            &user.id,
+            "user",
+            "mq-claims",
+            "public",
+            "",
+            "main",
+        )
+        .await
+        .expect("create repo");
+
+    let mut pulls = Vec::new();
+    let mut entries = Vec::new();
+    for (index, head) in [(1_i64, "head-one"), (2_i64, "head-two")] {
+        let number = db
+            .allocate_next_issue_number(&repo.id)
+            .await
+            .expect("allocate number");
+        let pull_id = format!("mq-pull-{index}");
+        let pull = db
+            .insert_pull(
+                &pull_id,
+                &repo.id,
+                number,
+                "Queue pull",
+                "",
+                &user.id,
+                "main",
+                "base-sha",
+                &repo.id,
+                &format!("feature-{index}"),
+                head,
+                false,
+            )
+            .await
+            .expect("insert pull");
+        let entry = db
+            .insert_merge_queue_entry(
+                &format!("mq-entry-{index}"),
+                &repo.id,
+                &pull.id,
+                number,
+                "main",
+                &user.id,
+            )
+            .await
+            .expect("insert queue entry");
+        pulls.push(pull);
+        entries.push(entry);
+    }
+    let group = db
+        .insert_merge_group(
+            "mq-group-claims",
+            &repo.id,
+            "main",
+            "base-sha",
+            "refs/heads/gh-readonly-queue/main/group-mq-group-claims",
+            "group-head",
+        )
+        .await
+        .expect("insert merge group");
+    for entry in &entries {
+        db.set_entry_group_and_chain(&entry.id, Some(&group.id), "chain-sha")
+            .await
+            .expect("attach entry to group");
+    }
+    let requests = |prefix: &str| {
+        entries
+            .iter()
+            .zip(&pulls)
+            .map(|(entry, pull)| QueueMergeClaim {
+                entry_id: entry.id.clone(),
+                pull_id: pull.id.clone(),
+                expected_head_sha: pull.head_sha.clone(),
+                base_ref: pull.base_ref.clone(),
+                claim_id: format!("{prefix}:{}", pull.id),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // If the second member is independently claimed, failure to claim the
+    // group must roll back the first member rather than strand a partial set.
+    assert!(db
+        .claim_pull_merge(
+            &pulls[1].id,
+            &pulls[1].head_sha,
+            "main",
+            None,
+            None,
+            "other-owner"
+        )
+        .await
+        .expect("claim competing pull"));
+    let blocked = requests("group-owner-a");
+    assert!(!db
+        .claim_merge_queue_group(&group.id, &blocked)
+        .await
+        .expect("atomic group claim blocked"));
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = ?1",
+        )
+        .bind(&pulls[0].id)
+        .fetch_one(&raw)
+        .await
+        .expect("read first pull claim"),
+        None,
+        "failed all-or-none claim must not leave the first pull claimed"
+    );
+    db.release_pull_merge_claim(&pulls[1].id, "other-owner")
+        .await
+        .expect("release competing claim");
+
+    let winner = requests("group-owner-a");
+    assert!(db
+        .claim_merge_queue_group(&group.id, &winner)
+        .await
+        .expect("claim whole group"));
+    let competitor = requests("group-owner-b");
+    assert!(!db
+        .claim_merge_queue_group(&group.id, &competitor)
+        .await
+        .expect("competing claim rejected"));
+    for (pull, expected) in pulls.iter().zip(&winner) {
+        let actual: Option<String> =
+            sqlx::query_scalar("SELECT merge_claim_id FROM pull_requests WHERE id = ?1")
+                .bind(&pull.id)
+                .fetch_one(&raw)
+                .await
+                .expect("read claim");
+        assert_eq!(actual.as_deref(), Some(expected.claim_id.as_str()));
+    }
+
+    let blocked_dequeue = db
+        .set_merge_queue_entry_state(&entries[0].id, "dequeued", "removed")
+        .await
+        .expect("claimed queue entry cannot be detached")
+        .expect("entry remains present");
+    assert_eq!(blocked_dequeue.state, "queued");
+
+    // A stale destroy cannot change the terminal result; an active publisher
+    // also prevents destroy from winning while the base ref is in flight.
+    assert!(!db
+        .destroy_merge_group_if_unclaimed(&group.id)
+        .await
+        .expect("destroy blocked by active claims"));
+    let finalizations = entries
+        .iter()
+        .zip(&pulls)
+        .zip(&winner)
+        .map(|((entry, pull), claim)| QueueMergeFinalization {
+            entry_id: entry.id.clone(),
+            pull_id: pull.id.clone(),
+            expected_head_sha: pull.head_sha.clone(),
+            merge_commit_sha: "chain-sha".into(),
+            merged_by: user.id.clone(),
+            claim_id: claim.claim_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    let mut invalid_finalizations = finalizations.clone();
+    invalid_finalizations[1].claim_id = "not-the-owner".into();
+    assert!(!db
+        .finalize_merge_queue_group(&group.id, &invalid_finalizations, "2026-12-08T00:00:00Z")
+        .await
+        .expect("failed finalization rolls back"));
+    assert_eq!(
+        db.find_pull_by_repo_number(&repo.id, pulls[0].number)
+            .await
+            .expect("read first pull")
+            .expect("first pull exists")
+            .state,
+        "open",
+        "partial pull updates must roll back with the failed group finalization"
+    );
+    assert_eq!(
+        db.find_merge_group(&group.id)
+            .await
+            .expect("read group after rollback")
+            .expect("group exists")
+            .state,
+        "checking"
+    );
+    assert!(db
+        .finalize_merge_queue_group(&group.id, &finalizations, "2026-12-08T00:00:00Z",)
+        .await
+        .expect("atomic finalization"));
+    assert!(!db
+        .destroy_merge_group_if_unclaimed(&group.id)
+        .await
+        .expect("stale destroy loses"));
+    assert_eq!(
+        db.find_merge_group(&group.id)
+            .await
+            .expect("read terminal group")
+            .expect("group exists")
+            .state,
+        "merged"
+    );
+    assert_eq!(
+        db.set_merge_group_state(&group.id, "destroyed")
+            .await
+            .expect("stale terminal transition")
+            .expect("group exists")
+            .state,
+        "merged",
+        "a stale destroy transition must not replace merged"
+    );
+    assert!(!db
+        .finalize_merge_queue_group(&group.id, &finalizations, "2026-12-08T00:00:00Z",)
+        .await
+        .expect("idempotent finalization retry"));
 }

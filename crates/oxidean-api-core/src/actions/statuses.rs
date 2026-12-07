@@ -41,6 +41,10 @@ fn target_url_for_run(
     Some(format!("{origin}/{owner}/{repo}/actions/runs/{run_id}"))
 }
 
+fn status_head_sha(run: &oxidean_db::ActionRunRow) -> String {
+    crate::auto_merge::source_head_sha(&run.event, run.event_payload_json.as_deref(), &run.head_sha)
+}
+
 /// Upsert a commit status for one Actions job transition.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_job_status(
@@ -94,6 +98,11 @@ pub async fn publish_queued_for_run(
         (Some(o), Some(n)) => target_url_for_run(public_origin, o, n, run_id),
         _ => None,
     };
+    let status_sha = db
+        .find_action_run_by_id(run_id)
+        .await?
+        .map(|run| status_head_sha(&run))
+        .unwrap_or_else(|| head_sha.to_owned());
     for job in db.list_action_jobs_for_run(run_id).await? {
         let desc = match job.status.as_str() {
             "skipped" => "Skipped",
@@ -104,7 +113,7 @@ pub async fn publish_queued_for_run(
         upsert_job_status(
             db,
             repository_id,
-            head_sha,
+            &status_sha,
             workflow_name,
             &job.job_key,
             &job.status,
@@ -136,6 +145,7 @@ pub async fn publish_cancelled_for_run(
         .map(|o| o.trim().trim_end_matches('/'))
         .filter(|o| !o.is_empty())
         .map(|o| format!("{o}/actions/runs/{}", run.id));
+    let status_sha = status_head_sha(&run);
     for job in db.list_action_jobs_for_run(run_id).await? {
         if job.status != "cancelled" {
             continue;
@@ -143,7 +153,7 @@ pub async fn publish_cancelled_for_run(
         upsert_job_status(
             db,
             &run.repository_id,
-            &run.head_sha,
+            &status_sha,
             &run.workflow_name,
             &job.job_key,
             "cancelled",
@@ -173,6 +183,7 @@ pub async fn publish_from_job_update(
         .find_action_run_by_id(&job.run_id)
         .await?
         .ok_or_else(|| "action run not found".to_string())?;
+    let status_sha = status_head_sha(&run);
     let desc = match job_status {
         "in_progress" => "Running",
         "success" => "Completed successfully",
@@ -188,7 +199,7 @@ pub async fn publish_from_job_update(
     upsert_job_status(
         db,
         &run.repository_id,
-        &run.head_sha,
+        &status_sha,
         &run.workflow_name,
         &job.job_key,
         job_status,

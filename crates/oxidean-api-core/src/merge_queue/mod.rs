@@ -491,6 +491,9 @@ pub async fn remove_entry(
         .await
         .map_err(db_err)?
         .ok_or_else(|| AppError::new("merge_queue.internal", "entry vanished"))?;
+    if entry.state != "dequeued" {
+        return Err(conflict("pull merge publication is in progress"));
+    }
     if let Some(pull) = load_pull_for_entry(&deps.db, &entry).await {
         emit_pull_queue_event(
             deps,
@@ -524,16 +527,22 @@ pub async fn destroy_group(
     group: &MergeGroupRow,
     keep_entries: bool,
 ) -> Result<(), AppError> {
+    let destroyed = deps
+        .db
+        .destroy_merge_group_if_unclaimed(&group.id)
+        .await
+        .map_err(db_err)?;
+    if !destroyed {
+        // A competing lander either owns the claims or already won a terminal
+        // transition. Never let a stale destroyer tear down a published group.
+        return Ok(());
+    }
     let entries = deps
         .db
         .list_merge_queue_entries_for_group(&group.id)
         .await
         .map_err(db_err)?;
     let pull_numbers: Vec<i64> = entries.iter().map(|e| e.pull_number).collect();
-    deps.db
-        .set_merge_group_state(&group.id, "destroyed")
-        .await
-        .map_err(db_err)?;
     emit_merge_group(deps, scope, group, "destroyed", &pull_numbers, None).await;
     for entry in entries {
         if keep_entries {
@@ -564,77 +573,134 @@ pub async fn destroy_group(
     Ok(())
 }
 
-/// Land a verified group: fast-forward `base_ref` to the tested chain tip,
-/// mark each PR merged on its chain link, `pull_request` `closed`
-/// (merged=true), then replay the push fan-out for the branch move —
-/// ref events, open-PR synchronize, pages rebuild, `push` workflow runs.
+/// Land a verified group: claim every member together, publish the tested
+/// ref by Git CAS, then atomically finalize all database rows. Stable claim IDs
+/// and recognizing an already-published base make a failed DB finalization
+/// safe to retry after process restart.
 pub async fn land_group(
     deps: &MqDeps,
     scope: &QueueScope,
     group: &MergeGroupRow,
 ) -> Result<(), AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let base_ref = format!("refs/heads/{}", group.base_ref);
     let base_tip = deps
         .git
-        .rev_parse(&bare, &format!("refs/heads/{}", group.base_ref))
+        .rev_parse(&bare, &base_ref)
         .await
-        .unwrap_or_default();
-    if base_tip != group.base_sha {
-        // The base moved under the group (external push or a prior
-        // landing) — the verified tree is stale. GitHub destroys and
-        // re-forms on the new tip; entries stay queued.
+        .map_err(|error| invalid(&format!("read queue base before landing: {error}")))?;
+    if base_tip != group.base_sha && base_tip != group.head_sha {
         return destroy_group(deps, scope, group, true).await;
     }
-    deps.git
-        .update_ref(
-            &bare,
-            &format!("refs/heads/{}", group.base_ref),
-            &group.head_sha,
-        )
-        .await
-        .map_err(|e| invalid(&format!("queue landing failed: {e}")))?;
-    deps.db
-        .set_merge_group_state(&group.id, "merged")
-        .await
-        .map_err(db_err)?;
 
     let entries = deps
         .db
         .list_merge_queue_entries_for_group(&group.id)
         .await
         .map_err(db_err)?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if entries.is_empty() {
+        return Err(invalid("merge queue group has no entries"));
+    }
+    let mut members = Vec::with_capacity(entries.len());
+    let mut claim_requests = Vec::with_capacity(entries.len());
+    let mut finalizations = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let merge_sha = if entry.chain_sha.is_empty() {
-            group.head_sha.as_str()
-        } else {
-            entry.chain_sha.as_str()
-        };
-        deps.db
-            .set_merge_queue_entry_state(&entry.id, "merged", "")
-            .await
-            .map_err(db_err)?;
         let Some(pull) = load_pull_for_entry(&deps.db, entry).await else {
-            continue;
+            return destroy_group(deps, scope, group, true).await;
         };
+        if pull.state != "open" {
+            return destroy_group(deps, scope, group, true).await;
+        }
+        let claim_id = group.id.clone();
+        let merge_sha = if entry.chain_sha.is_empty() {
+            group.head_sha.clone()
+        } else {
+            entry.chain_sha.clone()
+        };
+        claim_requests.push(oxidean_db::QueueMergeClaim {
+            entry_id: entry.id.clone(),
+            pull_id: pull.id.clone(),
+            expected_head_sha: pull.head_sha.clone(),
+            base_ref: pull.base_ref.clone(),
+            claim_id: claim_id.clone(),
+        });
+        finalizations.push(oxidean_db::QueueMergeFinalization {
+            entry_id: entry.id.clone(),
+            pull_id: pull.id.clone(),
+            expected_head_sha: pull.head_sha.clone(),
+            merge_commit_sha: merge_sha,
+            merged_by: entry.enqueued_by.clone(),
+            claim_id,
+        });
+        members.push((entry.clone(), pull));
+    }
+    let claimed = deps
+        .db
+        .claim_merge_queue_group(&group.id, &claim_requests)
+        .await
+        .map_err(db_err)?;
+    if !claimed {
+        let current = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
+        if current.is_none_or(|g| g.state != "checking") {
+            return Ok(());
+        }
+        return Err(conflict(
+            "merge queue group could not claim every pull atomically",
+        ));
+    }
+
+    if base_tip == group.base_sha {
+        if let Err(error) = deps
+            .git
+            .update_ref_if_matches(&bare, &base_ref, &group.base_sha, &group.head_sha)
+            .await
+        {
+            // Git's response may be lost after publication. If reading the ref
+            // is also unavailable, retain every claim for a deterministic retry.
+            let published = deps
+                .git
+                .rev_parse(&bare, &base_ref)
+                .await
+                .map_err(|read_error| {
+                    invalid(&format!(
+                        "queue landing outcome is unknown ({error}); base read failed ({read_error}); retry the completed check suite"
+                    ))
+                })?;
+            if published != group.head_sha {
+                return Err(invalid(&format!(
+                    "queue landing did not publish (base is {published}): {error}; claims retained for retry or operator recovery"
+                )));
+            }
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let finalized = deps
+        .db
+        .finalize_merge_queue_group(&group.id, &finalizations, &now)
+        .await
+        .map_err(db_err)?;
+    if !finalized {
+        let current = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
+        if current.is_some_and(|g| g.state == "merged") {
+            // Another concurrent lander completed the same group. It owns the
+            // one-time event fan-out; do not emit duplicates here.
+            return Ok(());
+        }
+        return Err(invalid(
+            "published queue group could not be finalized; retry the completed check suite",
+        ));
+    }
+
+    for (entry, pull) in &members {
+        let merge_sha = finalizations
+            .iter()
+            .find(|item| item.entry_id == entry.id)
+            .map(|item| item.merge_commit_sha.as_str())
+            .unwrap_or(&group.head_sha);
         let merger = username_of(&deps.db, &entry.enqueued_by)
             .await
             .unwrap_or_else(|| "oxidean[bot]".into());
-        let marked = deps
-            .db
-            .mark_pull_merged(
-                &pull.id,
-                &pull.head_sha,
-                &entry.enqueued_by,
-                merge_sha,
-                "merge",
-                &now,
-            )
-            .await
-            .map_err(db_err)?;
-        if !marked {
-            continue;
-        }
         crate::pull::refs::sync_merge_ref(
             deps.git.as_ref(),
             &deps.repos_dir,
@@ -655,11 +721,13 @@ pub async fn land_group(
             Some(&subject),
         )
         .await;
-        if let Ok(bare) = crate::git::bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name) {
+        if let Ok(pull_bare) =
+            crate::git::bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)
+        {
             crate::repo::record_authored_merge(
                 &deps.db,
                 deps.git.clone(),
-                bare,
+                pull_bare,
                 &scope.repo_id,
                 &group.base_ref,
                 merge_sha,
@@ -672,7 +740,7 @@ pub async fn land_group(
             &scope.owner,
             &scope.name,
             &scope.repo_id,
-            &pull,
+            pull,
             "closed",
             &merger,
             &entry.enqueued_by,
@@ -693,7 +761,7 @@ pub async fn land_group(
             &deps.db,
             deps.git.as_ref(),
             &deps.repos_dir,
-            &pull,
+            pull,
             &scope.owner,
             &scope.name,
             &head_owner,
@@ -916,10 +984,16 @@ pub async fn dequeue_entry_for_pull(
             return Ok(());
         };
         let rode_group = entry.group_id.clone();
-        deps.db
+        let updated = deps
+            .db
             .set_merge_queue_entry_state(&entry.id, "dequeued", reason)
             .await
             .map_err(db_err)?;
+        if updated.is_none_or(|updated| updated.state != "dequeued") {
+            // The group's all-or-none publisher owns the pull; do not detach
+            // its queue entry while Git publication is in flight.
+            return Ok(());
+        }
         emit_pull_queue_event(
             deps,
             &scope,

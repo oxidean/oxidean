@@ -98,7 +98,7 @@ pub use issues::{
 };
 pub use lfs::LfsObjectRow;
 pub use mcp_settings::McpSettingsRow;
-pub use merge_queue::{MergeGroupRow, MergeQueueEntryRow};
+pub use merge_queue::{MergeGroupRow, MergeQueueEntryRow, QueueMergeClaim, QueueMergeFinalization};
 pub use milestones::MilestoneRow;
 pub use mirrors::{RepositoryMirrorRefResultRow, RepositoryMirrorRow};
 pub use notifications::NotificationRow;
@@ -1611,8 +1611,17 @@ impl Database {
         state: &str,
         closed_at: Option<&str>,
         closed_by: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::set_state(self.require_pool()?, id, state, closed_at, closed_by).await
+    }
+
+    pub async fn close_pull_and_clear_auto_merge(
+        &self,
+        id: &str,
+        closed_at: &str,
+        closed_by: &str,
+    ) -> Result<bool, String> {
+        pulls::close_and_clear_auto_merge(self.require_pool()?, id, closed_at, closed_by).await
     }
 
     pub async fn get_repo_merge_settings(
@@ -1620,6 +1629,25 @@ impl Database {
         repo_id: &str,
     ) -> Result<RepoMergeSettingsRow, String> {
         pulls::get_merge_settings(self.require_pool()?, repo_id).await
+    }
+
+    pub async fn patch_repo_merge_settings(
+        &self,
+        repo_id: &str,
+        allow_merge_commit: Option<bool>,
+        allow_squash_merge: Option<bool>,
+        allow_rebase_merge: Option<bool>,
+        allow_auto_merge: Option<bool>,
+    ) -> Result<(), String> {
+        pulls::patch_merge_settings(
+            self.require_pool()?,
+            repo_id,
+            allow_merge_commit,
+            allow_squash_merge,
+            allow_rebase_merge,
+            allow_auto_merge,
+        )
+        .await
     }
 
     pub async fn set_repo_merge_settings(
@@ -1642,17 +1670,22 @@ impl Database {
     }
 
     /// Arm auto-merge on a pull (COL-07).
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_pull_auto_merge(
         &self,
         id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
         method: &str,
         set_by: &str,
         commit_title: Option<&str>,
         commit_message: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::set_pull_auto_merge(
             self.require_pool()?,
             id,
+            expected_head_sha,
+            expected_base_ref,
             method,
             set_by,
             commit_title,
@@ -1662,8 +1695,34 @@ impl Database {
     }
 
     /// Disarm auto-merge — explicit disable, head push, retarget, close.
-    pub async fn clear_pull_auto_merge(&self, id: &str) -> Result<(), String> {
+    pub async fn clear_pull_auto_merge(&self, id: &str) -> Result<bool, String> {
         pulls::clear_pull_auto_merge(self.require_pool()?, id).await
+    }
+
+    /// Claim a pull for the interval between final eligibility checks and publication.
+    pub async fn claim_pull_merge(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
+        expected_auto_merge_method: Option<&str>,
+        expected_auto_merge_set_by: Option<&str>,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pulls::claim_pull_merge(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            expected_base_ref,
+            expected_auto_merge_method,
+            expected_auto_merge_set_by,
+            claim_id,
+        )
+        .await
+    }
+
+    pub async fn release_pull_merge_claim(&self, id: &str, claim_id: &str) -> Result<bool, String> {
+        pulls::release_pull_merge_claim(self.require_pool()?, id, claim_id).await
     }
 
     /// Open pulls armed for auto-merge whose head is `head_sha`.
@@ -1673,6 +1732,11 @@ impl Database {
         head_sha: &str,
     ) -> Result<Vec<PullRow>, String> {
         pulls::list_armed_pulls_for_head(self.require_pool()?, repo_id, head_sha).await
+    }
+
+    /// Open pulls in a repository that are armed for auto-merge.
+    pub async fn list_armed_pulls_for_repo(&self, repo_id: &str) -> Result<Vec<PullRow>, String> {
+        pulls::list_armed_pulls_for_repo(self.require_pool()?, repo_id).await
     }
 
     pub async fn set_repo_forked_from(
@@ -1725,6 +1789,30 @@ impl Database {
             merge_commit_sha,
             merge_method,
             merged_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_claimed_pull_merged(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        merged_by: &str,
+        merge_commit_sha: &str,
+        merge_method: &str,
+        merged_at: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pulls::mark_merged_claimed(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            merged_by,
+            merge_commit_sha,
+            merge_method,
+            merged_at,
+            claim_id,
         )
         .await
     }
@@ -3064,6 +3152,33 @@ impl Database {
         state: &str,
     ) -> Result<Option<MergeGroupRow>, String> {
         merge_queue::set_merge_group_state(self.require_pool()?, id, state).await
+    }
+
+    pub async fn claim_merge_queue_group(
+        &self,
+        group_id: &str,
+        claims: &[QueueMergeClaim],
+    ) -> Result<bool, String> {
+        merge_queue::claim_merge_queue_group(self.require_pool()?, group_id, claims).await
+    }
+
+    pub async fn finalize_merge_queue_group(
+        &self,
+        group_id: &str,
+        finalizations: &[QueueMergeFinalization],
+        merged_at: &str,
+    ) -> Result<bool, String> {
+        merge_queue::finalize_merge_queue_group(
+            self.require_pool()?,
+            group_id,
+            finalizations,
+            merged_at,
+        )
+        .await
+    }
+
+    pub async fn destroy_merge_group_if_unclaimed(&self, group_id: &str) -> Result<bool, String> {
+        merge_queue::destroy_merge_group_if_unclaimed(self.require_pool()?, group_id).await
     }
 
     pub async fn find_merge_group(&self, id: &str) -> Result<Option<MergeGroupRow>, String> {

@@ -41,6 +41,7 @@ fn approving_reviewer_ids(
         .into_iter()
         .filter(|review| {
             review.state == "approved"
+                && review.dismissed_at.is_none()
                 && (!dismiss_stale_reviews || review.commit_sha.as_deref() == Some(head_sha))
         })
         .map(|review| review.author_id.clone())
@@ -63,13 +64,25 @@ pub async fn evaluate_merge_gate(
     eff: &crate::protection::EffectiveProtection,
     row: &oxidean_db::PullRow,
     merge_method: Option<String>,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     if row.draft {
         return Err(AppError::new(
             "pull.merge_blocked",
             "draft pull requests cannot be merged",
         ));
     }
+    let path_for_anc = bare_repo_path(repos_dir, &accessible.owner_username, &accessible.row.name)?;
+    let live_base_sha = git
+        .rev_parse(&path_for_anc, &row.base_ref)
+        .await
+        .map_err(|e| {
+            AppError::new(
+                "pull.merge_blocked",
+                format!("base branch lookup failed: {e}"),
+            )
+        })?;
+    let mut live_row = row.clone();
+    live_row.base_sha.clone_from(&live_base_sha);
     let reviews = db.list_pull_reviews(&row.id).await.map_err(db_err)?;
     let approving_reviewer_ids =
         approving_reviewer_ids(&reviews, &row.head_sha, eff.dismiss_stale_reviews);
@@ -113,10 +126,9 @@ pub async fn evaluate_merge_gate(
             status_by_context.insert(name, state);
         }
     }
-    let path_for_anc = bare_repo_path(repos_dir, &accessible.owner_username, &accessible.row.name)?;
-    let head_up_to_date = git_is_ancestor(&path_for_anc, &row.base_sha, &row.head_sha)
+    let head_up_to_date = git_is_ancestor(&path_for_anc, &live_base_sha, &row.head_sha)
         .await
-        .unwrap_or(true);
+        .unwrap_or(false);
     let (codeowners_approved, codeowners_errors) = if eff.require_code_owner_reviews {
         let current_head_approving_reviewer_ids =
             super::codeowners::current_head_approved_user_ids(&reviews, &row.head_sha);
@@ -127,7 +139,7 @@ pub async fn evaluate_merge_gate(
             super::codeowners::EvaluationInput {
                 repository: &accessible.row,
                 base_owner: &accessible.owner_username,
-                pull: row,
+                pull: &live_row,
                 approved_user_ids: &current_head_approving_reviewer_ids,
                 required: true,
             },
@@ -151,13 +163,14 @@ pub async fn evaluate_merge_gate(
         codeowners_approved,
         codeowners_errors,
         head_sha: row.head_sha.clone(),
-        base_sha: row.base_sha.clone(),
+        base_sha: live_base_sha.clone(),
         head_up_to_date,
         merge_method,
         is_draft: row.draft,
         status_by_context,
     };
-    evaluate_merge(eff, accessible.capability, &merge_input)
+    evaluate_merge(eff, accessible.capability, &merge_input)?;
+    Ok(live_base_sha)
 }
 
 #[cfg(test)]
@@ -204,5 +217,13 @@ mod tests {
             approving_reviewer_ids(&reviews, "head", true),
             ["reviewer".to_string()]
         );
+    }
+
+    #[test]
+    fn dismissed_approval_does_not_count() {
+        let mut dismissed = review("approved", Some(1), "2026-11-23T11:00:00Z", "head");
+        dismissed.dismissed_at = Some("2026-11-23T11:01:00Z".into());
+
+        assert!(approving_reviewer_ids(&[dismissed], "head", false).is_empty());
     }
 }

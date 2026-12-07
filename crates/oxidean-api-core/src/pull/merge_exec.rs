@@ -8,10 +8,7 @@ use crate::git::{bare_repo_path, quota::refresh_repo_size_bytes};
 use crate::merge_queue::{repo_coords, MqDeps, QueueScope};
 use crate::mirror::notify_mirror_after_local_mutation;
 use crate::notify;
-use crate::pull::{
-    closing_refs, db_err, emit_pull_event_db, ensure_head_objects_in_base, notify_actions_for_pull,
-    refs,
-};
+use crate::pull::{closing_refs, db_err, emit_pull_event_db, notify_actions_for_pull, refs};
 use crate::webhook::dispatch;
 use oxidean_core::{AppError, MergeMethod};
 use oxidean_db::PullRow;
@@ -23,9 +20,23 @@ pub struct MergeActor<'a> {
     pub login: &'a str,
 }
 
+pub fn method_enabled(settings: &oxidean_db::RepoMergeSettingsRow, method: MergeMethod) -> bool {
+    match method {
+        MergeMethod::Merge => settings.allow_merge_commit,
+        MergeMethod::Squash => settings.allow_squash_merge,
+        MergeMethod::Rebase => settings.allow_rebase_merge,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MergeOptions<'a> {
     pub method: MergeMethod,
+    pub expected_base_sha: Option<&'a str>,
+    pub expected_auto_merge_method: Option<&'a str>,
+    pub expected_auto_merge_set_by: Option<&'a str>,
+    /// Existing claim acquired before the auto-merge gate check. Manual merge
+    /// calls leave this unset and the executor claims atomically itself.
+    pub merge_claim: Option<&'a str>,
     pub commit_title: Option<&'a str>,
     pub commit_message: Option<&'a str>,
     pub delete_branch: bool,
@@ -42,8 +53,79 @@ pub async fn execute(
     options: MergeOptions<'_>,
     actor: &MergeActor<'_>,
 ) -> Result<String, AppError> {
+    let claim_id = if let Some(claim_id) = options.merge_claim {
+        claim_id.to_owned()
+    } else {
+        let claim_id = uuid::Uuid::new_v4().to_string();
+        let claimed = deps
+            .db
+            .claim_pull_merge(
+                &row.id,
+                &row.head_sha,
+                &row.base_ref,
+                options.expected_auto_merge_method,
+                options.expected_auto_merge_set_by,
+                &claim_id,
+            )
+            .await
+            .map_err(db_err)?;
+        if !claimed {
+            return Err(AppError::new(
+                "pull.invalid_state",
+                "pull request changed or is already being merged",
+            ));
+        }
+        claim_id
+    };
+    let result = execute_claimed(deps, scope, row, options, actor, &claim_id).await;
+    if result.is_err() {
+        if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
+            tracing::error!(pull = %row.id, error = %error, "failed to release pull merge claim");
+        }
+    }
+    result
+}
+
+async fn execute_claimed(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+    options: MergeOptions<'_>,
+    actor: &MergeActor<'_>,
+    claim_id: &str,
+) -> Result<String, AppError> {
     let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
-    ensure_head_objects_in_base(&deps.db, deps.git.as_ref(), &deps.repos_dir, &path, row).await?;
+    let current = deps
+        .db
+        .find_pull_by_id(&row.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
+    if current.state != "open"
+        || current.head_sha != row.head_sha
+        || current.base_ref != row.base_ref
+        || current.draft
+        || options.expected_auto_merge_method.is_some_and(|method| {
+            current.auto_merge_method.as_deref() != Some(method)
+                || current.auto_merge_set_by.as_deref() != options.expected_auto_merge_set_by
+        })
+    {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "pull request changed before merge publication",
+        ));
+    }
+    let settings = deps
+        .db
+        .get_repo_merge_settings(&current.repo_id)
+        .await
+        .map_err(db_err)?;
+    if !method_enabled(&settings, options.method) {
+        return Err(AppError::new(
+            "pull.merge_disabled",
+            "the selected merge method is disabled for this repository",
+        ));
+    }
 
     let message = options
         .commit_title
@@ -62,27 +144,46 @@ pub async fn execute(
     // Pre-merge base tip — rebase merges rewrite several commits so the
     // merge result's first parent is not the old tip; the recorded
     // attribution range needs the tip the worktree merged onto.
-    let base_tip = deps
-        .git
-        .rev_parse(&path, &row.base_ref)
-        .await
-        .ok()
-        .filter(|s| !s.is_empty());
+    let base_tip = match options.expected_base_sha {
+        Some(expected) => expected.to_string(),
+        None => deps
+            .git
+            .rev_parse(&path, &row.base_ref)
+            .await
+            .map_err(|e| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("base branch lookup failed: {e}"),
+                )
+            })?,
+    };
 
     let sha = match options.method {
         MergeMethod::Merge => {
             deps.git
-                .merge_commit(&path, &row.base_ref, &row.head_sha, &full_message)
+                .merge_commit_at_base(
+                    &path,
+                    &row.base_ref,
+                    &base_tip,
+                    &row.head_sha,
+                    &full_message,
+                )
                 .await
         }
         MergeMethod::Squash => {
             deps.git
-                .squash_merge(&path, &row.base_ref, &row.head_sha, &full_message)
+                .squash_merge_at_base(
+                    &path,
+                    &row.base_ref,
+                    &base_tip,
+                    &row.head_sha,
+                    &full_message,
+                )
                 .await
         }
         MergeMethod::Rebase => {
             deps.git
-                .rebase_merge(&path, &row.base_ref, &row.head_sha)
+                .rebase_merge_at_base(&path, &row.base_ref, &base_tip, &row.head_sha)
                 .await
         }
     }
@@ -98,13 +199,14 @@ pub async fn execute(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let marked = deps
         .db
-        .mark_pull_merged(
+        .mark_claimed_pull_merged(
             &row.id,
             &row.head_sha,
             actor.id,
             &sha,
             options.method.as_str(),
             &now,
+            claim_id,
         )
         .await
         .map_err(db_err)?;
@@ -159,7 +261,7 @@ pub async fn execute(
         &scope.repo_id,
         &row.base_ref,
         &sha,
-        base_tip.as_deref(),
+        Some(&base_tip),
     )
     .await;
 
@@ -177,7 +279,9 @@ pub async fn execute(
 
     if row.base_ref == scope.default_branch {
         let mut close_refs = closing_refs::closing_refs(&row.body);
-        close_refs.extend(closing_refs::closing_refs(&full_message));
+        if !matches!(options.method, MergeMethod::Rebase) {
+            close_refs.extend(closing_refs::closing_refs(&full_message));
+        }
         let mut seen = std::collections::HashSet::new();
         close_refs.retain(|r| {
             seen.insert((

@@ -274,6 +274,12 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
             "only open pull requests can be merged",
         ));
     }
+    if row.draft {
+        return Err(AppError::new(
+            "pull.merge_blocked",
+            "draft pull requests cannot be merged",
+        ));
+    }
     let settings = ctx
         .db
         .get_repo_merge_settings(&accessible.row.id)
@@ -301,32 +307,46 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
         _ => {}
     }
 
-    // Phase 13 / PR-08: shared protection evaluate against base branch (D-22).
+    let bare = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    )?;
+    oxidean_api_core::pull::ensure_head_objects_in_base(
+        &ctx.db,
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &bare,
+        &row,
+    )
+    .await?;
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    if !ctx
+        .db
+        .claim_pull_merge(&row.id, &row.head_sha, &row.base_ref, None, None, &claim_id)
+        .await
+        .map_err(db_err)?
     {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "pull request changed or is already being merged",
+        ));
+    }
+    // Recheck settings and the full gate under the claim. From this point,
+    // pull state edits and close/disarm lose to this merge publication.
+    let gate_result: Result<Option<String>, AppError> = async {
+        let current_settings = ctx.db.get_repo_merge_settings(&accessible.row.id).await.map_err(db_err)?;
+        if !oxidean_api_core::pull::merge_exec::method_enabled(&current_settings, req.method) {
+            return Err(AppError::new("pull.merge_disabled", "the selected merge method is disabled for this repository"));
+        }
         let eff = effective_for_branch(&ctx.db, &accessible.row.id, &row.base_ref).await?;
+        if eff.required_merge_queue {
+            return Err(AppError::new(
+                "pull.merge_queue_required",
+                "merge queue is required for the base branch — add this pull request to the merge queue instead",
+            ));
+        }
         if eff.matched {
-            // GitHub's "Require merge queue" ruleset — direct merges are
-            // never permitted; `merge_queue.enqueue` routes the PR through
-            // group verification instead.
-            if eff.required_merge_queue {
-                return Err(AppError::new(
-                    "pull.merge_queue_required",
-                    "merge queue is required for the base branch — add this pull request to the merge queue instead",
-                ));
-            }
-            let bare = bare_repo_path(
-                &ctx.repos_dir,
-                &accessible.owner_username,
-                &accessible.row.name,
-            )?;
-            oxidean_api_core::pull::ensure_head_objects_in_base(
-                &ctx.db,
-                ctx.git.as_ref(),
-                &ctx.repos_dir,
-                &bare,
-                &row,
-            )
-            .await?;
             evaluate_merge_gate(
                 &ctx.db,
                 ctx.git.as_ref(),
@@ -334,15 +354,19 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
                 &accessible,
                 &eff,
                 &row,
-                Some(match req.method {
-                    MergeMethod::Merge => "merge".into(),
-                    MergeMethod::Squash => "squash".into(),
-                    MergeMethod::Rebase => "rebase".into(),
-                }),
-            )
-            .await?;
+                Some(req.method.as_str().to_owned()),
+            ).await.map(Some)
+        } else {
+            Ok(None)
         }
-    }
+    }.await;
+    let expected_base_sha = match gate_result {
+        Ok(sha) => sha,
+        Err(error) => {
+            let _ = ctx.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            return Err(error);
+        }
+    };
 
     // Shared executor (COL-07): the auto-merge fire path runs the same
     // post-gate merge + fan-out with the enabling user as actor.
@@ -352,6 +376,10 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
         &row,
         oxidean_api_core::pull::merge_exec::MergeOptions {
             method: req.method,
+            expected_base_sha: expected_base_sha.as_deref(),
+            expected_auto_merge_method: None,
+            expected_auto_merge_set_by: None,
+            merge_claim: Some(&claim_id),
             commit_title: req.commit_title.as_deref(),
             commit_message: req.commit_message.as_deref(),
             delete_branch: req.delete_branch.unwrap_or(false),
@@ -406,29 +434,30 @@ pub async fn merge_settings_update(
         )
     })?;
     let accessible = acl::resolve_for_admin(ctx, &req.owner, &req.name).await?;
+    ctx.db
+        .patch_repo_merge_settings(
+            &accessible.row.id,
+            req.allow_merge_commit,
+            req.allow_squash_merge,
+            req.allow_rebase_merge,
+            req.allow_auto_merge,
+        )
+        .await
+        .map_err(db_err)?;
+    oxidean_api_core::auto_merge::maybe_fire_for_repo(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &accessible.row.id,
+    )
+    .await;
     let current = ctx
         .db
         .get_repo_merge_settings(&accessible.row.id)
         .await
         .map_err(db_err)?;
-    let allow_merge = req.allow_merge_commit.unwrap_or(current.allow_merge_commit);
-    let allow_squash = req.allow_squash_merge.unwrap_or(current.allow_squash_merge);
-    let allow_rebase = req.allow_rebase_merge.unwrap_or(current.allow_rebase_merge);
-    let allow_auto = req.allow_auto_merge.unwrap_or(current.allow_auto_merge);
-    ctx.db
-        .set_repo_merge_settings(
-            &accessible.row.id,
-            allow_merge,
-            allow_squash,
-            allow_rebase,
-            allow_auto,
-        )
-        .await
-        .map_err(db_err)?;
     Ok(RepoMergeSettings {
-        allow_merge_commit: allow_merge,
-        allow_squash_merge: allow_squash,
-        allow_rebase_merge: allow_rebase,
-        allow_auto_merge: allow_auto,
+        allow_merge_commit: current.allow_merge_commit,
+        allow_squash_merge: current.allow_squash_merge,
+        allow_rebase_merge: current.allow_rebase_merge,
+        allow_auto_merge: current.allow_auto_merge,
     })
 }

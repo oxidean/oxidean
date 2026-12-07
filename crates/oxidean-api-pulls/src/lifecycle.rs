@@ -270,13 +270,17 @@ pub async fn close(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic,
         ));
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    ctx.db
-        .set_pull_state(&row.id, "closed", Some(&now), Some(&user.id))
+    let closed = ctx
+        .db
+        .close_pull_and_clear_auto_merge(&row.id, &now, &user.id)
         .await
         .map_err(db_err)?;
-    // COL-07: a closed pull can't keep an arm — clear without emitting a
-    // separate event (the `closed` lifecycle covers it).
-    let _ = ctx.db.clear_pull_auto_merge(&row.id).await;
+    if !closed {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "only open pull requests can be closed",
+        ));
+    }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     let subject = notify::subject_for_pull(&updated);
     let recipients = notify::pull_participant_ids(&ctx.db, &updated.id, &updated.author_id).await;
@@ -319,10 +323,17 @@ pub async fn reopen(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             "only closed (unmerged) pull requests can be reopened",
         ));
     }
-    ctx.db
+    let reopened = ctx
+        .db
         .set_pull_state(&row.id, "open", None, None)
         .await
         .map_err(db_err)?;
+    if !reopened {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "only closed pull requests can be reopened",
+        ));
+    }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     // API-06: self-heal the pull head ref for PRs opened before the namespace
     // existed (or after a ref write was lost).
@@ -480,6 +491,8 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             .mark_pull_line_comments_outdated(&row.id)
             .await
             .map_err(db_err)?;
+    }
+    if head_changed || base_ref != row.base_ref {
         // COL-07: retarget or head-move disarms auto-merge — the gate
         // evaluated a different change.
         let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
@@ -494,7 +507,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             &user.username,
             &user.id,
         )
-        .await;
+        .await?;
     }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if head_changed || base_changed {

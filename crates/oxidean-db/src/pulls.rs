@@ -979,12 +979,13 @@ pub async fn set_state(
     state: &str,
     closed_at: Option<&str>,
     closed_by: Option<&str>,
-) -> Result<(), String> {
-    match pool {
+) -> Result<bool, String> {
+    let affected = match pool {
         DbPool::Sqlite(p) => {
             sqlx::query(
                 "UPDATE pull_requests SET state = ?1, closed_at = ?2, closed_by = ?3,
-                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?4",
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now')
+                 WHERE id = ?4 AND state = 'closed'",
             )
             .bind(state)
             .bind(closed_at)
@@ -992,12 +993,13 @@ pub async fn set_state(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("set pull state failed: {e}"))?;
+            .map_err(|e| format!("set pull state failed: {e}"))?
+            .rows_affected()
         }
         DbPool::Postgres(p) => {
             sqlx::query(
                 "UPDATE pull_requests SET state = $1, closed_at = $2::timestamptz, closed_by = $3,
-                 updated_at = now() WHERE id = $4",
+                 updated_at = now() WHERE id = $4 AND state = 'closed'",
             )
             .bind(state)
             .bind(closed_at)
@@ -1005,13 +1007,14 @@ pub async fn set_state(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("set pull state failed: {e}"))?;
+            .map_err(|e| format!("set pull state failed: {e}"))?
+            .rows_affected()
         }
         DbPool::MySql(p) => {
             sqlx::query(
                 "UPDATE pull_requests SET state = ?, \
                  closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), \
-                 closed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                 closed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'closed'",
             )
             .bind(state)
             .bind(closed_at)
@@ -1019,10 +1022,69 @@ pub async fn set_state(
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| format!("set pull state failed: {e}"))?;
+            .map_err(|e| format!("set pull state failed: {e}"))?
+            .rows_affected()
         }
-    }
-    Ok(())
+    };
+    Ok(affected > 0)
+}
+
+pub async fn close_and_clear_auto_merge(
+    pool: &DbPool,
+    id: &str,
+    closed_at: &str,
+    closed_by: &str,
+) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'closed', closed_at = ?2, closed_by = ?3,
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now')
+                 WHERE id = ?1 AND state = 'open' AND merge_claim_id IS NULL",
+            )
+            .bind(id)
+            .bind(closed_at)
+            .bind(closed_by)
+            .execute(p)
+            .await
+            .map_err(|e| format!("close pull failed: {e}"))?
+            .rows_affected()
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'closed', closed_at = $2::timestamptz, closed_by = $3,
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = now() WHERE id = $1 AND state = 'open' AND merge_claim_id IS NULL",
+            )
+            .bind(id)
+            .bind(closed_at)
+            .bind(closed_by)
+            .execute(p)
+            .await
+            .map_err(|e| format!("close pull failed: {e}"))?
+            .rows_affected()
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'closed',
+                 closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
+                 closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND merge_claim_id IS NULL",
+            )
+            .bind(closed_at)
+            .bind(closed_by)
+            .bind(id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("close pull failed: {e}"))?
+            .rows_affected()
+        }
+    };
+    Ok(affected > 0)
 }
 
 pub async fn get_merge_settings(
@@ -1148,99 +1210,175 @@ pub async fn set_merge_settings(
     Ok(())
 }
 
+pub async fn patch_merge_settings(
+    pool: &DbPool,
+    repo_id: &str,
+    allow_merge_commit: Option<bool>,
+    allow_squash_merge: Option<bool>,
+    allow_rebase_merge: Option<bool>,
+    allow_auto_merge: Option<bool>,
+) -> Result<(), String> {
+    let merge = allow_merge_commit.map(i32::from);
+    let squash = allow_squash_merge.map(i32::from);
+    let rebase = allow_rebase_merge.map(i32::from);
+    let auto = allow_auto_merge.map(i32::from);
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE repositories SET allow_merge_commit = COALESCE(?1, allow_merge_commit),
+                 allow_squash_merge = COALESCE(?2, allow_squash_merge),
+                 allow_rebase_merge = COALESCE(?3, allow_rebase_merge),
+                 allow_auto_merge = COALESCE(?4, allow_auto_merge) WHERE id = ?5",
+            )
+            .bind(merge)
+            .bind(squash)
+            .bind(rebase)
+            .bind(auto)
+            .bind(repo_id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("patch merge settings failed: {e}"))?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE repositories SET allow_merge_commit = COALESCE($1, allow_merge_commit),
+                 allow_squash_merge = COALESCE($2, allow_squash_merge),
+                 allow_rebase_merge = COALESCE($3, allow_rebase_merge),
+                 allow_auto_merge = COALESCE($4, allow_auto_merge) WHERE id = $5",
+            )
+            .bind(allow_merge_commit)
+            .bind(allow_squash_merge)
+            .bind(allow_rebase_merge)
+            .bind(allow_auto_merge)
+            .bind(repo_id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("patch merge settings failed: {e}"))?;
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(
+                "UPDATE repositories SET allow_merge_commit = COALESCE(?, allow_merge_commit),
+                 allow_squash_merge = COALESCE(?, allow_squash_merge),
+                 allow_rebase_merge = COALESCE(?, allow_rebase_merge),
+                 allow_auto_merge = COALESCE(?, allow_auto_merge) WHERE id = ?",
+            )
+            .bind(merge)
+            .bind(squash)
+            .bind(rebase)
+            .bind(auto)
+            .bind(repo_id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("patch merge settings failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Arm auto-merge on a pull (COL-07) — stores the method, the enabling
 /// user, and the optional commit title/body GitHub's GraphQL input takes.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_pull_auto_merge(
     pool: &DbPool,
     id: &str,
+    expected_head_sha: &str,
+    expected_base_ref: &str,
     method: &str,
     set_by: &str,
     commit_title: Option<&str>,
     commit_message: Option<&str>,
-) -> Result<(), String> {
-    match pool {
-        DbPool::Sqlite(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = ?2, auto_merge_set_by = ?3,
-                 auto_merge_commit_title = ?4, auto_merge_commit_message = ?5 WHERE id = ?1",
-            )
-            .bind(id)
-            .bind(method)
-            .bind(set_by)
-            .bind(commit_title)
-            .bind(commit_message)
-            .execute(p)
-            .await
-            .map_err(|e| format!("set pull auto_merge failed: {e}"))?;
-        }
-        DbPool::Postgres(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = $2, auto_merge_set_by = $3,
-                 auto_merge_commit_title = $4, auto_merge_commit_message = $5 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(method)
-            .bind(set_by)
-            .bind(commit_title)
-            .bind(commit_message)
-            .execute(p)
-            .await
-            .map_err(|e| format!("set pull auto_merge failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = ?, auto_merge_set_by = ?,
-                 auto_merge_commit_title = ?, auto_merge_commit_message = ? WHERE id = ?",
-            )
-            .bind(method)
-            .bind(set_by)
-            .bind(commit_title)
-            .bind(commit_message)
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("set pull auto_merge failed: {e}"))?;
-        }
-    }
-    Ok(())
+) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = ?4, auto_merge_set_by = ?5,
+                 auto_merge_commit_title = ?6, auto_merge_commit_message = ?7
+                 WHERE id = ?1 AND state = 'open' AND head_sha = ?2 AND base_ref = ?3
+                 AND merge_claim_id IS NULL",
+        )
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .bind(method)
+        .bind(set_by)
+        .bind(commit_title)
+        .bind(commit_message)
+        .execute(p)
+        .await
+        .map_err(|e| format!("set pull auto_merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::Postgres(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = $4, auto_merge_set_by = $5,
+                 auto_merge_commit_title = $6, auto_merge_commit_message = $7
+                 WHERE id = $1 AND state = 'open' AND head_sha = $2 AND base_ref = $3
+                 AND merge_claim_id IS NULL",
+        )
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .bind(method)
+        .bind(set_by)
+        .bind(commit_title)
+        .bind(commit_message)
+        .execute(p)
+        .await
+        .map_err(|e| format!("set pull auto_merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::MySql(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = ?, auto_merge_set_by = ?,
+                 auto_merge_commit_title = ?, auto_merge_commit_message = ?
+                 WHERE id = ? AND state = 'open' AND head_sha = ? AND base_ref = ?
+                 AND merge_claim_id IS NULL",
+        )
+        .bind(method)
+        .bind(set_by)
+        .bind(commit_title)
+        .bind(commit_message)
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .execute(p)
+        .await
+        .map_err(|e| format!("set pull auto_merge failed: {e}"))?
+        .rows_affected(),
+    };
+    Ok(affected > 0)
 }
 
 /// Disarm auto-merge — explicit disable, head push, retarget, close.
-pub async fn clear_pull_auto_merge(pool: &DbPool, id: &str) -> Result<(), String> {
-    match pool {
-        DbPool::Sqlite(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
-                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL WHERE id = ?1",
-            )
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("clear pull auto_merge failed: {e}"))?;
-        }
-        DbPool::Postgres(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
-                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL WHERE id = $1",
-            )
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("clear pull auto_merge failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
-                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL WHERE id = ?",
-            )
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("clear pull auto_merge failed: {e}"))?;
-        }
-    }
-    Ok(())
+pub async fn clear_pull_auto_merge(pool: &DbPool, id: &str) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL
+                 WHERE id = ?1 AND auto_merge_method IS NOT NULL AND merge_claim_id IS NULL",
+        )
+        .bind(id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("clear pull auto_merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::Postgres(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL
+                 WHERE id = $1 AND auto_merge_method IS NOT NULL AND merge_claim_id IS NULL",
+        )
+        .bind(id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("clear pull auto_merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::MySql(p) => sqlx::query(
+            "UPDATE pull_requests SET auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL
+                 WHERE id = ? AND auto_merge_method IS NOT NULL AND merge_claim_id IS NULL",
+        )
+        .bind(id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("clear pull auto_merge failed: {e}"))?
+        .rows_affected(),
+    };
+    Ok(affected > 0)
 }
 
 /// Open pulls armed for auto-merge whose head is `head_sha` — the fire-path
@@ -1301,6 +1439,64 @@ pub async fn list_armed_pulls_for_head(
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 out.push(map_pull!(r));
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Open pulls in a repository that are armed for auto-merge.
+pub async fn list_armed_pulls_for_repo(
+    pool: &DbPool,
+    repo_id: &str,
+) -> Result<Vec<PullRow>, String> {
+    let sql = format!(
+        "SELECT {cols} FROM pull_requests
+         WHERE repo_id = {ph} AND state = 'open' AND auto_merge_method IS NOT NULL",
+        cols = match pool {
+            DbPool::Sqlite(_) => PULL_COLS,
+            DbPool::Postgres(_) => PULL_COLS_PG,
+            DbPool::MySql(_) => PULL_COLS_MYSQL,
+        },
+        ph = "%PH%"
+    );
+    match pool {
+        DbPool::Sqlite(p) => {
+            let sql = sql.replace("%PH%", "?");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(repo_id)
+                .fetch_all(p)
+                .await
+                .map_err(|e| format!("list armed pulls failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(map_pull!(row));
+            }
+            Ok(out)
+        }
+        DbPool::Postgres(p) => {
+            let sql = sql.replace("%PH%", "$1");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(repo_id)
+                .fetch_all(p)
+                .await
+                .map_err(|e| format!("list armed pulls failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(map_pull!(row));
+            }
+            Ok(out)
+        }
+        DbPool::MySql(p) => {
+            let sql = sql.replace("%PH%", "?");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(repo_id)
+                .fetch_all(p)
+                .await
+                .map_err(|e| format!("list armed pulls failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(map_pull!(row));
             }
             Ok(out)
         }
@@ -1377,54 +1573,156 @@ pub async fn update_fields(
     base_sha: &str,
 ) -> Result<(), String> {
     let draft_i: i64 = if draft { 1 } else { 0 };
-    match pool {
-        DbPool::Sqlite(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4,
-                 base_sha = ?5, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6",
-            )
-            .bind(title)
-            .bind(body)
-            .bind(draft_i)
-            .bind(base_ref)
-            .bind(base_sha)
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("update pull failed: {e}"))?;
-        }
-        DbPool::Postgres(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4,
-                 base_sha = $5, updated_at = now() WHERE id = $6",
-            )
-            .bind(title)
-            .bind(body)
-            .bind(draft)
-            .bind(base_ref)
-            .bind(base_sha)
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("update pull failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?,
-                 base_sha = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            )
-            .bind(title)
-            .bind(body)
-            .bind(draft_i)
-            .bind(base_ref)
-            .bind(base_sha)
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("update pull failed: {e}"))?;
-        }
+    let affected = match pool {
+        DbPool::Sqlite(p) => sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND merge_claim_id IS NULL")
+            .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id)
+            .execute(p).await.map_err(|e| format!("update pull failed: {e}"))?.rows_affected(),
+        DbPool::Postgres(p) => sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, updated_at = now() WHERE id = $6 AND merge_claim_id IS NULL")
+            .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id)
+            .execute(p).await.map_err(|e| format!("update pull failed: {e}"))?.rows_affected(),
+        DbPool::MySql(p) => sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND merge_claim_id IS NULL")
+            .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id)
+            .execute(p).await.map_err(|e| format!("update pull failed: {e}"))?.rows_affected(),
+    };
+    if affected == 0 && pull_merge_claim_id(pool, id).await?.is_some() {
+        return Err("pull merge publication is in progress".into());
     }
     Ok(())
+}
+
+async fn pull_merge_claim_id(pool: &DbPool, id: &str) -> Result<Option<String>, String> {
+    match pool {
+        DbPool::Sqlite(p) => sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(p)
+        .await
+        .map(|claim| claim.flatten())
+        .map_err(|e| format!("read pull merge claim failed: {e}")),
+        DbPool::Postgres(p) => sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(p)
+        .await
+        .map(|claim| claim.flatten())
+        .map_err(|e| format!("read pull merge claim failed: {e}")),
+        DbPool::MySql(p) => sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(p)
+        .await
+        .map(|claim| claim.flatten())
+        .map_err(|e| format!("read pull merge claim failed: {e}")),
+    }
+}
+
+/// Atomically reserve an open pull for merge publication. Auto-merge callers
+/// pass the expected arm; manual merge callers pass `None` for both fields.
+pub async fn claim_pull_merge(
+    pool: &DbPool,
+    id: &str,
+    expected_head_sha: &str,
+    expected_base_ref: &str,
+    expected_auto_merge_method: Option<&str>,
+    expected_auto_merge_set_by: Option<&str>,
+    claim_id: &str,
+) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = ?6
+             WHERE id = ?1 AND state = 'open' AND draft = 0 AND head_sha = ?2
+               AND base_ref = ?3 AND merge_claim_id IS NULL
+               AND (?4 IS NULL OR auto_merge_method = ?4)
+               AND (?5 IS NULL OR auto_merge_set_by = ?5)",
+        )
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .bind(expected_auto_merge_method)
+        .bind(expected_auto_merge_set_by)
+        .bind(claim_id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("claim pull merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::Postgres(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = $6
+             WHERE id = $1 AND state = 'open' AND draft = false AND head_sha = $2
+               AND base_ref = $3 AND merge_claim_id IS NULL
+               AND ($4::text IS NULL OR auto_merge_method = $4)
+               AND ($5::text IS NULL OR auto_merge_set_by = $5)",
+        )
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .bind(expected_auto_merge_method)
+        .bind(expected_auto_merge_set_by)
+        .bind(claim_id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("claim pull merge failed: {e}"))?
+        .rows_affected(),
+        DbPool::MySql(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = ?
+             WHERE id = ? AND state = 'open' AND draft = 0 AND head_sha = ?
+               AND base_ref = ? AND merge_claim_id IS NULL
+               AND (? IS NULL OR auto_merge_method = ?)
+               AND (? IS NULL OR auto_merge_set_by = ?)",
+        )
+        .bind(claim_id)
+        .bind(id)
+        .bind(expected_head_sha)
+        .bind(expected_base_ref)
+        .bind(expected_auto_merge_method)
+        .bind(expected_auto_merge_method)
+        .bind(expected_auto_merge_set_by)
+        .bind(expected_auto_merge_set_by)
+        .execute(p)
+        .await
+        .map_err(|e| format!("claim pull merge failed: {e}"))?
+        .rows_affected(),
+    };
+    Ok(affected > 0)
+}
+
+pub async fn release_pull_merge_claim(
+    pool: &DbPool,
+    id: &str,
+    claim_id: &str,
+) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = ?1 AND merge_claim_id = ?2",
+        )
+        .bind(id)
+        .bind(claim_id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("release pull merge claim failed: {e}"))?
+        .rows_affected(),
+        DbPool::Postgres(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = $1 AND merge_claim_id = $2",
+        )
+        .bind(id)
+        .bind(claim_id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("release pull merge claim failed: {e}"))?
+        .rows_affected(),
+        DbPool::MySql(p) => sqlx::query(
+            "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = ? AND merge_claim_id = ?",
+        )
+        .bind(id)
+        .bind(claim_id)
+        .execute(p)
+        .await
+        .map_err(|e| format!("release pull merge claim failed: {e}"))?
+        .rows_affected(),
+    };
+    Ok(affected > 0)
 }
 
 pub async fn mark_merged(
@@ -1443,7 +1741,7 @@ pub async fn mark_merged(
                  merge_method = ?3, merged_at = ?4, closed_at = ?4, closed_by = ?1,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open' AND head_sha = ?6",
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open' AND head_sha = ?6 AND merge_claim_id IS NULL",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1462,7 +1760,7 @@ pub async fn mark_merged(
                  merge_method = $3, merged_at = $4::timestamptz, closed_at = $4::timestamptz, closed_by = $1,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = now() WHERE id = $5 AND state = 'open' AND head_sha = $6",
+                 updated_at = now() WHERE id = $5 AND state = 'open' AND head_sha = $6 AND merge_claim_id IS NULL",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1483,7 +1781,7 @@ pub async fn mark_merged(
                  closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
                  closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND head_sha = ?",
+                  updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND head_sha = ? AND merge_claim_id IS NULL",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1493,6 +1791,86 @@ pub async fn mark_merged(
             .bind(merged_by)
             .bind(id)
             .bind(expected_head_sha)
+            .execute(p)
+            .await
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
+        }
+    };
+    Ok(affected > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn mark_merged_claimed(
+    pool: &DbPool,
+    id: &str,
+    expected_head_sha: &str,
+    merged_by: &str,
+    merge_commit_sha: &str,
+    merge_method: &str,
+    merged_at: &str,
+    claim_id: &str,
+) -> Result<bool, String> {
+    let affected = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'merged', merged_by = ?1, merge_commit_sha = ?2,
+                 merge_method = ?3, merged_at = ?4, closed_at = ?4, closed_by = ?1,
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL,
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open' AND head_sha = ?6 AND merge_claim_id = ?7",
+            )
+            .bind(merged_by)
+            .bind(merge_commit_sha)
+            .bind(merge_method)
+            .bind(merged_at)
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(claim_id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'merged', merged_by = $1, merge_commit_sha = $2,
+                 merge_method = $3, merged_at = $4::timestamptz, closed_at = $4::timestamptz, closed_by = $1,
+                 auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL,
+                 updated_at = now() WHERE id = $5 AND state = 'open' AND head_sha = $6 AND merge_claim_id = $7",
+            )
+            .bind(merged_by)
+            .bind(merge_commit_sha)
+            .bind(merge_method)
+            .bind(merged_at)
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(claim_id)
+            .execute(p)
+            .await
+            .map_err(|e| format!("mark merged failed: {e}"))?
+            .rows_affected()
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(
+                "UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?,
+                 merge_method = ?,
+                 merged_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
+                 closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
+                 closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
+                 auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL,
+                  updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND head_sha = ? AND merge_claim_id = ?",
+            )
+            .bind(merged_by)
+            .bind(merge_commit_sha)
+            .bind(merge_method)
+            .bind(merged_at)
+            .bind(merged_at)
+            .bind(merged_by)
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(claim_id)
             .execute(p)
             .await
             .map_err(|e| format!("mark merged failed: {e}"))?
@@ -2147,36 +2525,16 @@ pub async fn set_pull_milestone(
 }
 
 pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Result<(), String> {
-    match pool {
-        DbPool::Postgres(p) => {
-            sqlx::query("UPDATE pull_requests SET head_sha = $2, updated_at = NOW() WHERE id = $1")
-                .bind(id)
-                .bind(head_sha)
-                .execute(p)
-                .await
-                .map_err(|e| format!("update head_sha failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET head_sha = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?",
-            )
-            .bind(head_sha)
-            .bind(id)
-            .execute(p)
-            .await
-            .map_err(|e| format!("update head_sha failed: {e}"))?;
-        }
-        DbPool::Sqlite(p) => {
-            sqlx::query(
-                "UPDATE pull_requests SET head_sha = ?2,
- updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?1",
-            )
-            .bind(id)
-            .bind(head_sha)
-            .execute(p)
-            .await
-            .map_err(|e| format!("update head_sha failed: {e}"))?;
-        }
+    let affected = match pool {
+        DbPool::Postgres(p) => sqlx::query("UPDATE pull_requests SET head_sha = $2, updated_at = NOW() WHERE id = $1 AND merge_claim_id IS NULL")
+            .bind(id).bind(head_sha).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
+        DbPool::MySql(p) => sqlx::query("UPDATE pull_requests SET head_sha = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND merge_claim_id IS NULL")
+            .bind(head_sha).bind(id).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
+        DbPool::Sqlite(p) => sqlx::query("UPDATE pull_requests SET head_sha = ?2, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?1 AND merge_claim_id IS NULL")
+            .bind(id).bind(head_sha).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
+    };
+    if affected == 0 && pull_merge_claim_id(pool, id).await?.is_some() {
+        return Err("pull merge publication is in progress".into());
     }
     Ok(())
 }

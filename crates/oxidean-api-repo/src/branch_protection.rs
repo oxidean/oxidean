@@ -159,6 +159,11 @@ pub async fn create(
         .await
         .map_err(db_err)?;
     notify_actions_rule(ctx, &accessible, "created", &rule_payload(&row)).await;
+    oxidean_api_core::auto_merge::maybe_fire_for_repo(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &accessible.row.id,
+    )
+    .await;
     Ok(row_public(&row))
 }
 
@@ -202,6 +207,11 @@ pub async fn update(
         .await
         .map_err(db_err)?;
     notify_actions_rule(ctx, &accessible, "edited", &rule_payload(&row)).await;
+    oxidean_api_core::auto_merge::maybe_fire_for_repo(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &accessible.row.id,
+    )
+    .await;
     Ok(row_public(&row))
 }
 
@@ -218,6 +228,11 @@ pub async fn delete(ctx: &RpcCtx, input: serde_json::Value) -> Result<serde_json
         .delete_branch_protection_rule(&accessible.row.id, &req.id)
         .await
         .map_err(db_err)?;
+    oxidean_api_core::auto_merge::maybe_fire_for_repo(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &accessible.row.id,
+    )
+    .await;
     // The row is gone at this point — the id is all the payload needs.
     notify_actions_rule(
         ctx,

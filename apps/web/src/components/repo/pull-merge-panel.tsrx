@@ -14,6 +14,7 @@ type PullMergePanelProps = {
   repoName: string;
   number: number;
   canWrite: boolean;
+  currentUserId: string;
   pullState: string;
   codeownersStatus?: {
     required: boolean;
@@ -139,12 +140,21 @@ export function PullMergePanel(props: PullMergePanelProps) @{
       if (!res.ok) throw new Error(res.error.message || NETWORK_ERROR);
       return res.data;
     },
-    enabled: props.canWrite && props.pullState === "open",
+    enabled: props.pullState === "open",
   });
 
   const settings: RepoMergeSettings | undefined = settingsQ.data;
   const queue = queueQ.data;
+  const enabledMethods: MergeMethod[] = [];
+  if (!settings || settings.allow_merge_commit) enabledMethods.push("merge");
+  if (!settings || settings.allow_squash_merge) enabledMethods.push("squash");
+  if (!settings || settings.allow_rebase_merge) enabledMethods.push("rebase");
+  const activeMethod = enabledMethods.includes(method) ? method : (enabledMethods[0] ?? "merge");
   const armed = pullQ.data?.auto_merge ?? null;
+  const canDisableAutoMerge =
+    props.canWrite ||
+    (!!props.currentUserId &&
+      (armed?.set_by === props.currentUserId || pullQ.data?.author_id === props.currentUserId));
 
   async function invalidatePull() {
     await Promise.all([
@@ -165,7 +175,7 @@ export function PullMergePanel(props: PullMergePanelProps) @{
       owner: props.owner,
       name: props.repoName,
       number: props.number,
-      method,
+      method: activeMethod,
       delete_branch: deleteBranch,
     });
     setBusy(false);
@@ -231,7 +241,7 @@ export function PullMergePanel(props: PullMergePanelProps) @{
       owner: props.owner,
       name: props.repoName,
       number: props.number,
-      method,
+      method: activeMethod,
     });
     setBusy(false);
     if (!res.ok) {
@@ -265,6 +275,29 @@ export function PullMergePanel(props: PullMergePanelProps) @{
         (props.codeownersStatus.file_present || props.codeownersStatus.errors.length > 0)
       ) {
         <PullCodeownersStatus status={props.codeownersStatus} />;
+      }
+      @if (armed) {
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/40 px-2 py-1.5"
+          data-testid="pull-auto-merge-armed"
+        >
+          <p className="text-sm text-muted-foreground">
+            {
+              `Auto-merge enabled by ${armed.set_by_username || "a collaborator"} — ${armed.method} when checks pass` as string
+            }
+          </p>
+          @if (canDisableAutoMerge) {
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              data-testid="pull-auto-merge-disable"
+              onClick={() => void disableAutoMerge()}
+            >
+              Disable auto-merge
+            </Button>;
+          }
+        </div>;
       }
       <div />
     </>;
@@ -354,7 +387,7 @@ export function PullMergePanel(props: PullMergePanelProps) @{
                   <button
                     type="button"
                     className={
-                      (method === "merge"
+                      (activeMethod === "merge"
                         ? "rounded-md bg-muted px-2 py-1 text-sm font-medium"
                         : "rounded-md px-2 py-1 text-sm text-muted-foreground") as string
                     }
@@ -370,7 +403,7 @@ export function PullMergePanel(props: PullMergePanelProps) @{
                   <button
                     type="button"
                     className={
-                      (method === "squash"
+                      (activeMethod === "squash"
                         ? "rounded-md bg-muted px-2 py-1 text-sm font-medium"
                         : "rounded-md px-2 py-1 text-sm text-muted-foreground") as string
                     }
@@ -386,7 +419,7 @@ export function PullMergePanel(props: PullMergePanelProps) @{
                   <button
                     type="button"
                     className={
-                      (method === "rebase"
+                      (activeMethod === "rebase"
                         ? "rounded-md bg-muted px-2 py-1 text-sm font-medium"
                         : "rounded-md px-2 py-1 text-sm text-muted-foreground") as string
                     }
@@ -406,10 +439,17 @@ export function PullMergePanel(props: PullMergePanelProps) @{
                 />
                 Delete head branch after merge
               </label>
-              <Button type="button" disabled={busy} onClick={() => void merge()}>
+              <Button
+                type="button"
+                disabled={busy || enabledMethods.length === 0}
+                onClick={() => void merge()}
+              >
                 Merge pull request
               </Button>
-              @if (settings?.allow_auto_merge) {
+              @if (
+                armed ||
+                (settings?.allow_auto_merge && enabledMethods.length > 0)
+              ) {
                 <>
                   @if (armed) {
                     <div

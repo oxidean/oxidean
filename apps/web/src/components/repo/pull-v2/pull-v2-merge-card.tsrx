@@ -30,6 +30,7 @@ type PullV2MergeCardProps = {
   repoName: string;
   number: number;
   canWrite: boolean;
+  currentUserId: string;
   pullState: string;
   draft: boolean;
   headSha: string;
@@ -231,6 +232,10 @@ export function PullV2MergeCard(props: PullV2MergeCardProps) @{
   const settings: RepoMergeSettings | undefined = settingsQ.data;
   const queue = queueQ.data;
   const armed = pullQ.data?.auto_merge ?? null;
+  const canDisableAutoMerge =
+    props.canWrite ||
+    (!!props.currentUserId &&
+      (armed?.set_by === props.currentUserId || pullQ.data?.author_id === props.currentUserId));
 
   const checkRuns = checksQ.data?.check_runs ?? [];
   const failingChecks = checkRuns.filter(isFailingRun).length;
@@ -632,7 +637,7 @@ export function PullV2MergeCard(props: PullV2MergeCardProps) @{
                 `Auto-merge enabled by ${armed.set_by_username || "a collaborator"} — merges with ${armed.method} when checks and approvals pass.` as string
               }
             </p>
-            @if (props.canWrite) {
+            @if (canDisableAutoMerge) {
               <button
                 type="button"
                 className="rounded-md border border-border px-1.5 py-0.5 text-[12px] text-foreground hover:bg-muted disabled:opacity-50"
@@ -762,7 +767,7 @@ export function PullV2MergeCard(props: PullV2MergeCardProps) @{
                         <Button
                           type="button"
                           size="sm"
-                          disabled={busy || props.draft}
+                          disabled={busy}
                           title={
                             props.draft
                               ? "Mark the pull request ready first"
@@ -821,7 +826,9 @@ export function PullV2MergeCard(props: PullV2MergeCardProps) @{
                       <Button
                         type="button"
                         size="sm"
-                        disabled={busy || props.draft}
+                        disabled={
+                          busy || props.draft || enabledMethods.length === 0
+                        }
                         title={
                           props.draft
                             ? "Mark the pull request ready first"
@@ -840,13 +847,14 @@ export function PullV2MergeCard(props: PullV2MergeCardProps) @{
                       </Button>
                       @if (
                         settings?.allow_auto_merge &&
+                        enabledMethods.length > 0 &&
                         !armed
                       ) {
                         <Button
                           type="button"
                           size="sm"
                           variant="secondary"
-                          disabled={busy || props.draft}
+                          disabled={busy}
                           title="Merge automatically when checks and approvals pass"
                           data-testid="pull-v2-auto-merge-enable"
                           onClick={() => void enableAutoMerge()}

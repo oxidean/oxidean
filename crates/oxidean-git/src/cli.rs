@@ -2912,7 +2912,34 @@ impl GitBackend for CliGitBackend {
         head_sha: &str,
         message: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, message, MergeMode::MergeCommit).await
+        merge_via_worktree(
+            repo,
+            base_ref,
+            None,
+            head_sha,
+            message,
+            MergeMode::MergeCommit,
+        )
+        .await
+    }
+
+    async fn merge_commit_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            message,
+            MergeMode::MergeCommit,
+        )
+        .await
     }
 
     async fn test_merge_commit(
@@ -2992,7 +3019,26 @@ impl GitBackend for CliGitBackend {
         head_sha: &str,
         message: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, message, MergeMode::Squash).await
+        merge_via_worktree(repo, base_ref, None, head_sha, message, MergeMode::Squash).await
+    }
+
+    async fn squash_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            message,
+            MergeMode::Squash,
+        )
+        .await
     }
 
     async fn rebase_merge(
@@ -3001,7 +3047,25 @@ impl GitBackend for CliGitBackend {
         base_ref: &str,
         head_sha: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, "rebase", MergeMode::Rebase).await
+        merge_via_worktree(repo, base_ref, None, head_sha, "rebase", MergeMode::Rebase).await
+    }
+
+    async fn rebase_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            "rebase",
+            MergeMode::Rebase,
+        )
+        .await
     }
 
     async fn fetch_ref_from(
@@ -4102,6 +4166,33 @@ impl GitBackend for CliGitBackend {
         run_git(&["-C", repo_s, "update-ref", refname, sha]).await
     }
 
+    async fn update_ref_if_matches(
+        &self,
+        repo: &Path,
+        refname: &str,
+        expected_old_sha: &str,
+        new_sha: &str,
+    ) -> Result<(), GitError> {
+        let refname = validate_treeish(refname)?;
+        if !refname.starts_with("refs/") {
+            return Err(GitError::InvalidArg(format!(
+                "update_ref requires a fully-qualified refs/* name: {refname}"
+            )));
+        }
+        let expected_old_sha = validate_treeish(expected_old_sha)?;
+        let new_sha = validate_treeish(new_sha)?;
+        let repo_s = repo_str(repo)?;
+        run_git(&[
+            "-C",
+            repo_s,
+            "update-ref",
+            refname,
+            new_sha,
+            expected_old_sha,
+        ])
+        .await
+    }
+
     async fn set_head_branch(&self, repo: &Path, branch: &str) -> Result<(), GitError> {
         let branch = validate_treeish(branch)?;
         if branch.starts_with("refs/") || branch.contains(':') || branch.is_empty() {
@@ -4651,6 +4742,7 @@ fn uuid_like() -> String {
 async fn merge_via_worktree(
     bare: &Path,
     base_ref: &str,
+    expected_base_sha: Option<&str>,
     head_sha: &str,
     message: &str,
     mode: MergeMode,
@@ -4695,6 +4787,9 @@ async fn merge_via_worktree(
         String::from_utf8_lossy(&run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?)
             .trim()
             .to_string();
+    if expected_base_sha.is_some_and(|expected| expected != base_sha) {
+        return Err(GitError::Process("base branch moved before merge".into()));
+    }
     let base_tree = String::from_utf8_lossy(
         &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
     )

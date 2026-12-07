@@ -326,6 +326,45 @@ async fn merge_queue_required_enqueues_and_lands() {
             .unwrap()
             .unwrap();
     suite(&t.db, &repo.id, head_sha, "completed", Some("success")).await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, n)
+            .await
+            .unwrap()
+            .unwrap();
+    let competing_claim = "competing-merge";
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            competing_claim,
+        )
+        .await
+        .unwrap());
+    after_suite_completed(&t.deps(), &repo.id, head_sha, "success").await;
+
+    let base_sha = t
+        .git
+        .rev_parse(&t.bare("q1", "train"), "refs/heads/main")
+        .await
+        .unwrap();
+    assert_ne!(base_sha, head_sha);
+    assert_eq!(
+        t.db.find_pull_by_repo_number(&repo.id, n)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "open"
+    );
+    assert!(t
+        .db
+        .release_pull_merge_claim(&pull.id, competing_claim)
+        .await
+        .unwrap());
     after_suite_completed(&t.deps(), &repo.id, head_sha, "success").await;
 
     let base_sha = t

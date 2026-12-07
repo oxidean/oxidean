@@ -438,7 +438,8 @@ pub async fn synchronize_pull_after_head_move(
             actor_login,
             actor_id,
         )
-        .await;
+        .await
+        .map_err(|e| e.message)?;
     }
     // API-06: keep refs/pull/{N}/head tracking the new head tip. The ref lives
     // in the PR's *base* repo — for fork heads `sync_head_ref` fetches the

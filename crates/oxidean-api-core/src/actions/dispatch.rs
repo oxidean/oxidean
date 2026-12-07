@@ -75,6 +75,11 @@ pub async fn enqueue_run_with_auto_merge(
     hold_for_approval: bool,
     default_title: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
+    let source_head_sha = crate::auto_merge::source_head_sha(
+        event,
+        event_payload.map(serde_json::Value::to_string).as_deref(),
+        head_sha,
+    );
     let (run_id, job_ids) = enqueue_run(
         &deps.db,
         repository_id,
@@ -102,7 +107,7 @@ pub async fn enqueue_run_with_auto_merge(
             crate::auto_merge::spawn_maybe_fire_for_head(
                 deps,
                 repository_id.to_string(),
-                head_sha.to_string(),
+                source_head_sha,
             );
         }
         Ok(_) => {}

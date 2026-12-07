@@ -746,6 +746,21 @@ pub trait GitBackend: Send + Sync {
         message: &str,
     ) -> Result<String, GitError>;
 
+    async fn merge_commit_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.merge_commit(repo, base_ref, head_sha, message).await
+    }
+
     /// Build a test-merge commit of `head_sha` into `base_sha` inside `repo`
     /// without moving any branch — `merge-tree --write-tree` + `commit-tree`
     /// with parents `(base_sha, head_sha)`. Conflicts → [`GitError::Process`].
@@ -768,6 +783,21 @@ pub trait GitBackend: Send + Sync {
         message: &str,
     ) -> Result<String, GitError>;
 
+    async fn squash_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.squash_merge(repo, base_ref, head_sha, message).await
+    }
+
     /// Rebase commits reachable from `head_sha` (not in `base_ref`) onto `base_ref`,
     /// then fast-forward `base_ref` to the rebased tip.
     async fn rebase_merge(
@@ -776,6 +806,20 @@ pub trait GitBackend: Send + Sync {
         base_ref: &str,
         head_sha: &str,
     ) -> Result<String, GitError>;
+
+    async fn rebase_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.rebase_merge(repo, base_ref, head_sha).await
+    }
 
     /// Fetch objects for `refname` from another bare repo into `dest` (fork heads).
     async fn fetch_ref_from(
@@ -994,6 +1038,20 @@ pub trait GitBackend: Send + Sync {
     /// (e.g. `refs/pull/*` in API-06) that no push path may write; callers must
     /// ensure `sha` resolves to an object already present in `repo`.
     async fn update_ref(&self, repo: &Path, refname: &str, sha: &str) -> Result<(), GitError>;
+
+    async fn update_ref_if_matches(
+        &self,
+        repo: &Path,
+        refname: &str,
+        expected_old_sha: &str,
+        new_sha: &str,
+    ) -> Result<(), GitError> {
+        let actual = self.rev_parse(repo, refname).await?;
+        if actual != expected_old_sha {
+            return Err(GitError::Process("ref moved before update".into()));
+        }
+        self.update_ref(repo, refname, new_sha).await
+    }
 
     /// Repoint the bare `HEAD` symref at `refs/heads/<branch>`
     /// (`git symbolic-ref HEAD …`) — used when a migration discovers the

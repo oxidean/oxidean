@@ -806,15 +806,21 @@ pub async fn runs_update(
     roll_suite(ctx, &row.check_suite_id).await?;
 
     let env_name = ctx.env_name.clone();
-    if stored.status == "completed" && row.status != "completed" {
-        dispatch::emit_check_run_webhook(&ctx.db, &stored, "completed", &env_name).await;
-        notify_actions_check_run(ctx, &accessible, &stored, "completed", &user).await;
+    if stored.status == "completed"
+        && (row.status != "completed"
+            || stored.name != row.name
+            || stored.conclusion != row.conclusion)
+    {
         oxidean_api_core::auto_merge::maybe_fire_for_head(
             &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
             &stored.repository_id,
             &stored.head_sha,
         )
         .await;
+    }
+    if stored.status == "completed" && row.status != "completed" {
+        dispatch::emit_check_run_webhook(&ctx.db, &stored, "completed", &env_name).await;
+        notify_actions_check_run(ctx, &accessible, &stored, "completed", &user).await;
         emit_suite_completed_if_due(ctx, &row.check_suite_id, &env_name, &accessible, &user).await;
     }
 

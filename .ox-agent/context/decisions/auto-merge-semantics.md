@@ -42,9 +42,87 @@ re-evaluates armed pulls, and head movement **disarms** them.
   suite completion, is the trigger granularity.
 - Fire attempts are soft-fail. Each re-loads and re-verifies
   (`state=="open"`, still armed) before executing, and
-  `evaluate_merge_gate` is the single green test. A repeated merge whose
-  non-empty changes are already on the base returns the current base tip
-  instead of creating another commit. An empty merge-commit request still
-  creates a merge commit so the pull head remains reachable. `mark_pull_merged`
-  is a conditional open-to-merged transition; losing attempts skip
-  attribution and fan-out.
+  `evaluate_merge_gate` is the single green test. The merge path first claims
+  the open pull in the database, then performs its final settings and gate
+  checks while holding that claim. The successful final gate evaluation is
+  the merge decision's linearization point: a concurrent review/check update
+  that overlaps that evaluation may be ordered after the merge decision.
+  Pull-row changes that can invalidate the claim (close, head/base/draft
+  edits, arm, or disarm) are rejected until publication completes or fails.
+  A repeated merge whose non-empty changes are already on the base returns
+  the current base tip instead of creating another commit. An empty
+  merge-commit request still creates a merge commit so the pull head remains
+  reachable. The claimed finalizer requires the claim token, open state, and
+  exact head; it cannot overwrite a close that won before claim acquisition.
+  Unclaimed legacy finalization is also restricted to open pulls. Losing
+  attempts skip attribution and fan-out.
+- Merge-queue landers acquire every member claim in one database transaction
+  while locking the still-checking group. Each group uses its UUID as the
+  claim ID for every member pull. A retry can reuse that group token. Git
+  publication remains a compare-and-swap. If the base already equals the
+  group's head, a retry skips publication and resumes the single transaction
+  that marks every pull and entry merged and changes the group to `merged`.
+  A failed finalization leaves all claims and queue rows intact for that retry.
+  Group destruction is conditional on `checking` and refuses to run while any
+  member has an active merge claim; terminal groups cannot be overwritten.
+
+## Stale queue-claim recovery
+
+There is no TTL takeover. An operator must stop every Oxidean API instance
+before clearing a claim, so no publisher can still hold that token. First
+inspect the `checking` group, its queued entries, and the base ref. Use these
+queries to get the expected base/head SHAs and confirm each member still has
+its group's claim:
+
+```sql
+SELECT id, repo_id, base_ref, base_sha, head_sha
+FROM merge_groups WHERE id = '<GROUP_ID>' AND state = 'checking';
+
+SELECT e.id, e.pull_id, e.state, p.state, p.head_sha, p.base_ref, p.merge_claim_id
+FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id
+WHERE e.group_id = '<GROUP_ID>';
+```
+
+Read the Git base tip and compare it with the returned `base_sha` and
+`head_sha`:
+
+```sh
+git --git-dir='<BARE_REPO_PATH>' rev-parse 'refs/heads/<BASE_REF>'
+```
+
+Confirm that every existing check suite for the group's head completed
+successfully. Query them with this authenticated RPC, replacing the
+placeholders:
+
+```json
+{"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>"}}
+```
+
+Then clear only the claim matching that group's UUID, scoped to its entries.
+For any SQL dialect, the operation is:
+
+```sql
+UPDATE pull_requests
+SET merge_claim_id = NULL
+WHERE id IN (
+  SELECT pull_id FROM merge_queue_entries WHERE group_id = '<GROUP_ID>'
+)
+AND merge_claim_id = '<GROUP_ID>';
+```
+
+Do not clear claims for other groups or run this while any API instance is
+active. Restart the API, then submit a completed-success `check.runs.create`
+RPC as a repository writer to replay group resolution. Use the group's exact
+`head_sha`:
+
+```json
+{"procedure":"check.runs.create","input":{"owner":"<OWNER>","name":"<REPO>","check_name":"merge-queue-recovery","head_sha":"<GROUP_HEAD_SHA>","status":"completed","conclusion":"success"}}
+```
+
+Send that JSON to `/api/rpc` with the normal `Oxidean-RPC-Version: 1` header
+and an authenticated session. If the base is still the group's `base_sha`,
+the landing retries its Git CAS. If the base already equals `head_sha`, the
+retry only finalizes the database rows. If the base has moved elsewhere, the
+stale group is destroyed and the queued entries are re-formed against the new
+tip. Do not submit the recovery check if any original suite failed or remains
+in progress; repair or rerun those checks first.

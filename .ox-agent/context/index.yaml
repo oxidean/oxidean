@@ -1,5 +1,5 @@
 schema_version: 1
-generated_at: "2026-12-07T17:24:52Z"
+generated_at: "2026-12-07T19:07:39Z"
 files:
     - path: context/decisions/adr-2026-11-22-codeowners-enforced-review-requests.md
       sha256: 4e2207d69333a101475d9c80a068df4e13b1de47097c0f9521c2b2368bf754d1
@@ -14,8 +14,8 @@ files:
       bytes: 2240
       kind: decision
     - path: context/decisions/auto-merge-semantics.md
-      sha256: 08a99f4738c5bf2871ce1be740ae823ec24d269e5ad454f2f81540a1a36eee68
-      bytes: 2645
+      sha256: 1990582bbba481faf08980157df903c5bf7d59a4bb8d8eaf4ddfd108920939d6
+      bytes: 6306
       kind: decision
     - path: context/decisions/standing-decisions.md
       sha256: b557d51a295b0655c08d3f10b9cd7570208df2ba362dc1f08252c103f99df550

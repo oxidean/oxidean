@@ -20,6 +20,23 @@ use crate::repo::{effective_capability, owner_ref_for_repo, AccessibleRepo};
 use oxidean_core::{AppError, MergeMethod};
 use oxidean_db::PullRow;
 
+pub fn source_head_sha(event: &str, event_payload_json: Option<&str>, fallback: &str) -> String {
+    if event == "pull_request" {
+        if let Some(head_sha) = event_payload_json
+            .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .and_then(|payload| {
+                payload
+                    .pointer("/pull_request/head/sha")
+                    .and_then(|sha| sha.as_str())
+                    .map(str::to_owned)
+            })
+        {
+            return head_sha;
+        }
+    }
+    fallback.to_owned()
+}
+
 /// Re-evaluate every armed pull on `repo_id` whose head sha is `head_sha`
 /// — the check/status seams know the completed sha, nothing else.
 /// Soft-fails per pull: one failing merge must not starve the others.
@@ -43,6 +60,25 @@ pub async fn maybe_fire_for_head(deps: &MqDeps, repo_id: &str, head_sha: &str) {
         };
         if let Err(e) = maybe_fire_pull(deps, &scope, &row).await {
             tracing::error!(pull = %row.id, error = %e.message, "auto-merge fire failed");
+        }
+    }
+}
+
+/// Re-evaluate every armed pull in a repository after merge-protection changes.
+pub async fn maybe_fire_for_repo(deps: &MqDeps, repo_id: &str) {
+    let pulls = match deps.db.list_armed_pulls_for_repo(repo_id).await {
+        Ok(pulls) => pulls,
+        Err(error) => {
+            tracing::error!(error = %error, repo_id, "list_armed_pulls_for_repo failed");
+            return;
+        }
+    };
+    for pull in pulls {
+        let Some(scope) = repo_coords(&deps.db, &pull.repo_id).await else {
+            continue;
+        };
+        if let Err(error) = maybe_fire_pull(deps, &scope, &pull).await {
+            tracing::error!(pull = %pull.id, error = %error.message, "auto-merge recheck failed");
         }
     }
 }
@@ -104,6 +140,15 @@ pub async fn maybe_fire_pull(
         capability,
     };
 
+    let settings = deps
+        .db
+        .get_repo_merge_settings(&accessible.row.id)
+        .await
+        .map_err(db_err)?;
+    if !merge_exec::method_enabled(&settings, method) {
+        return Ok(());
+    }
+
     let eff = effective_for_branch(&deps.db, &accessible.row.id, &row.base_ref).await?;
     // Auto-merge never bypasses the required merge queue — the queue's own
     // lifecycle lands these pulls.
@@ -111,42 +156,107 @@ pub async fn maybe_fire_pull(
         return Ok(());
     }
 
-    if evaluate_merge_gate(
+    let base_path = crate::git::bare_repo_path(
+        &deps.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    )?;
+    crate::pull::ensure_head_objects_in_base(
         &deps.db,
         deps.git.as_ref(),
         &deps.repos_dir,
-        &accessible,
-        &eff,
+        &base_path,
         &row,
-        Some(method.as_str().to_string()),
     )
-    .await
-    .is_err()
-    {
+    .await?;
+    // Claim before the last gate evaluation. Pull state changes (close, head,
+    // base, draft, arm/disarm) are rejected until publication or claim release.
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let claimed = deps
+        .db
+        .claim_pull_merge(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            Some(method.as_str()),
+            Some(set_by),
+            &claim_id,
+        )
+        .await
+        .map_err(db_err)?;
+    if !claimed {
         return Ok(());
     }
 
-    let current = deps
-        .db
-        .find_pull_by_id(&row.id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
+    let current = match deps.db.find_pull_by_id(&row.id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            return Err(AppError::new("pull.not_found", "pull request not found"));
+        }
+        Err(error) => {
+            let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            return Err(db_err(error));
+        }
+    };
     if current.state != "open"
         || current.head_sha != row.head_sha
         || current.base_ref != row.base_ref
+        || current.draft
         || current.auto_merge_method.as_deref() != Some(method.as_str())
         || current.auto_merge_set_by.as_deref() != Some(set_by)
     {
+        let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
         return Ok(());
     }
     let current_capability =
-        effective_capability(&deps.db, Some(set_by), &accessible.row, &owner_ref)
-            .await
-            .map_err(|e| AppError::new("repo.internal", e))?;
+        match effective_capability(&deps.db, Some(set_by), &accessible.row, &owner_ref).await {
+            Ok(capability) => capability,
+            Err(error) => {
+                let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+                return Err(AppError::new("repo.internal", error));
+            }
+        };
     if !crate::repo::meets(current_capability, crate::repo::Capability::Write) {
+        let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
         return Ok(());
     }
+
+    let preflight: Result<Option<String>, AppError> = async {
+        let final_settings = deps
+            .db
+            .get_repo_merge_settings(&accessible.row.id)
+            .await
+            .map_err(db_err)?;
+        if !merge_exec::method_enabled(&final_settings, method) {
+            return Ok(None);
+        }
+        let final_eff = effective_for_branch(&deps.db, &accessible.row.id, &row.base_ref).await?;
+        if final_eff.required_merge_queue {
+            return Ok(None);
+        }
+        evaluate_merge_gate(
+            &deps.db,
+            deps.git.as_ref(),
+            &deps.repos_dir,
+            &accessible,
+            &final_eff,
+            &row,
+            Some(method.as_str().to_string()),
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    let expected_base_sha = match preflight {
+        Ok(Some(expected_base_sha)) => expected_base_sha,
+        Ok(None) | Err(_) => {
+            if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
+                tracing::error!(pull = %row.id, error = %error, "failed to release skipped auto-merge claim");
+            }
+            return Ok(());
+        }
+    };
 
     let actor_login = deps
         .db
@@ -162,6 +272,10 @@ pub async fn maybe_fire_pull(
         &current,
         merge_exec::MergeOptions {
             method,
+            expected_base_sha: Some(&expected_base_sha),
+            expected_auto_merge_method: Some(method.as_str()),
+            expected_auto_merge_set_by: Some(set_by),
+            merge_claim: Some(&claim_id),
             commit_title: current.auto_merge_commit_title.as_deref(),
             commit_message: current.auto_merge_commit_message.as_deref(),
             delete_branch: false,
@@ -191,14 +305,29 @@ pub async fn disable_for_pull(
     pull: &PullRow,
     sender_login: &str,
     sender_id: &str,
-) {
-    if pull.auto_merge_method.is_none() {
-        return;
-    }
-    let _ = db.clear_pull_auto_merge(&pull.id).await;
-    let Some(updated) = db.find_pull_by_id(&pull.id).await.ok().flatten() else {
-        return;
+) -> Result<(), AppError> {
+    let Some(current) = db.find_pull_by_id(&pull.id).await.map_err(db_err)? else {
+        return Err(AppError::new("pull.not_found", "pull request not found"));
     };
+    if current.auto_merge_method.is_none() {
+        return Ok(());
+    }
+    let cleared = db
+        .clear_pull_auto_merge(&current.id)
+        .await
+        .map_err(db_err)?;
+    let Some(updated) = db.find_pull_by_id(&pull.id).await.map_err(db_err)? else {
+        return Err(AppError::new("pull.not_found", "pull request not found"));
+    };
+    if updated.auto_merge_method.is_some() {
+        return Err(AppError::new(
+            "pull.auto_merge_disable_failed",
+            "auto-merge is still enabled on this pull request",
+        ));
+    }
+    if !cleared {
+        return Ok(());
+    }
     emit_pull_event_db(
         db,
         &scope.owner,
@@ -236,4 +365,23 @@ pub async fn disable_for_pull(
         false,
     )
     .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_head_sha;
+
+    #[test]
+    fn pull_request_runs_recheck_the_source_head_not_the_test_merge_sha() {
+        assert_eq!(
+            source_head_sha(
+                "pull_request",
+                Some(r#"{"pull_request":{"head":{"sha":"source-head"}}}"#),
+                "test-merge-sha",
+            ),
+            "source-head"
+        );
+        assert_eq!(source_head_sha("push", None, "push-head"), "push-head");
+    }
 }

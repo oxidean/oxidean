@@ -124,10 +124,15 @@ pub async fn sweep_stale_action_jobs(
                         false,
                         crate::actions::env_actions_enabled(),
                     );
+                    let source_head_sha = crate::auto_merge::source_head_sha(
+                        &run.event,
+                        run.event_payload_json.as_deref(),
+                        &run.head_sha,
+                    );
                     crate::auto_merge::spawn_maybe_fire_for_head(
                         deps,
                         run.repository_id,
-                        run.head_sha,
+                        source_head_sha,
                     );
                 }
                 continue;

@@ -1124,6 +1124,7 @@ export function PullDetailV2(props: PullDetailV2Props) @{
               repoName={props.repoName}
               number={props.number}
               canWrite={props.canWrite}
+              currentUserId={props.currentUserId}
               pullState={pullState}
               draft={props.pull.draft}
               headSha={props.pull.head_sha}

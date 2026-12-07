@@ -478,6 +478,54 @@ async fn auto_merge_still_fires_after_repo_setting_is_disabled() {
 /// Check-run completion (not just suite completion) satisfies required
 /// contexts — a run named after the context fires the merge.
 #[tokio::test]
+async fn auto_merge_holds_when_its_merge_method_is_disabled_and_resumes_when_enabled() {
+    let t = test_app().await;
+    let (cookie, _) = seed(&t, "am-method@ex.com", "ammethod", "core").await;
+    allow_auto_merge(&t, &cookie, "ammethod", "core").await;
+    protect_status(&t, &cookie, "ammethod", "core", "ci").await;
+    let pr = open_pr(&t, &cookie, "ammethod", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let head = pr["head_sha"].as_str().unwrap();
+    assert_eq!(
+        arm(&t, &cookie, "ammethod", "core", number, "squash").await["ok"],
+        true
+    );
+
+    let disabled = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.mergeSettings.update","input":{"owner":"ammethod","name":"core","allow_squash_merge":false}}"#,
+    )
+    .await;
+    assert_eq!(disabled["ok"], true, "{disabled}");
+    let green = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"repo.commitStatus.create","input":{{"owner":"ammethod","name":"core","sha":"{head}","context":"ci","state":"success"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(green["ok"], true, "{green}");
+    assert_eq!(
+        get_pull(&t, &cookie, "ammethod", "core", number).await["state"],
+        "open"
+    );
+
+    let enabled = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.mergeSettings.update","input":{"owner":"ammethod","name":"core","allow_squash_merge":true}}"#,
+    )
+    .await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    assert_eq!(
+        get_pull(&t, &cookie, "ammethod", "core", number).await["state"],
+        "merged"
+    );
+}
+
+#[tokio::test]
 async fn auto_merge_fires_on_check_run_completion() {
     let t = test_app().await;
     let (cookie, _uid) = seed(&t, "am3@ex.com", "am3", "core").await;
@@ -503,6 +551,118 @@ async fn auto_merge_fires_on_check_run_completion() {
     let merged = get_pull(&t, &cookie, "am3", "core", n).await;
     assert_eq!(merged["state"], "merged", "{merged}");
     assert_eq!(merged["merge_method"], "merge", "{merged}");
+}
+
+#[tokio::test]
+async fn auto_merge_fires_when_completed_check_is_renamed_to_required_context() {
+    let t = test_app().await;
+    let (cookie, _) = seed(&t, "am21@ex.com", "am21", "core").await;
+    allow_auto_merge(&t, &cookie, "am21", "core").await;
+    protect_status(&t, &cookie, "am21", "core", "build").await;
+    let pr = open_pr(&t, &cookie, "am21", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let head = pr["head_sha"].as_str().unwrap();
+    let armed = arm(&t, &cookie, "am21", "core", number, "merge").await;
+    assert_eq!(armed["ok"], true, "{armed}");
+
+    let run = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"check.runs.create","input":{{"owner":"am21","name":"core","check_name":"other","head_sha":"{head}","status":"completed","conclusion":"success"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(
+        get_pull(&t, &cookie, "am21", "core", number).await["state"],
+        "open"
+    );
+
+    let updated = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"check.runs.update","input":{{"owner":"am21","name":"core","id":"{}","check_name":"build"}}}}"#,
+            run["data"]["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(
+        get_pull(&t, &cookie, "am21", "core", number).await["state"],
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn auto_merge_rechecks_after_protection_update_removes_required_status() {
+    let t = test_app().await;
+    let (cookie, _) = seed(&t, "am22@ex.com", "am22", "core").await;
+    allow_auto_merge(&t, &cookie, "am22", "core").await;
+    let rule = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"am22","name":"core","pattern":"main","required_status_contexts":["build"],"enforce_admins":true}}"#,
+    )
+    .await;
+    assert_eq!(rule["ok"], true, "{rule}");
+    let pr = open_pr(&t, &cookie, "am22", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    assert_eq!(
+        arm(&t, &cookie, "am22", "core", number, "merge").await["ok"],
+        true
+    );
+
+    let updated = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"repo.branchProtection.update","input":{{"owner":"am22","name":"core","id":"{}","pattern":"main","enforce_admins":true}}}}"#,
+            rule["data"]["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(
+        get_pull(&t, &cookie, "am22", "core", number).await["state"],
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn auto_merge_rechecks_after_protection_rule_delete() {
+    let t = test_app().await;
+    let (cookie, _) = seed(&t, "am23@ex.com", "am23", "core").await;
+    allow_auto_merge(&t, &cookie, "am23", "core").await;
+    let rule = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"am23","name":"core","pattern":"main","required_status_contexts":["build"],"enforce_admins":true}}"#,
+    )
+    .await;
+    assert_eq!(rule["ok"], true, "{rule}");
+    let pr = open_pr(&t, &cookie, "am23", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    assert_eq!(
+        arm(&t, &cookie, "am23", "core", number, "merge").await["ok"],
+        true
+    );
+
+    let deleted = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"repo.branchProtection.delete","input":{{"owner":"am23","name":"core","id":"{}"}}}}"#,
+            rule["data"]["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(
+        get_pull(&t, &cookie, "am23", "core", number).await["state"],
+        "merged"
+    );
 }
 
 #[tokio::test]
@@ -564,6 +724,13 @@ async fn auto_merge_fires_when_required_actions_job_is_skipped_at_enqueue() {
     let pr = open_pr(&t, &cookie, "amskipped", "core").await;
     let number = pr["number"].as_i64().unwrap();
     let head_sha = pr["head_sha"].as_str().unwrap().to_string();
+    let test_merge_sha = "0000000000000000000000000000000000000000";
+    let event_payload = serde_json::json!({
+        "pull_request": {
+            "number": number,
+            "head": { "sha": head_sha },
+        }
+    });
     let repository_id = repo_id(&t, &uid, "core").await;
     let armed = arm(&t, &cookie, "amskipped", "core", number, "squash").await;
     assert_eq!(armed["ok"], true, "{armed}");
@@ -596,11 +763,11 @@ jobs:
         ".github/workflows/ci.yml",
         &workflow,
         "pull_request",
-        &head_sha,
-        "refs/heads/feature",
+        test_merge_sha,
+        "refs/pull/1/merge",
         Some(&uid),
         None,
-        None,
+        Some(&event_payload),
         false,
         None,
     )
@@ -732,6 +899,13 @@ async fn auto_merge_fires_when_actions_job_status_goes_green() {
     let pr = open_pr(&t, &cookie, "amactions", "core").await;
     let number = pr["number"].as_i64().unwrap();
     let head_sha = pr["head_sha"].as_str().unwrap().to_string();
+    let test_merge_sha = "0000000000000000000000000000000000000000";
+    let event_payload = serde_json::json!({
+        "pull_request": {
+            "number": number,
+            "head": { "sha": head_sha },
+        }
+    });
     let repository_id = repo_id(&t, &uid, "core").await;
 
     let armed = arm(&t, &cookie, "amactions", "core", number, "squash").await;
@@ -755,11 +929,11 @@ jobs:
         ".github/workflows/ci.yml",
         &workflow,
         "pull_request",
-        &head_sha,
-        "refs/heads/feature",
+        test_merge_sha,
+        "refs/pull/1/merge",
         Some(&uid),
         None,
-        None,
+        Some(&event_payload),
         false,
         None,
     )

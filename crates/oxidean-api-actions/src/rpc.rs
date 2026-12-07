@@ -78,10 +78,15 @@ async fn recheck_auto_merge_for_run(ctx: &RpcCtx, run_id: &str) {
     match ctx.db.find_action_run_by_id(run_id).await {
         Ok(Some(run)) => {
             let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+            let head_sha = oxidean_api_core::auto_merge::source_head_sha(
+                &run.event,
+                run.event_payload_json.as_deref(),
+                &run.head_sha,
+            );
             oxidean_api_core::auto_merge::spawn_maybe_fire_for_head(
                 deps,
                 run.repository_id,
-                run.head_sha,
+                head_sha,
             );
         }
         Ok(None) => {}
@@ -2870,7 +2875,6 @@ pub async fn rerun_run(
         if let Err(e) = ctx.db.recompute_action_run_status(&req.run_id).await {
             tracing::warn!(error = %e, run_id = %req.run_id, "post-requeue rollup failed");
         }
-        recheck_auto_merge_for_run(ctx, &req.run_id).await;
         // Rerun re-announces each reset job at its new lifecycle state —
         // `queued` for runnable legs, `waiting` for re-gated ones.
         for job in &jobs {
@@ -2887,6 +2891,7 @@ pub async fn rerun_run(
             oxidean_api_core::webhook::dispatch::notify_deployment_job_status(&ctx.db, &job.id)
                 .await;
         }
+        recheck_auto_merge_for_run(ctx, &req.run_id).await;
     }
     // API-04: a requeued run is a new `workflow_run` `requested` delivery.
     oxidean_api_core::webhook::dispatch::notify_workflow_run(
