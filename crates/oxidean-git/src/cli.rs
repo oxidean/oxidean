@@ -4862,19 +4862,35 @@ async fn merge_via_worktree(
     } else {
         false
     };
-    if merged_tree == base_tree && !preserve_empty_merge_commit {
+    let rebased_head = if matches!(mode, MergeMode::Rebase) {
+        Some(
+            String::from_utf8_lossy(&run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?)
+                .trim()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let preserve_empty_rebase_history =
+        rebased_head.as_deref().is_some_and(|head| head != base_sha);
+    if merged_tree == base_tree && !preserve_empty_merge_commit && !preserve_empty_rebase_history {
         return Ok(base_sha);
     }
 
     let sha_bytes = run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?;
     let sha = String::from_utf8_lossy(&sha_bytes).trim().to_string();
     let refspec = format!("HEAD:refs/heads/{base_ref}");
+    let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{base_sha}");
     let hook_env = protection_hook_push_env("admin");
     let hook_env_refs: Vec<(&str, &str)> = hook_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    run_git_with_env(&["-C", work_s, "push", "origin", &refspec], &hook_env_refs).await?;
+    run_git_with_env(
+        &["-C", work_s, "push", &expected_ref, "origin", &refspec],
+        &hook_env_refs,
+    )
+    .await?;
     Ok(sha)
 }
 
@@ -6072,6 +6088,70 @@ mod tests {
 
         assert_ne!(merge, base);
         assert!(git.is_ancestor(&bare, &head, &merge).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unchanged_tree_rebase_publishes_replayed_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("same-tree-rebase.git");
+        let work = tmp.path().join("same-tree-rebase-work");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+        run_git(&["clone", bare_s, work_s]).await.unwrap();
+        run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "config", "user.name", "Oxidean"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "-b", "feature", "origin/main"])
+            .await
+            .unwrap();
+        tokio::fs::write(work.join("temporary.txt"), b"temporary\n")
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "add", "temporary.txt"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "add temporary file"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "rm", "temporary.txt"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "remove temporary file"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "feature"])
+            .await
+            .unwrap();
+        let head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let result = git
+            .rebase_merge_at_base(&bare, "main", &base, &head)
+            .await
+            .expect("publish rebase history with unchanged tree");
+
+        assert_ne!(result, base);
+        assert_eq!(
+            git.rev_parse(&bare, &format!("{result}^{{tree}}"))
+                .await
+                .unwrap(),
+            git.rev_parse(&bare, &format!("{base}^{{tree}}"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
