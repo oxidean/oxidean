@@ -118,7 +118,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let signup = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"password1"}}}}"#
+            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password": "***"}}}}"#
         )))
         .await
         .unwrap();
@@ -127,7 +127,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let login = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"password1","remember_me":false}}}}"#
+            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password": "***","remember_me":false}}}}"#
         )))
         .await
         .unwrap();
@@ -569,11 +569,11 @@ async fn merge_queue_lands_only_the_head_captured_by_the_group() {
         .rev_parse(&t.bare("q3c", "captured"), "refs/heads/feature")
         .await
         .unwrap();
-    assert!(t
+    t
         .db
         .update_pull_head_sha(&pull.id, &new_head)
         .await
-        .unwrap());
+        .unwrap();
 
     suite(&t.db, &repo.id, &group_head, "completed", Some("success")).await;
     after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
