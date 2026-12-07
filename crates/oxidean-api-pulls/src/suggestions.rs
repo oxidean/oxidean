@@ -409,6 +409,17 @@ async fn current_pull_diff(
     pull: &PullRow,
     parts: &ApplyContextParts,
 ) -> Result<DiffResult, AppError> {
+    if pull.head_repo_id != pull.repo_id {
+        ctx.git
+            .fetch_ref_from(&parts.base_bare, &parts.head_bare, &parts.head_tip)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not fetch fork head for suggestion diff");
+                suggestion_invalid(
+                    "could not verify suggestion anchor against the pull request diff",
+                )
+            })?;
+    }
     let diff = ctx
         .git
         .diff(&parts.base_bare, &pull.base_sha, &parts.head_tip)
