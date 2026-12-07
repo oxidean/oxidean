@@ -1086,6 +1086,9 @@ pub async fn update_check_run(
                 sep.push(format!("updated_at = {now}"));
             }
             qb.push(" WHERE id = ").push_bind(id);
+            if patch.status.is_some_and(|status| status != "completed") {
+                qb.push(" AND status <> 'completed'");
+            }
             qb
         }};
     }

@@ -440,15 +440,8 @@ pub async fn synchronize_pull_after_head_move(
         .await
         .unwrap_or_else(|| pull.base_sha.clone());
     if base_sha != pull.base_sha {
-        db.update_pull_fields(
-            &pull.id,
-            &pull.title,
-            &pull.body,
-            pull.draft,
-            &pull.base_ref,
-            &base_sha,
-        )
-        .await?;
+        db.update_pull_base_sha_if_ref(&pull.id, &pull.base_ref, &base_sha)
+            .await?;
     }
     let auto_merge_disarmed =
         retry_merge_gate_write(|| db.update_pull_head_sha(&pull.id, new_head_sha)).await?;

@@ -50,7 +50,6 @@ CREATE TABLE IF NOT EXISTS merge_queue_entries (
   state        VARCHAR(16) NOT NULL DEFAULT 'queued',
   group_id     CHAR(36) NULL,
   enqueued_by  CHAR(36) NOT NULL DEFAULT '',
-  tested_head_sha CHAR(40) NOT NULL DEFAULT '',
   chain_sha    CHAR(40) NOT NULL DEFAULT '',
   dequeue_reason VARCHAR(255) NOT NULL DEFAULT '',
   queued_pull  CHAR(36) NULL,

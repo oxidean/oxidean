@@ -41,6 +41,7 @@ pub mod pinned_repos;
 pub mod pool;
 pub mod probe;
 pub mod projects;
+pub mod pull_merge_publications;
 pub mod pulls;
 pub mod redirects;
 pub mod releases;
@@ -1723,8 +1724,91 @@ impl Database {
         .await
     }
 
+    pub async fn claim_pull_merge_with_publication(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
+        expected_auto_merge_method: Option<&str>,
+        expected_auto_merge_set_by: Option<&str>,
+        publication: &pull_merge_publications::PullMergePublicationRow,
+    ) -> Result<bool, String> {
+        pulls::claim_pull_merge_with_publication(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            expected_base_ref,
+            expected_auto_merge_method,
+            expected_auto_merge_set_by,
+            publication,
+        )
+        .await
+    }
+
     pub async fn release_pull_merge_claim(&self, id: &str, claim_id: &str) -> Result<bool, String> {
         pulls::release_pull_merge_claim(self.require_pool()?, id, claim_id).await
+    }
+
+    pub async fn touch_pull_merge_publication(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::touch(self.require_pool()?, pull_id, claim_id).await
+    }
+
+    pub async fn set_pull_merge_publication_base_sha(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        base_sha: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::set_base_sha(self.require_pool()?, pull_id, claim_id, base_sha)
+            .await
+    }
+
+    pub async fn set_pull_merge_publication_sha(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        merge_sha: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::set_merge_sha(self.require_pool()?, pull_id, claim_id, merge_sha)
+            .await
+    }
+
+    pub async fn find_pull_merge_publication(
+        &self,
+        pull_id: &str,
+    ) -> Result<Option<pull_merge_publications::PullMergePublicationRow>, String> {
+        pull_merge_publications::find(self.require_pool()?, pull_id).await
+    }
+
+    pub async fn delete_pull_merge_publication(&self, claim_id: &str) -> Result<(), String> {
+        pull_merge_publications::delete(self.require_pool()?, claim_id).await
+    }
+
+    pub async fn discard_stale_pull_merge_publication_and_release(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        cutoff: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::discard_stale_and_release(
+            self.require_pool()?,
+            pull_id,
+            claim_id,
+            cutoff,
+        )
+        .await
+    }
+
+    pub async fn discard_pull_merge_publication_and_release(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::discard_and_release(self.require_pool()?, pull_id, claim_id).await
     }
 
     /// Open pulls armed for auto-merge whose head is `head_sha`.
@@ -1751,6 +1835,15 @@ impl Database {
 
     pub async fn get_repo_forked_from(&self, repo_id: &str) -> Result<Option<String>, String> {
         pulls::get_forked_from(self.require_pool()?, repo_id).await
+    }
+
+    pub async fn update_pull_base_sha_if_ref(
+        &self,
+        id: &str,
+        expected_base_ref: &str,
+        base_sha: &str,
+    ) -> Result<bool, String> {
+        pulls::update_base_sha_if_ref(self.require_pool()?, id, expected_base_ref, base_sha).await
     }
 
     pub async fn update_pull_fields(
@@ -2188,6 +2281,7 @@ impl Database {
         .await
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub async fn insert_pull_review_with_comments(
         &self,
         id: &str,

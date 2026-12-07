@@ -2942,6 +2942,56 @@ impl GitBackend for CliGitBackend {
         .await
     }
 
+    async fn prepare_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+        method: &str,
+        claim_id: &str,
+    ) -> Result<String, GitError> {
+        let mode = match method {
+            "merge" => MergeMode::MergeCommit,
+            "squash" => MergeMode::Squash,
+            "rebase" => MergeMode::Rebase,
+            _ => {
+                return Err(GitError::InvalidArg(format!(
+                    "unsupported merge method: {method}"
+                )))
+            }
+        };
+        merge_via_worktree_inner(
+            repo,
+            MergeWorktreeRequest {
+                base_ref,
+                expected_base_sha: Some(expected_base_sha),
+                head_sha,
+                message,
+                mode,
+                publish: false,
+                claim_id: Some(claim_id),
+            },
+        )
+        .await
+    }
+
+    async fn publish_prepared_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        merge_sha: &str,
+        claim_id: &str,
+    ) -> Result<(), GitError> {
+        publish_prepared_merge(repo, base_ref, expected_base_sha, merge_sha, claim_id).await
+    }
+
+    async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError> {
+        discard_prepared_merge(repo, claim_id).await
+    }
+
     async fn test_merge_commit(
         &self,
         repo: &Path,
@@ -4730,6 +4780,16 @@ enum MergeMode {
     Rebase,
 }
 
+struct MergeWorktreeRequest<'a> {
+    base_ref: &'a str,
+    expected_base_sha: Option<&'a str>,
+    head_sha: &'a str,
+    message: &'a str,
+    mode: MergeMode,
+    publish: bool,
+    claim_id: Option<&'a str>,
+}
+
 fn uuid_like() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
@@ -4737,6 +4797,17 @@ fn uuid_like() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{n:x}")
+}
+
+fn merge_prepared_ref(claim_id: &str) -> Result<String, GitError> {
+    if claim_id.len() != 36
+        || !claim_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+    {
+        return Err(GitError::InvalidArg("invalid merge claim id".into()));
+    }
+    Ok(format!("refs/oxidean/merge-prepared/{claim_id}"))
 }
 
 async fn merge_via_worktree(
@@ -4747,6 +4818,34 @@ async fn merge_via_worktree(
     message: &str,
     mode: MergeMode,
 ) -> Result<String, GitError> {
+    merge_via_worktree_inner(
+        bare,
+        MergeWorktreeRequest {
+            base_ref,
+            expected_base_sha,
+            head_sha,
+            message,
+            mode,
+            publish: true,
+            claim_id: None,
+        },
+    )
+    .await
+}
+
+async fn merge_via_worktree_inner(
+    bare: &Path,
+    request: MergeWorktreeRequest<'_>,
+) -> Result<String, GitError> {
+    let MergeWorktreeRequest {
+        base_ref,
+        expected_base_sha,
+        head_sha,
+        message,
+        mode,
+        publish,
+        claim_id,
+    } = request;
     let base_ref = validate_treeish(base_ref)?;
     let head_sha = validate_treeish(head_sha)?;
     if message.contains('\0') {
@@ -4825,16 +4924,9 @@ async fn merge_via_worktree(
             run_git(&["-C", work_s, "commit", "-m", message]).await?;
         }
         MergeMode::Rebase => {
-            run_git(&[
-                "-C",
-                work_s,
-                "checkout",
-                "-B",
-                "oxidean-rebase-head",
-                head_sha,
-            ])
-            .await?;
-            if let Err(e) = run_git(&["-C", work_s, "rebase", base_ref]).await {
+            let rebase_ref = format!("oxidean-rebase-head-{}", uuid_like());
+            run_git(&["-C", work_s, "checkout", "-B", &rebase_ref, head_sha]).await?;
+            if let Err(e) = run_git(&["-C", work_s, "rebase", &base_sha]).await {
                 let _ = run_git(&["-C", work_s, "rebase", "--abort"]).await;
                 let msg = e.to_string();
                 if msg.to_lowercase().contains("conflict") {
@@ -4843,10 +4935,19 @@ async fn merge_via_worktree(
                 return Err(e);
             }
             run_git(&["-C", work_s, "checkout", base_ref]).await?;
-            run_git(&["-C", work_s, "merge", "--ff-only", "oxidean-rebase-head"]).await?;
+            run_git(&["-C", work_s, "merge", "--ff-only", &rebase_ref]).await?;
         }
     }
 
+    run_git(&[
+        "-C",
+        work_s,
+        "merge-base",
+        "--is-ancestor",
+        &base_sha,
+        "HEAD",
+    ])
+    .await?;
     let merged_tree = String::from_utf8_lossy(
         &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
     )
@@ -4879,8 +4980,82 @@ async fn merge_via_worktree(
 
     let sha_bytes = run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?;
     let sha = String::from_utf8_lossy(&sha_bytes).trim().to_string();
-    let refspec = format!("HEAD:refs/heads/{base_ref}");
-    let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{base_sha}");
+    if publish {
+        let refspec = format!("HEAD:refs/heads/{base_ref}");
+        let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{base_sha}");
+        let hook_env = protection_hook_push_env("admin");
+        let hook_env_refs: Vec<(&str, &str)> = hook_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        run_git_with_env(
+            &["-C", work_s, "push", &expected_ref, "origin", &refspec],
+            &hook_env_refs,
+        )
+        .await?;
+    } else if sha != base_sha {
+        let prepared_ref = merge_prepared_ref(claim_id.ok_or_else(|| {
+            GitError::InvalidArg("merge claim is required for prepared publication".into())
+        })?)?;
+        let refspec = format!("{sha}:{prepared_ref}");
+        run_git(&["-C", bare_s, "fetch", "--no-tags", work_s, &refspec]).await?;
+    }
+    Ok(sha)
+}
+
+async fn publish_prepared_merge(
+    bare: &Path,
+    base_ref: &str,
+    expected_base_sha: &str,
+    merge_sha: &str,
+    claim_id: &str,
+) -> Result<(), GitError> {
+    let base_ref = validate_treeish(base_ref)?;
+    let merge_sha = validate_treeish(merge_sha)?;
+    let expected_base_sha = validate_treeish(expected_base_sha)?;
+    if merge_sha == expected_base_sha {
+        let bare_abs = absolute_path(bare)?;
+        let bare_s = bare_abs.to_str().ok_or_else(|| {
+            GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+        })?;
+        let actual_base = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", bare_s, "rev-parse", &format!("refs/heads/{base_ref}")])
+                .await?,
+        )
+        .trim()
+        .to_string();
+        if actual_base != expected_base_sha {
+            return Err(GitError::Process(
+                "base branch moved before merge publication".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let bare_abs = absolute_path(bare)?;
+    let bare_s = bare_abs.to_str().ok_or_else(|| {
+        GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+    })?;
+    let tmp = tempfile::tempdir().map_err(GitError::Io)?;
+    let work = tmp.path();
+    let work_s = work
+        .to_str()
+        .ok_or_else(|| GitError::InvalidArg("non-utf8 temp worktree".into()))?;
+    run_git(&["clone", bare_s, work_s]).await?;
+    let prepared_ref = merge_prepared_ref(claim_id)?;
+    let fetch_spec = format!("+{prepared_ref}:{prepared_ref}");
+    run_git(&["-C", work_s, "fetch", "origin", &fetch_spec]).await?;
+    let actual_sha = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", &prepared_ref]).await?,
+    )
+    .trim()
+    .to_string();
+    if actual_sha != merge_sha {
+        return Err(GitError::Process(
+            "prepared merge ref changed before publication".into(),
+        ));
+    }
+    let refspec = format!("{prepared_ref}:refs/heads/{base_ref}");
+    let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{expected_base_sha}");
     let hook_env = protection_hook_push_env("admin");
     let hook_env_refs: Vec<(&str, &str)> = hook_env
         .iter()
@@ -4891,7 +5066,17 @@ async fn merge_via_worktree(
         &hook_env_refs,
     )
     .await?;
-    Ok(sha)
+    Ok(())
+}
+
+async fn discard_prepared_merge(bare: &Path, claim_id: &str) -> Result<(), GitError> {
+    let bare_abs = absolute_path(bare)?;
+    let bare_s = bare_abs.to_str().ok_or_else(|| {
+        GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+    })?;
+    let prepared_ref = merge_prepared_ref(claim_id)?;
+    run_git(&["-C", bare_s, "update-ref", "-d", &prepared_ref]).await?;
+    Ok(())
 }
 
 /// Resolve `path` against the process cwd when relative (seed push remote safety).
@@ -4960,10 +5145,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("modes.git");
         let git = CliGitBackend::new();
-        git.init_bare(&bare, "main").await.unwrap();
+        git.init_bare(&bare, "oxidean-rebase-head").await.unwrap();
         git.seed_commit(
             &bare,
-            "main",
+            "oxidean-rebase-head",
             "seed",
             &[
                 ("README.md".into(), b"# hi\n".to_vec()),
@@ -5755,6 +5940,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_merge_publishes_exact_commit_with_base_cas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("prepared-merge.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("base.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "main",
+            "feature.txt",
+            b"feature\n",
+            "feature",
+        )
+        .await;
+        let base_sha = git.rev_parse(&bare, "main").await.unwrap();
+        let head_sha = git.rev_parse(&bare, "feature").await.unwrap();
+        let claim_id = "00000000-0000-0000-0000-000000000001";
+        let merge_sha = git
+            .prepare_merge_at_base(
+                &bare,
+                "main",
+                &base_sha,
+                &head_sha,
+                "Squash feature",
+                "squash",
+                claim_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+        assert_eq!(
+            git.rev_parse(&bare, &format!("refs/oxidean/merge-prepared/{claim_id}"))
+                .await
+                .unwrap(),
+            merge_sha
+        );
+        git.publish_prepared_merge_at_base(&bare, "main", &base_sha, &merge_sha, claim_id)
+            .await
+            .unwrap();
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), merge_sha);
+        git.discard_prepared_merge(&bare, claim_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_merge_refuses_to_publish_after_base_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("prepared-merge-cas.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("base.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "main",
+            "feature.txt",
+            b"feature\n",
+            "feature",
+        )
+        .await;
+        let base_sha = git.rev_parse(&bare, "main").await.unwrap();
+        let head_sha = git.rev_parse(&bare, "feature").await.unwrap();
+        let claim_id = "00000000-0000-0000-0000-000000000002";
+        let merge_sha = git
+            .prepare_merge_at_base(
+                &bare,
+                "main",
+                &base_sha,
+                &head_sha,
+                "Squash feature",
+                "squash",
+                claim_id,
+            )
+            .await
+            .unwrap();
+        git.commit_files(
+            &bare,
+            "main",
+            "main",
+            "advance base",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"later\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+        let moved_sha = git.rev_parse(&bare, "main").await.unwrap();
+        assert_ne!(moved_sha, base_sha);
+        assert!(git
+            .publish_prepared_merge_at_base(&bare, "main", &base_sha, &merge_sha, claim_id)
+            .await
+            .is_err());
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), moved_sha);
+        git.discard_prepared_merge(&bare, claim_id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_merge_commit_leaves_base_unmoved() {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("pr.git");
@@ -6159,16 +6460,24 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("rebase.git");
         let git = CliGitBackend::new();
-        git.init_bare(&bare, "main").await.unwrap();
+        git.init_bare(&bare, "oxidean-rebase-head").await.unwrap();
         git.seed_commit(
             &bare,
-            "main",
+            "oxidean-rebase-head",
             "seed",
             &[("a.txt".into(), b"base\n".to_vec())],
         )
         .await
         .unwrap();
-        push_branch_with_file(&bare, "feature", "main", "d.txt", b"rb\n", "rb").await;
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "oxidean-rebase-head",
+            "d.txt",
+            b"rb\n",
+            "rb",
+        )
+        .await;
         let head = String::from_utf8_lossy(
             &run_git_stdout(&[
                 "-C",
@@ -6181,11 +6490,19 @@ mod tests {
         )
         .trim()
         .to_string();
+        let base = git
+            .rev_parse(&bare, "refs/heads/oxidean-rebase-head")
+            .await
+            .unwrap();
         let sha = git
-            .rebase_merge(&bare, "main", &head)
+            .rebase_merge(&bare, "oxidean-rebase-head", &head)
             .await
             .expect("rebase_merge");
-        assert_eq!(sha.len(), 40);
+        assert_eq!(
+            git.rev_parse(&bare, "oxidean-rebase-head").await.unwrap(),
+            sha
+        );
+        assert!(git.is_ancestor(&bare, &base, &sha).await.unwrap());
     }
 
     #[tokio::test]

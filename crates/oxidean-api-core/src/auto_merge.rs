@@ -103,6 +103,12 @@ pub async fn maybe_fire_pull(
     if row.state != "open" {
         return Ok(());
     }
+    if merge_exec::recover_pending_publication(deps, scope, &row)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
     let (Some(method), Some(set_by)) = (
         row.auto_merge_method
             .as_deref()
@@ -169,33 +175,72 @@ pub async fn maybe_fire_pull(
         &row,
     )
     .await?;
+    let actor_login = deps
+        .db
+        .find_user_by_id(set_by)
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+        .unwrap_or_else(|| set_by.to_string());
     // Claim before the last gate evaluation. Pull state changes (close, head,
     // base, draft, arm/disarm) are rejected until publication or claim release.
     let claim_id = uuid::Uuid::new_v4().to_string();
+    let actor = merge_exec::MergeActor {
+        id: set_by,
+        login: &actor_login,
+    };
+    let publication = merge_exec::pending_publication(
+        &row,
+        scope,
+        merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method,
+            base_sha: &row.base_sha,
+            commit_title: row.auto_merge_commit_title.as_deref(),
+            commit_message: row.auto_merge_commit_message.as_deref(),
+            delete_branch: false,
+            actor: &actor,
+        },
+    );
     let claimed = deps
         .db
-        .claim_pull_merge(
+        .claim_pull_merge_with_publication(
             &row.id,
             &row.head_sha,
             &row.base_ref,
             Some(method.as_str()),
             Some(set_by),
-            &claim_id,
+            &publication,
         )
         .await
         .map_err(db_err)?;
     if !claimed {
         return Ok(());
     }
+    if !deps
+        .db
+        .touch_pull_merge_publication(&row.id, &claim_id)
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(());
+    }
 
     let current = match deps.db.find_pull_by_id(&row.id).await {
         Ok(Some(current)) => current,
         Ok(None) => {
-            let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            let _ = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await;
             return Err(AppError::new("pull.not_found", "pull request not found"));
         }
         Err(error) => {
-            let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            let _ = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await;
             return Err(db_err(error));
         }
     };
@@ -206,19 +251,28 @@ pub async fn maybe_fire_pull(
         || current.auto_merge_method.as_deref() != Some(method.as_str())
         || current.auto_merge_set_by.as_deref() != Some(set_by)
     {
-        let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+        let _ = deps
+            .db
+            .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+            .await;
         return Ok(());
     }
     let current_capability =
         match effective_capability(&deps.db, Some(set_by), &accessible.row, &owner_ref).await {
             Ok(capability) => capability,
             Err(error) => {
-                let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+                let _ = deps
+                    .db
+                    .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                    .await;
                 return Err(AppError::new("repo.internal", error));
             }
         };
     if !crate::repo::meets(current_capability, crate::repo::Capability::Write) {
-        let _ = deps.db.release_pull_merge_claim(&row.id, &claim_id).await;
+        let _ = deps
+            .db
+            .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+            .await;
         return Ok(());
     }
 
@@ -251,21 +305,25 @@ pub async fn maybe_fire_pull(
     let expected_base_sha = match preflight {
         Ok(Some(expected_base_sha)) => expected_base_sha,
         Ok(None) | Err(_) => {
-            if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
+            if let Err(error) = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await
+            {
                 tracing::error!(pull = %row.id, error = %error, "failed to release skipped auto-merge claim");
             }
             return Ok(());
         }
     };
-
-    let actor_login = deps
+    if !deps
         .db
-        .find_user_by_id(set_by)
+        .touch_pull_merge_publication(&row.id, &claim_id)
         .await
-        .ok()
-        .flatten()
-        .map(|u| u.username)
-        .unwrap_or_else(|| set_by.to_string());
+        .map_err(db_err)?
+    {
+        return Ok(());
+    }
+
     merge_exec::execute(
         deps,
         scope,

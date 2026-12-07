@@ -11,6 +11,7 @@ use crate::notify;
 use crate::pull::{closing_refs, db_err, emit_pull_event_db, notify_actions_for_pull, refs};
 use crate::webhook::dispatch;
 use oxidean_core::{AppError, MergeMethod};
+use oxidean_db::pull_merge_publications::PullMergePublicationRow;
 use oxidean_db::PullRow;
 
 /// Actor of record for the merge — the RPC caller for `pull.merge`, the
@@ -25,6 +26,60 @@ pub fn method_enabled(settings: &oxidean_db::RepoMergeSettingsRow, method: Merge
         MergeMethod::Merge => settings.allow_merge_commit,
         MergeMethod::Squash => settings.allow_squash_merge,
         MergeMethod::Rebase => settings.allow_rebase_merge,
+    }
+}
+
+pub struct PendingPublicationOptions<'a> {
+    pub claim_id: &'a str,
+    pub method: MergeMethod,
+    pub base_sha: &'a str,
+    pub commit_title: Option<&'a str>,
+    pub commit_message: Option<&'a str>,
+    pub delete_branch: bool,
+    pub actor: &'a MergeActor<'a>,
+}
+
+pub fn pending_publication(
+    row: &PullRow,
+    scope: &QueueScope,
+    options: PendingPublicationOptions<'_>,
+) -> PullMergePublicationRow {
+    let PendingPublicationOptions {
+        claim_id,
+        method,
+        base_sha,
+        commit_title,
+        commit_message,
+        delete_branch,
+        actor,
+    } = options;
+    let merged_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let title = commit_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(row.title.as_str());
+    let message = match commit_message
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(body) => format!("{title}\n\n{body}"),
+        None => title.to_string(),
+    };
+    PullMergePublicationRow {
+        claim_id: claim_id.to_string(),
+        pull_id: row.id.clone(),
+        repository_id: scope.repo_id.clone(),
+        base_ref: row.base_ref.clone(),
+        base_sha: base_sha.to_string(),
+        head_sha: row.head_sha.clone(),
+        merge_method: method.as_str().to_string(),
+        merged_by: actor.id.to_string(),
+        actor_login: actor.login.to_string(),
+        commit_message: message,
+        delete_branch,
+        merge_sha: None,
+        merged_at: merged_at.clone(),
+        last_activity_at: merged_at,
     }
 }
 
@@ -53,19 +108,38 @@ pub async fn execute(
     options: MergeOptions<'_>,
     actor: &MergeActor<'_>,
 ) -> Result<String, AppError> {
-    let claim_id = if let Some(claim_id) = options.merge_claim {
-        claim_id.to_owned()
-    } else {
-        let claim_id = uuid::Uuid::new_v4().to_string();
+    if options.merge_claim.is_none() {
+        if let Some(sha) = recover_pending_publication(deps, scope, row).await? {
+            return Ok(sha);
+        }
+    }
+    let claim_id = options
+        .merge_claim
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let initial_publication = pending_publication(
+        row,
+        scope,
+        PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: options.method,
+            base_sha: options.expected_base_sha.unwrap_or(&row.base_sha),
+            commit_title: options.commit_title,
+            commit_message: options.commit_message,
+            delete_branch: options.delete_branch,
+            actor,
+        },
+    );
+    if options.merge_claim.is_none() {
         let claimed = deps
             .db
-            .claim_pull_merge(
+            .claim_pull_merge_with_publication(
                 &row.id,
                 &row.head_sha,
                 &row.base_ref,
                 options.expected_auto_merge_method,
                 options.expected_auto_merge_set_by,
-                &claim_id,
+                &initial_publication,
             )
             .await
             .map_err(db_err)?;
@@ -75,12 +149,48 @@ pub async fn execute(
                 "pull request changed or is already being merged",
             ));
         }
-        claim_id
-    };
-    let result = execute_claimed(deps, scope, row, options, actor, &claim_id).await;
+    }
+    let publication = deps
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .map_err(db_err)?
+        .filter(|publication| publication.claim_id == claim_id)
+        .ok_or_else(|| AppError::new("pull.invalid_state", "merge publication claim is missing"))?;
+    let result = execute_claimed(deps, scope, row, options, &claim_id, publication).await;
     if result.is_err() {
-        if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
-            tracing::error!(pull = %row.id, error = %error, "failed to release pull merge claim");
+        match deps.db.find_pull_merge_publication(&row.id).await {
+            Ok(Some(publication)) if publication.claim_id == claim_id => {
+                if let Some(sha) = publication.merge_sha.as_deref() {
+                    tracing::error!(pull = %row.id, claim = %claim_id, merge_sha = %sha, "merge publication needs recovery; retaining claim");
+                } else {
+                    let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name);
+                    if let Ok(path) = path {
+                        if let Err(error) = deps.git.discard_prepared_merge(&path, &claim_id).await
+                        {
+                            tracing::warn!(pull = %row.id, error = %error, "failed to discard unprepared merge ref");
+                        }
+                    }
+                    if let Err(error) = deps
+                        .db
+                        .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                        .await
+                    {
+                        tracing::error!(pull = %row.id, error = %error, "failed to release unprepared merge claim");
+                    }
+                }
+            }
+            Ok(Some(_)) => {
+                tracing::error!(pull = %row.id, claim = %claim_id, "merge publication belongs to a different claim; retaining claim")
+            }
+            Ok(None) => {
+                if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
+                    tracing::error!(pull = %row.id, error = %error, "failed to release pull merge claim");
+                }
+            }
+            Err(error) => {
+                tracing::error!(pull = %row.id, error = %error, "failed to inspect merge publication; retaining claim")
+            }
         }
     }
     result
@@ -91,8 +201,8 @@ async fn execute_claimed(
     scope: &QueueScope,
     row: &PullRow,
     options: MergeOptions<'_>,
-    actor: &MergeActor<'_>,
     claim_id: &str,
+    mut publication: PullMergePublicationRow,
 ) -> Result<String, AppError> {
     let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let current = deps
@@ -127,20 +237,6 @@ async fn execute_claimed(
         ));
     }
 
-    let message = options
-        .commit_title
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(row.title.as_str());
-    let full_message = match options
-        .commit_message
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(body) => format!("{message}\n\n{body}"),
-        None => message.to_string(),
-    };
-
     // Pre-merge base tip — rebase merges rewrite several commits so the
     // merge result's first parent is not the old tip; the recorded
     // attribution range needs the tip the worktree merged onto.
@@ -158,60 +254,295 @@ async fn execute_claimed(
             })?,
     };
 
-    let sha = match options.method {
-        MergeMethod::Merge => {
-            deps.git
-                .merge_commit_at_base(
-                    &path,
-                    &row.base_ref,
-                    &base_tip,
-                    &row.head_sha,
-                    &full_message,
+    let base_updated = deps
+        .db
+        .set_pull_merge_publication_base_sha(&row.id, claim_id, &base_tip)
+        .await
+        .map_err(db_err)?;
+    if !base_updated {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "merge publication claim changed before preparation",
+        ));
+    }
+    publication.base_sha = base_tip.clone();
+
+    let sha = prepare_with_lease(
+        deps,
+        &path,
+        row,
+        claim_id,
+        &base_tip,
+        &publication.commit_message,
+        options.method,
+    )
+    .await?;
+    let saved = deps
+        .db
+        .set_pull_merge_publication_sha(&row.id, claim_id, &sha)
+        .await
+        .map_err(db_err)?;
+    if !saved {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "merge publication record changed before Git publication",
+        ));
+    }
+    let mut publication = publication;
+    publication.merge_sha = Some(sha.clone());
+    if let Err(error) = deps
+        .git
+        .publish_prepared_merge_at_base(&path, &row.base_ref, &base_tip, &sha, claim_id)
+        .await
+    {
+        let actual_base = deps
+            .git
+            .rev_parse(&path, &row.base_ref)
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("merge publication failed: {error}"),
                 )
-                .await
-        }
-        MergeMethod::Squash => {
+            })?;
+        let published = if sha == base_tip {
+            actual_base == base_tip
+        } else {
             deps.git
-                .squash_merge_at_base(
-                    &path,
-                    &row.base_ref,
-                    &base_tip,
-                    &row.head_sha,
-                    &full_message,
-                )
+                .is_ancestor(&path, &sha, &actual_base)
                 .await
-        }
-        MergeMethod::Rebase => {
-            deps.git
-                .rebase_merge_at_base(&path, &row.base_ref, &base_tip, &row.head_sha)
-                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "pull.merge_failed",
+                        format!("merge publication failed: {error}"),
+                    )
+                })?
+        };
+        if !published {
+            return Err(AppError::new(
+                "pull.merge_failed",
+                format!("merge publication failed: {error}"),
+            ));
         }
     }
-    .map_err(|e| {
-        let msg = e.to_string().to_lowercase();
-        if msg.contains("conflict") {
-            AppError::new("pull.merge_conflict", "merge conflict")
-        } else if msg.contains("no changes to squash") {
-            AppError::new(
-                "pull.empty_squash",
-                "pull request contains no changes to merge",
-            )
-        } else {
-            AppError::new("pull.merge_failed", format!("merge failed: {e}"))
-        }
-    })?;
+    finalize_publication(deps, scope, row, &publication).await
+}
 
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+pub async fn recover_pending_publication(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+) -> Result<Option<String>, AppError> {
+    let Some(mut publication) = deps
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let Some(merge_sha) = publication.merge_sha.clone() else {
+        let cutoff = chrono::Utc::now() - chrono::Duration::minutes(15);
+        let last_activity = chrono::DateTime::parse_from_rfc3339(&publication.last_activity_at)
+            .map_err(|error| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("invalid merge lease timestamp: {error}"),
+                )
+            })?;
+        if last_activity > cutoff {
+            return Ok(None);
+        }
+        let cutoff = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let discarded = deps
+            .db
+            .discard_stale_pull_merge_publication_and_release(
+                &row.id,
+                &publication.claim_id,
+                &cutoff,
+            )
+            .await
+            .map_err(db_err)?;
+        if discarded {
+            let _ = deps
+                .git
+                .discard_prepared_merge(&path, &publication.claim_id)
+                .await;
+        }
+        return Ok(None);
+    };
+    let current = deps
+        .db
+        .find_pull_by_id(&row.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
+    if current.state == "merged" {
+        let _ = deps
+            .db
+            .delete_pull_merge_publication(&publication.claim_id)
+            .await;
+        if merge_sha != publication.base_sha {
+            let _ = deps
+                .git
+                .discard_prepared_merge(&path, &publication.claim_id)
+                .await;
+        }
+        return Ok(Some(current.merge_commit_sha.unwrap_or(merge_sha)));
+    }
+
+    let base_tip = deps
+        .git
+        .rev_parse(&path, &publication.base_ref)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("base branch lookup failed: {error}"),
+            )
+        })?;
+    let already_published = if merge_sha == publication.base_sha {
+        base_tip == publication.base_sha
+    } else {
+        deps.git
+            .is_ancestor(&path, &merge_sha, &base_tip)
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("publication check failed: {error}"),
+                )
+            })?
+    };
+    if !already_published {
+        if base_tip != publication.base_sha {
+            let _ = deps
+                .git
+                .discard_prepared_merge(&path, &publication.claim_id)
+                .await;
+            deps.db
+                .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
+                .await
+                .map_err(db_err)?;
+            return Ok(None);
+        }
+        if let Err(error) = deps
+            .git
+            .publish_prepared_merge_at_base(
+                &path,
+                &publication.base_ref,
+                &publication.base_sha,
+                &merge_sha,
+                &publication.claim_id,
+            )
+            .await
+        {
+            let actual_base = deps
+                .git
+                .rev_parse(&path, &publication.base_ref)
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "pull.merge_failed",
+                        format!("merge publication recovery failed: {error}"),
+                    )
+                })?;
+            let published = if merge_sha == publication.base_sha {
+                actual_base == publication.base_sha
+            } else {
+                deps.git
+                    .is_ancestor(&path, &merge_sha, &actual_base)
+                    .await
+                    .map_err(|_| {
+                        AppError::new(
+                            "pull.merge_failed",
+                            format!("merge publication recovery failed: {error}"),
+                        )
+                    })?
+            };
+            if !published {
+                return Err(AppError::new(
+                    "pull.merge_failed",
+                    format!("merge publication recovery failed: {error}"),
+                ));
+            }
+        }
+    }
+    publication.merge_sha = Some(merge_sha);
+    finalize_publication(deps, scope, row, &publication)
+        .await
+        .map(Some)
+}
+
+async fn prepare_with_lease(
+    deps: &MqDeps,
+    path: &std::path::Path,
+    row: &PullRow,
+    claim_id: &str,
+    base_sha: &str,
+    commit_message: &str,
+    method: MergeMethod,
+) -> Result<String, AppError> {
+    let preparation = deps.git.prepare_merge_at_base(
+        path,
+        &row.base_ref,
+        base_sha,
+        &row.head_sha,
+        commit_message,
+        method.as_str(),
+        claim_id,
+    );
+    tokio::pin!(preparation);
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            result = &mut preparation => {
+                return result.map_err(|error| {
+                    let message = error.to_string();
+                    if message.to_lowercase().contains("conflict") {
+                        AppError::new("pull.merge_conflict", "merge conflict")
+                    } else if message.to_lowercase().contains("no changes to squash") {
+                        AppError::new("pull.empty_squash", "pull request contains no changes to merge")
+                    } else {
+                        AppError::new("pull.merge_failed", format!("merge failed: {error}"))
+                    }
+                });
+            }
+            _ = heartbeat.tick() => {
+                let touched = deps
+                    .db
+                    .touch_pull_merge_publication(&row.id, claim_id)
+                    .await
+                    .map_err(db_err)?;
+                if !touched {
+                    return Err(AppError::new("pull.invalid_state", "merge publication claim was lost during preparation"));
+                }
+            }
+        }
+    }
+}
+
+async fn finalize_publication(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+    publication: &PullMergePublicationRow,
+) -> Result<String, AppError> {
+    let sha = publication
+        .merge_sha
+        .as_deref()
+        .ok_or_else(|| AppError::new("pull.merge_failed", "prepared merge SHA is missing"))?;
     let marked = deps
         .db
         .mark_claimed_pull_merged(
             &row.id,
-            &row.head_sha,
-            actor.id,
-            &sha,
-            options.method.as_str(),
-            &now,
-            claim_id,
+            &publication.head_sha,
+            &publication.merged_by,
+            sha,
+            &publication.merge_method,
+            &publication.merged_at,
+            &publication.claim_id,
         )
         .await
         .map_err(db_err)?;
@@ -223,32 +554,63 @@ async fn execute_claimed(
             .map_err(db_err)?
             .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
         if current.state == "merged" {
-            return Ok(current.merge_commit_sha.unwrap_or(sha));
+            let _ = deps
+                .db
+                .delete_pull_merge_publication(&publication.claim_id)
+                .await;
+            if sha != publication.base_sha {
+                let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+                let _ = deps
+                    .git
+                    .discard_prepared_merge(&path, &publication.claim_id)
+                    .await;
+            }
+            return Ok(current.merge_commit_sha.unwrap_or_else(|| sha.to_string()));
         }
         return Err(AppError::new(
             "pull.invalid_state",
             "pull request changed state before the merge was recorded",
         ));
     }
+    if let Err(error) = deps
+        .db
+        .delete_pull_merge_publication(&publication.claim_id)
+        .await
+    {
+        tracing::warn!(pull = %row.id, error = %error, "failed to remove finalized merge publication record");
+    }
+    let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    if sha != publication.base_sha {
+        if let Err(error) = deps
+            .git
+            .discard_prepared_merge(&path, &publication.claim_id)
+            .await
+        {
+            tracing::warn!(pull = %row.id, error = %error, "failed to remove prepared merge ref");
+        }
+    }
 
-    // API-06: refs/pull/{N}/merge resolves to the recorded merge commit.
     refs::sync_merge_ref(
         deps.git.as_ref(),
         &deps.repos_dir,
         &scope.owner,
         &scope.name,
         row.number,
-        &sha,
+        sha,
     )
     .await;
-
-    let merge_subject = full_message.lines().next().unwrap_or("").trim();
+    let merge_subject = publication
+        .commit_message
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
     crate::repo::record_pr_merge(
         &deps.db,
         &scope.repo_id,
-        actor.id,
-        &row.base_ref,
-        &sha,
+        &publication.merged_by,
+        &publication.base_ref,
+        sha,
         row.number,
         if merge_subject.is_empty() {
             None
@@ -257,47 +619,43 @@ async fn execute_claimed(
         },
     )
     .await;
-
-    // Authored-commit attribution: credit head commits landing on default.
     crate::repo::record_authored_merge(
         &deps.db,
         deps.git.clone(),
         path.clone(),
         &scope.repo_id,
-        &row.base_ref,
-        &sha,
-        Some(&base_tip),
+        &publication.base_ref,
+        sha,
+        Some(&publication.base_sha),
     )
     .await;
-
     notify_mirror_after_local_mutation(
         deps.db.clone(),
         deps.git.clone(),
         deps.repos_dir.clone(),
         scope.repo_id.clone(),
     );
-
-    // GIT-25: refresh cached size_bytes after merge objects landed.
-    if let Err(e) = refresh_repo_size_bytes(&deps.db, &scope.repo_id, &path).await {
-        tracing::warn!(error = %e, "refresh repo size_bytes failed");
+    if let Err(error) = refresh_repo_size_bytes(&deps.db, &scope.repo_id, &path).await {
+        tracing::warn!(error = %error, "refresh repo size_bytes failed");
     }
 
-    if row.base_ref == scope.default_branch {
+    if publication.base_ref == scope.default_branch {
         let mut close_refs = closing_refs::closing_refs(&row.body);
-        if !matches!(options.method, MergeMethod::Rebase) {
-            close_refs.extend(closing_refs::closing_refs(&full_message));
+        if publication.merge_method != "rebase" {
+            close_refs.extend(closing_refs::closing_refs(&publication.commit_message));
         }
         let mut seen = std::collections::HashSet::new();
-        close_refs.retain(|r| {
+        close_refs.retain(|reference| {
             seen.insert((
-                r.repo
+                reference
+                    .repo
                     .as_ref()
-                    .map(|(o, n)| (o.to_lowercase(), n.to_lowercase())),
-                r.number,
+                    .map(|(owner, name)| (owner.to_lowercase(), name.to_lowercase())),
+                reference.number,
             ))
         });
-        for r in close_refs {
-            let same_repo = match &r.repo {
+        for reference in close_refs {
+            let same_repo = match &reference.repo {
                 None => true,
                 Some((owner, name)) => {
                     owner.eq_ignore_ascii_case(&scope.owner)
@@ -309,21 +667,20 @@ async fn execute_claimed(
             }
             if let Ok(Some(issue)) = deps
                 .db
-                .find_issue_by_repo_number(&scope.repo_id, r.number)
+                .find_issue_by_repo_number(&scope.repo_id, reference.number)
                 .await
             {
                 if issue.state == "open" {
-                    let _ = deps.db.close_issue(&issue.id, actor.id).await;
+                    let _ = deps.db.close_issue(&issue.id, &publication.merged_by).await;
                 }
             }
         }
     }
 
-    if options.delete_branch
+    if publication.delete_branch
         && row.head_repo_id == row.repo_id
         && deps.git.branch_delete(&path, &row.head_ref).await.is_ok()
     {
-        // API-04: deleting the head branch on merge fires `delete`.
         let payload = dispatch::ref_event_payload(
             "delete",
             &row.head_ref,
@@ -333,8 +690,8 @@ async fn execute_claimed(
             &scope.owner,
             &scope.name,
             &scope.repo_id,
-            actor.login,
-            actor.id,
+            &publication.actor_login,
+            &publication.merged_by,
         );
         dispatch::emit(
             &deps.db,
@@ -360,20 +717,19 @@ async fn execute_claimed(
         &scope.repo_id,
         &updated,
         "closed",
-        actor.login,
-        actor.id,
+        &publication.actor_login,
+        &publication.merged_by,
         true,
         &deps.env_name,
         None,
     )
     .await;
-    // `on: pull_request types: [closed]` — merged reads true in the payload.
     let (head_owner, head_name) = if updated.head_repo_id == updated.repo_id {
         (scope.owner.clone(), scope.name.clone())
     } else {
         repo_coords(&deps.db, &updated.head_repo_id)
             .await
-            .map(|s| (s.owner, s.name))
+            .map(|coordinates| (coordinates.owner, coordinates.name))
             .unwrap_or_else(|| (scope.owner.clone(), scope.name.clone()))
     };
     notify_actions_for_pull(
@@ -385,7 +741,7 @@ async fn execute_claimed(
         &scope.name,
         &head_owner,
         &head_name,
-        Some(actor.id),
+        Some(&publication.merged_by),
         deps.job_token_actor,
         crate::actions::PullRequestAction::Closed,
         true,
@@ -393,6 +749,13 @@ async fn execute_claimed(
     .await;
     let subject = notify::subject_for_pull(&updated);
     let recipients = notify::pull_participant_ids(&deps.db, &updated.id, &updated.author_id).await;
-    notify::fanout_activity(&deps.db, actor.id, recipients, "pr_merged", &subject).await;
-    Ok(sha)
+    notify::fanout_activity(
+        &deps.db,
+        &publication.merged_by,
+        recipients,
+        "pr_merged",
+        &subject,
+    )
+    .await;
+    Ok(sha.to_string())
 }

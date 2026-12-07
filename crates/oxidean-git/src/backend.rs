@@ -761,6 +761,28 @@ pub trait GitBackend: Send + Sync {
         self.merge_commit(repo, base_ref, head_sha, message).await
     }
 
+    async fn prepare_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+        method: &str,
+        claim_id: &str,
+    ) -> Result<String, GitError>;
+
+    async fn publish_prepared_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        merge_sha: &str,
+        claim_id: &str,
+    ) -> Result<(), GitError>;
+
+    async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError>;
+
     /// Build a test-merge commit of `head_sha` into `base_sha` inside `repo`
     /// without moving any branch — `merge-tree --write-tree` + `commit-tree`
     /// with parents `(base_sha, head_sha)`. Conflicts → [`GitError::Process`].

@@ -192,14 +192,7 @@ pub async fn update_branch(
     {
         if base_sha != row.base_sha {
             ctx.db
-                .update_pull_fields(
-                    &row.id,
-                    &row.title,
-                    &row.body,
-                    row.draft,
-                    &row.base_ref,
-                    &base_sha,
-                )
+                .update_pull_base_sha_if_ref(&row.id, &row.base_ref, &base_sha)
                 .await
                 .map_err(db_err)?;
         }

@@ -1299,6 +1299,18 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         })
         .await
         .expect("insert check run");
+    let stale_update = db
+        .update_check_run(
+            &check.id,
+            &oxidean_db::checks::CheckRunPatch {
+                status: Some("in_progress"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("apply stale check-run update");
+    assert_eq!(stale_update.status, "completed");
+    assert_eq!(stale_update.conclusion.as_deref(), Some("success"));
     assert!(db
         .set_pull_auto_merge(
             &pull.id,
@@ -1364,7 +1376,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     .expect("insert commit status");
     let before_attach = db
         .insert_merge_queue_entry(
-            &format!("mq-before-attach-{nonce}"),
+            &format!("mqa-{nonce}"),
             &repo.id,
             &pull.id,
             pull.number,
@@ -1395,7 +1407,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             "commented",
             "pending comment submission",
             Some(&pull.head_sha),
-            &[pending_comment.id.clone()],
+            std::slice::from_ref(&pending_comment.id),
         )
         .await
         .expect_err("review submission must be rejected during publication"),
@@ -1600,7 +1612,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
 
     let before_group = db
         .insert_merge_group(
-            &format!("mq-before-group-{nonce}"),
+            &format!("mqbg-{nonce}"),
             &repo.id,
             "race-before",
             "base-sha",
@@ -1636,7 +1648,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("allocate second queue number");
     let second_pull = db
         .insert_pull(
-            &format!("p-queue-race-{nonce}"),
+            &format!("pqr-{nonce}"),
             &repo.id,
             second_number,
             "Queue race",
@@ -1653,7 +1665,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("insert second queue pull");
     let after_attach = db
         .insert_merge_queue_entry(
-            &format!("mq-after-attach-{nonce}"),
+            &format!("mqaa-{nonce}"),
             &repo.id,
             &second_pull.id,
             second_pull.number,
@@ -1664,7 +1676,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("insert after-attach entry");
     let after_group = db
         .insert_merge_group(
-            &format!("mq-after-group-{nonce}"),
+            &format!("mqag-{nonce}"),
             &repo.id,
             "race-after",
             "base-sha",
@@ -1695,5 +1707,164 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("reload dequeued entry")
         .expect("entry remains")
         .group_id
+        .is_none());
+}
+
+#[test]
+fn pull_merge_publication_migration_exists_for_every_dialect() {
+    for dialect in ["sqlite", "postgres", "mysql"] {
+        let path = format!(
+            "{}/migrations/{dialect}/0110_pull_merge_publications.sql",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let sql =
+            std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{dialect}: missing {path}"));
+        for needle in [
+            "pull_merge_publications",
+            "claim_id",
+            "merge_sha",
+            "base_sha",
+            "head_sha",
+            "last_activity_at",
+        ] {
+            assert!(
+                sql.contains(needle),
+                "{dialect}: migration must contain {needle}"
+            );
+        }
+        let path = format!(
+            "{}/migrations/{dialect}/0111_merge_queue_tested_head_sha.sql",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let sql =
+            std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{dialect}: missing {path}"));
+        assert!(
+            sql.contains("tested_head_sha"),
+            "{dialect}: queue migration must add tested_head_sha"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pull_merge_publication_journal_is_recoverable() {
+    use oxidean_db::pull_merge_publications::PullMergePublicationRow;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("merge-publication.db").display()
+    );
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    let author = db
+        .create_user(
+            "u-merge-journal",
+            "merge-journal@example.com",
+            "mergejournal",
+            Some("hash"),
+            "Merge Journal",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create author");
+    let repo = db
+        .insert_repository(
+            "r-merge-journal",
+            &author.id,
+            "user",
+            "merge-journal",
+            "private",
+            "",
+            "main",
+        )
+        .await
+        .expect("insert repo");
+    let pull = db
+        .insert_pull(
+            "p-merge-journal",
+            &repo.id,
+            1,
+            "Recoverable merge",
+            "",
+            &author.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "feature",
+            "head-sha",
+            false,
+        )
+        .await
+        .expect("insert pull");
+    let claim_id = "claim-merge-journal".to_string();
+    let publication = PullMergePublicationRow {
+        claim_id: claim_id.clone(),
+        pull_id: pull.id.clone(),
+        repository_id: repo.id.clone(),
+        base_ref: "main".into(),
+        base_sha: "base-sha".into(),
+        head_sha: "head-sha".into(),
+        merge_method: "squash".into(),
+        merged_by: author.id.clone(),
+        actor_login: author.username.clone(),
+        commit_message: "Recoverable merge".into(),
+        delete_branch: false,
+        merge_sha: None,
+        merged_at: "2026-01-01T00:00:00Z".into(),
+        last_activity_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(db
+        .claim_pull_merge_with_publication(&pull.id, "head-sha", "main", None, None, &publication,)
+        .await
+        .expect("atomically claim pull and persist publication"));
+    assert!(db
+        .set_pull_merge_publication_sha(&pull.id, &claim_id, "merge-sha")
+        .await
+        .expect("record publication SHA"));
+    let stored = db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .expect("load publication")
+        .expect("publication exists");
+    assert_eq!(stored.claim_id, claim_id);
+    assert_eq!(stored.merge_sha.as_deref(), Some("merge-sha"));
+    assert_eq!(stored.base_sha, "base-sha");
+    assert!(db
+        .discard_pull_merge_publication_and_release(&pull.id, &stored.claim_id)
+        .await
+        .expect("discard and release"));
+    assert!(db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .expect("load discarded publication")
+        .is_none());
+    assert!(db
+        .claim_pull_merge(&pull.id, "head-sha", "main", None, None, "retry-claim")
+        .await
+        .expect("reclaim pull after recovery"));
+    assert!(db
+        .release_pull_merge_claim(&pull.id, "retry-claim")
+        .await
+        .expect("release retry claim"));
+    let mut stale = publication;
+    stale.claim_id = "stale-claim".into();
+    assert!(db
+        .claim_pull_merge_with_publication(&pull.id, "head-sha", "main", None, None, &stale)
+        .await
+        .expect("claim pull with stale publication"));
+    assert!(db
+        .discard_stale_pull_merge_publication_and_release(
+            &pull.id,
+            &stale.claim_id,
+            "2026-01-02T00:00:00Z",
+        )
+        .await
+        .expect("discard stale publication"));
+    assert!(db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .expect("find stale publication")
         .is_none());
 }

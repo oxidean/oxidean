@@ -268,6 +268,21 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
         .map_err(|e| AppError::new("rpc.bad_input", format!("invalid pull.merge input: {e}")))?;
     let accessible = acl::resolve_for_write(ctx, &req.owner, &req.name).await?;
     let row = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+    let recovery_scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
+    if let Some(sha) = oxidean_api_core::pull::merge_exec::recover_pending_publication(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &recovery_scope,
+        &row,
+    )
+    .await?
+    {
+        let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+        let pull = to_public(ctx, &updated).await?;
+        return Ok(MergePullResponse {
+            pull,
+            merge_commit_sha: sha,
+        });
+    }
     if row.state != "open" {
         return Err(AppError::new(
             "pull.invalid_state",
@@ -321,15 +336,64 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
     )
     .await?;
     let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_actor = oxidean_api_core::pull::merge_exec::MergeActor {
+        id: &user.id,
+        login: &user.username,
+    };
+    let publication = oxidean_api_core::pull::merge_exec::pending_publication(
+        &row,
+        &recovery_scope,
+        oxidean_api_core::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: req.method,
+            base_sha: &row.base_sha,
+            commit_title: req.commit_title.as_deref(),
+            commit_message: req.commit_message.as_deref(),
+            delete_branch: req.delete_branch.unwrap_or(false),
+            actor: &merge_actor,
+        },
+    );
     if !ctx
         .db
-        .claim_pull_merge(&row.id, &row.head_sha, &row.base_ref, None, None, &claim_id)
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .map_err(db_err)?
+    {
+        let current = ctx.db.find_pull_by_id(&row.id).await.map_err(db_err)?;
+        let code = current.is_some_and(|current| {
+            current.state == "open"
+                && current.head_sha == row.head_sha
+                && current.base_ref == row.base_ref
+                && !current.draft
+        });
+        return Err(if code {
+            AppError::new(
+                "pull.merge_in_progress",
+                "another merge is already in progress",
+            )
+        } else {
+            AppError::new(
+                "pull.invalid_state",
+                "pull request changed before merge publication",
+            )
+        });
+    }
+    if !ctx
+        .db
+        .touch_pull_merge_publication(&row.id, &claim_id)
         .await
         .map_err(db_err)?
     {
         return Err(AppError::new(
-            "pull.invalid_state",
-            "pull request changed or is already being merged",
+            "pull.merge_in_progress",
+            "merge claim was lost",
         ));
     }
     // Recheck settings and the full gate under the claim. From this point,
@@ -363,11 +427,25 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
     let expected_base_sha = match gate_result {
         Ok(sha) => sha,
         Err(error) => {
-            let _ = ctx.db.release_pull_merge_claim(&row.id, &claim_id).await;
+            let _ = ctx
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await;
             return Err(error);
         }
     };
 
+    if !ctx
+        .db
+        .touch_pull_merge_publication(&row.id, &claim_id)
+        .await
+        .map_err(db_err)?
+    {
+        return Err(AppError::new(
+            "pull.merge_in_progress",
+            "merge claim was lost",
+        ));
+    }
     // Shared executor (COL-07): the auto-merge fire path runs the same
     // post-gate merge + fan-out with the enabling user as actor.
     let sha = oxidean_api_core::pull::merge_exec::execute(

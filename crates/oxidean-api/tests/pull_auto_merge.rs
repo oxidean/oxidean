@@ -30,6 +30,7 @@ struct T {
     db: Database,
     repos_dir: std::path::PathBuf,
     git: CliGitBackend,
+    db_url: String,
     _dir: tempfile::TempDir,
 }
 
@@ -55,6 +56,7 @@ async fn test_app() -> T {
         db,
         repos_dir: repos,
         git: CliGitBackend::new(),
+        db_url: url,
         _dir: dir,
     }
 }
@@ -1288,4 +1290,108 @@ async fn merge_gate_write_retries_after_claim_release() {
     assert!(statuses
         .iter()
         .any(|status| status.context == "ci/retry" && status.state == "success"));
+}
+
+#[tokio::test]
+async fn manual_merge_reports_an_active_merge_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "am-claim@ex.com", "amclaim", "core").await;
+    let _pr = open_pr(&t, &cookie, "amclaim", "core").await;
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            "active-merge-claim",
+        )
+        .await
+        .unwrap());
+
+    let result = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.merge","input":{"owner":"amclaim","name":"core","number":1,"method":"merge"}}"#,
+    )
+    .await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["error"]["code"], "pull.merge_in_progress");
+}
+
+#[tokio::test]
+async fn manual_merge_recovers_after_database_finalization_failure() {
+    if std::env::var("OXIDEAN_TEST_DATABASE_URL").is_ok() {
+        return;
+    }
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "merge-recovery@example.com", "mergerecovery", "core").await;
+    let pr = open_pr(&t, &cookie, "mergerecovery", "core").await;
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, pr["number"].as_i64().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    let pool = sqlx::SqlitePool::connect(&t.db_url).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_pull_merge_finalize
+         BEFORE UPDATE OF state ON pull_requests
+         WHEN NEW.state = 'merged'
+         BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let merge_input = format!(
+        r#"{{"procedure":"pull.merge","input":{{"owner":"mergerecovery","name":"core","number":{},"method":"squash"}}}}"#,
+        pr["number"].as_i64().unwrap()
+    );
+    let first = rpc_json(&t.app, &cookie, &merge_input).await;
+    assert_eq!(first["ok"], false, "{first}");
+    let publication =
+        t.db.find_pull_merge_publication(&pull.id)
+            .await
+            .unwrap()
+            .expect("durable publication remains after finalization fails");
+    let published_sha = publication.merge_sha.expect("published SHA is recorded");
+    assert_eq!(
+        t.git
+            .rev_parse(&t.bare("mergerecovery", "core"), "main")
+            .await
+            .unwrap(),
+        published_sha
+    );
+    assert_eq!(
+        t.db.find_pull_by_id(&pull.id).await.unwrap().unwrap().state,
+        "open"
+    );
+
+    sqlx::query("DROP TRIGGER fail_pull_merge_finalize")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = rpc_json(&t.app, &cookie, &merge_input).await;
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["data"]["merge_commit_sha"], published_sha);
+    let merged = t.db.find_pull_by_id(&pull.id).await.unwrap().unwrap();
+    assert_eq!(merged.state, "merged");
+    assert_eq!(
+        merged.merge_commit_sha.as_deref(),
+        Some(published_sha.as_str())
+    );
+    assert!(t
+        .db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .unwrap()
+        .is_none());
 }
