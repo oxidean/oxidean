@@ -670,9 +670,33 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         .await
         .expect("arm auto-merge");
 
+    db.update_pull_head_sha(&pull.id, "new-head-sha")
+        .await
+        .expect("advance stored head");
+    let stale_merge = db
+        .mark_pull_merged(
+            &pull.id,
+            &pull.head_sha,
+            &author.id,
+            "stale-merge-sha",
+            "squash",
+            "2026-12-07T00:00:00Z",
+        )
+        .await
+        .expect("stale-head merge attempt");
+    assert!(!stale_merge);
+    let still_open = db
+        .find_pull_by_id(&pull.id)
+        .await
+        .expect("reload pull after stale attempt")
+        .expect("pull exists");
+    assert_eq!(still_open.state, "open");
+    assert_eq!(still_open.head_sha, "new-head-sha");
+
     let first_merge = db
         .mark_pull_merged(
             &pull.id,
+            "new-head-sha",
             &author.id,
             "first-merge-sha",
             "squash",
@@ -684,6 +708,7 @@ async fn mark_pull_merged_only_records_the_first_merge() {
     let second_merge = db
         .mark_pull_merged(
             &pull.id,
+            "new-head-sha",
             &second_actor.id,
             "second-merge-sha",
             "merge",

@@ -1026,3 +1026,34 @@ async fn auto_merge_draft_arms_and_fires_on_ready() {
     let merged = get_pull(&t, &cookie, "am7", "core", n).await;
     assert_eq!(merged["state"], "merged", "{merged}");
 }
+
+#[tokio::test]
+async fn auto_merge_draft_waits_on_unprotected_base() {
+    let t = test_app().await;
+    let (cookie, _uid) = seed(&t, "am-draft-open@ex.com", "amdraftopen", "core").await;
+    allow_auto_merge(&t, &cookie, "amdraftopen", "core").await;
+    let pr = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.create","input":{"owner":"amdraftopen","name":"core","title":"Change","base_ref":"main","head_ref":"feature","draft":true}}"#,
+    )
+    .await;
+    assert_eq!(pr["ok"], true, "{pr}");
+    let number = pr["data"]["number"].as_i64().unwrap();
+    let armed = arm(&t, &cookie, "amdraftopen", "core", number, "merge").await;
+    assert_eq!(armed["ok"], true, "{armed}");
+    let open = get_pull(&t, &cookie, "amdraftopen", "core", number).await;
+    assert_eq!(open["state"], "open", "{open}");
+
+    let ready = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.update","input":{{"owner":"amdraftopen","name":"core","number":{number},"draft":false}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(ready["ok"], true, "{ready}");
+    let merged = get_pull(&t, &cookie, "amdraftopen", "core", number).await;
+    assert_eq!(merged["state"], "merged", "{merged}");
+}

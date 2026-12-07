@@ -1430,6 +1430,7 @@ pub async fn update_fields(
 pub async fn mark_merged(
     pool: &DbPool,
     id: &str,
+    expected_head_sha: &str,
     merged_by: &str,
     merge_commit_sha: &str,
     merge_method: &str,
@@ -1442,13 +1443,14 @@ pub async fn mark_merged(
                  merge_method = ?3, merged_at = ?4, closed_at = ?4, closed_by = ?1,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open'",
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?5 AND state = 'open' AND head_sha = ?6",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
             .bind(merge_method)
             .bind(merged_at)
             .bind(id)
+            .bind(expected_head_sha)
             .execute(p)
             .await
             .map_err(|e| format!("mark merged failed: {e}"))?
@@ -1460,13 +1462,14 @@ pub async fn mark_merged(
                  merge_method = $3, merged_at = $4::timestamptz, closed_at = $4::timestamptz, closed_by = $1,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = now() WHERE id = $5 AND state = 'open'",
+                 updated_at = now() WHERE id = $5 AND state = 'open' AND head_sha = $6",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
             .bind(merge_method)
             .bind(merged_at)
             .bind(id)
+            .bind(expected_head_sha)
             .execute(p)
             .await
             .map_err(|e| format!("mark merged failed: {e}"))?
@@ -1480,7 +1483,7 @@ pub async fn mark_merged(
                  closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
                  closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open'",
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'open' AND head_sha = ?",
             )
             .bind(merged_by)
             .bind(merge_commit_sha)
@@ -1489,6 +1492,7 @@ pub async fn mark_merged(
             .bind(merged_at)
             .bind(merged_by)
             .bind(id)
+            .bind(expected_head_sha)
             .execute(p)
             .await
             .map_err(|e| format!("mark merged failed: {e}"))?

@@ -1711,6 +1711,7 @@ impl Database {
     pub async fn mark_pull_merged(
         &self,
         id: &str,
+        expected_head_sha: &str,
         merged_by: &str,
         merge_commit_sha: &str,
         merge_method: &str,
@@ -1719,6 +1720,7 @@ impl Database {
         pulls::mark_merged(
             self.require_pool()?,
             id,
+            expected_head_sha,
             merged_by,
             merge_commit_sha,
             merge_method,

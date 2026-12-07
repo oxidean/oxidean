@@ -98,7 +98,14 @@ pub async fn execute(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let marked = deps
         .db
-        .mark_pull_merged(&row.id, actor.id, &sha, options.method.as_str(), &now)
+        .mark_pull_merged(
+            &row.id,
+            &row.head_sha,
+            actor.id,
+            &sha,
+            options.method.as_str(),
+            &now,
+        )
         .await
         .map_err(db_err)?;
     if !marked {

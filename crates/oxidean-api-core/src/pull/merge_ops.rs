@@ -64,6 +64,12 @@ pub async fn evaluate_merge_gate(
     row: &oxidean_db::PullRow,
     merge_method: Option<String>,
 ) -> Result<(), AppError> {
+    if row.draft {
+        return Err(AppError::new(
+            "pull.merge_blocked",
+            "draft pull requests cannot be merged",
+        ));
+    }
     let reviews = db.list_pull_reviews(&row.id).await.map_err(db_err)?;
     let approving_reviewer_ids =
         approving_reviewer_ids(&reviews, &row.head_sha, eff.dismiss_stale_reviews);

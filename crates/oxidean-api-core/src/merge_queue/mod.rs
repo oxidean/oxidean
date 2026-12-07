@@ -622,7 +622,14 @@ pub async fn land_group(
             .unwrap_or_else(|| "oxidean[bot]".into());
         let marked = deps
             .db
-            .mark_pull_merged(&pull.id, &entry.enqueued_by, merge_sha, "merge", &now)
+            .mark_pull_merged(
+                &pull.id,
+                &pull.head_sha,
+                &entry.enqueued_by,
+                merge_sha,
+                "merge",
+                &now,
+            )
             .await
             .map_err(db_err)?;
         if !marked {
