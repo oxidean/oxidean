@@ -65,6 +65,12 @@ fn validate_suggestion_blob_size(size: u64) -> Result<(), AppError> {
 }
 
 fn validate_suggestion_message(message: &str) -> Result<(), AppError> {
+    if message.contains('\0') {
+        return Err(AppError::new(
+            "rpc.bad_input",
+            "commit message contains a NUL byte",
+        ));
+    }
     if message.len() > MAX_SUGGESTION_MESSAGE_BYTES {
         return Err(AppError::new(
             "rpc.bad_input",
@@ -696,16 +702,16 @@ pub async fn apply(
         validate_suggestion_message(message)?;
     }
     let (pull, parts) = gate(ctx, &req.owner, &req.name, req.number).await?;
+    let index = req.suggestion_index.unwrap_or(0);
+    if index < 0 {
+        return Err(suggestion_not_found());
+    }
     let row = ctx
         .db
         .find_pull_comment_by_id(&req.comment_id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| AppError::new("pull.comment_not_found", "Comment not found"))?;
-    let index = req.suggestion_index.unwrap_or(0);
-    if index < 0 {
-        return Err(suggestion_not_found());
-    }
     let suggestion = resolve_suggestion(&row, &pull, index as usize, &parts.head_tip)?;
     let diff = current_pull_diff(ctx, &pull, &parts).await?;
     validate_diff_anchor(&diff, &suggestion)?;

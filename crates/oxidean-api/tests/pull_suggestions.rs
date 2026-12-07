@@ -477,6 +477,42 @@ async fn apply_single_line_suggestion_commits_to_head() {
     assert_eq!(oversized["ok"], false, "oversized message — {oversized}");
     assert_eq!(oversized["error"]["code"], "rpc.bad_input");
 
+    let nul_message = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply",
+            "input": {
+                "owner": "ownone",
+                "name": "suggone",
+                "number": number,
+                "comment_id": comment_id,
+                "message": "bad\0message"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(nul_message["error"]["code"], "rpc.bad_input");
+
+    let negative_index = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply",
+            "input": {
+                "owner": "ownone",
+                "name": "suggone",
+                "number": number,
+                "comment_id": "missing-comment",
+                "suggestion_index": -1
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(negative_index["error"]["code"], "pull.suggestion_not_found");
+
     let apply = rpc_json(
         &app,
         &cookie,
