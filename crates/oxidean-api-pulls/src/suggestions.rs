@@ -814,7 +814,13 @@ pub async fn apply_batch(
         }
     }
     if changes.is_empty() {
-        return Err(suggestion_invalid("suggestions make no change"));
+        let Some((path, suggestions)) = by_path.first_key_value() else {
+            return Err(suggestion_invalid("suggestions make no change"));
+        };
+        let Some(suggestion) = suggestions.first() else {
+            return Err(suggestion_invalid("suggestions make no change"));
+        };
+        return Err(suggestion_noop(path, suggestion.start_line));
     }
     let diff = current_pull_diff(ctx, &pull, &parts).await?;
     for suggestion in by_path.values().flatten() {
