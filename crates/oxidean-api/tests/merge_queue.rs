@@ -569,9 +569,7 @@ async fn merge_queue_lands_only_the_head_captured_by_the_group() {
         .rev_parse(&t.bare("q3c", "captured"), "refs/heads/feature")
         .await
         .unwrap();
-    t
-        .db
-        .update_pull_head_sha(&pull.id, &new_head)
+    t.db.update_pull_head_sha(&pull.id, &new_head)
         .await
         .unwrap();
 
