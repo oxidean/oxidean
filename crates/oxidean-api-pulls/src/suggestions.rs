@@ -12,7 +12,7 @@ use oxidean_core::{
     ApplyPullSuggestionRequest, ApplyPullSuggestionResponse,
 };
 use oxidean_db::{PullCommentRow, PullRow, UserRow};
-use oxidean_git::FileChange;
+use oxidean_git::{FileChange, TreeEntry, TreeEntryKind};
 
 use oxidean_api_core::auth::gate::require_verified;
 use oxidean_api_core::git::{bare_repo_path, branch_tip, web_flow::ensure_web_flow_key};
@@ -33,6 +33,15 @@ fn suggestion_not_found() -> AppError {
 
 fn suggestion_invalid(msg: impl Into<String>) -> AppError {
     AppError::new("pull.suggestion_invalid", msg.into())
+}
+
+fn validate_suggestion_target(entry: &TreeEntry) -> Result<(), AppError> {
+    if entry.kind != TreeEntryKind::Blob || entry.mode != "100644" {
+        return Err(suggestion_invalid(
+            "suggestions apply only to regular non-executable files",
+        ));
+    }
+    Ok(())
 }
 
 fn suggestion_out_of_range() -> AppError {
@@ -326,6 +335,14 @@ async fn head_file_text(
     parts: &ApplyContextParts,
     path: &str,
 ) -> Result<String, AppError> {
+    if let Some(entry) = ctx
+        .git
+        .ls_tree_entry(&parts.head_bare, &parts.head_tip, path)
+        .await
+        .map_err(file_git_err)?
+    {
+        validate_suggestion_target(&entry)?;
+    }
     let bytes = ctx
         .git
         .cat_blob(&parts.head_bare, &parts.head_tip, path)
@@ -482,6 +499,30 @@ async fn message_with_coauthors(
         base.to_string()
     } else {
         format!("{base}\n\n{}", trailers.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod suggestion_target_tests {
+    use oxidean_git::{TreeEntry, TreeEntryKind};
+
+    use super::validate_suggestion_target;
+
+    fn entry(mode: &str, kind: TreeEntryKind) -> TreeEntry {
+        TreeEntry {
+            mode: mode.into(),
+            kind,
+            oid: String::new(),
+            name: "file".into(),
+        }
+    }
+
+    #[test]
+    fn suggestion_targets_must_be_regular_non_executable_blobs() {
+        assert!(validate_suggestion_target(&entry("100644", TreeEntryKind::Blob)).is_ok());
+        assert!(validate_suggestion_target(&entry("100755", TreeEntryKind::Blob)).is_err());
+        assert!(validate_suggestion_target(&entry("120000", TreeEntryKind::Blob)).is_err());
+        assert!(validate_suggestion_target(&entry("160000", TreeEntryKind::Commit)).is_err());
     }
 }
 

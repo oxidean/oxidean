@@ -93,6 +93,10 @@ describe("commentBodySegments", () => {
     expect(commentBodySegments("```suggestion\nx\ny")).toEqual([
       { kind: "suggestion", text: "x\ny", index: 0 },
     ]);
+    expect(commentBodySegments("note\n```suggestion\nx")).toEqual([
+      { kind: "md", text: "note" },
+      { kind: "suggestion", text: "x", index: 0 },
+    ]);
     expect(commentBodySegments("note\n```suggestion\n```")).toEqual([
       { kind: "md", text: "note" },
       { kind: "suggestion", text: "", index: 0 },

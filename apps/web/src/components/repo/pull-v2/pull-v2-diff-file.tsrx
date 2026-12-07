@@ -433,7 +433,7 @@ function CommentNote(props: {
           text={part.sugText ?? ""}
           removed={removed}
           canApply={appliable && props.onApplySuggestion != null}
-          batchable={appliable && props.onToggleBatch != null}
+          batchable={appliable && part.sugIndex === 0 && props.onToggleBatch != null}
           inBatch={props.inBatch}
           busy={props.applyBusy}
           error={props.applyError}
