@@ -1023,7 +1023,6 @@ async fn project_check_run_for_job(
     let transitioned = row.status != check_status || row.conclusion.as_deref() != conclusion;
     let mut stored = row;
     if transitioned {
-        let was_completed = stored.status == "completed";
         let patch = oxidean_db::checks::CheckRunPatch {
             status: Some(check_status),
             conclusion: Some(conclusion),
@@ -1031,14 +1030,19 @@ async fn project_check_run_for_job(
             completed_at: Some(job.finished_at.as_deref()),
             ..Default::default()
         };
+        let mut completed_transition = false;
         match crate::pull::retry_merge_gate_write(|| db.update_check_run(&stored.id, &patch)).await
         {
-            Ok(r) => stored = r,
+            Ok(update) => {
+                completed_transition =
+                    action == "completed" && update.previous_status != "completed";
+                stored = update.row;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, check_run_id = %stored.id, "check run update failed");
             }
         }
-        if action == "completed" && !was_completed {
+        if completed_transition {
             emit_check_run_webhook(db, &stored, "completed", &env_name).await;
         }
     }

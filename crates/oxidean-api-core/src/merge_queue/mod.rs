@@ -681,10 +681,21 @@ pub async fn land_group(
                 None
             };
             if let Some(reason) = reason {
-                dequeue_entry_for_pull(deps, &scope.repo_id, &pull, reason, "oxidean[bot]", "")
-                    .await;
-                if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
-                    tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
+                if dequeue_observed_group_member(
+                    deps,
+                    scope,
+                    &pull,
+                    entry,
+                    group,
+                    reason,
+                    "oxidean[bot]",
+                    "",
+                )
+                .await?
+                {
+                    if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                        tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
+                    }
                 }
                 return Ok(());
             }
@@ -889,6 +900,20 @@ pub async fn land_group(
         group.head_sha.clone(),
         format!("refs/heads/{}", group.base_ref),
     )];
+    let synchronize_updates = if already_published {
+        let live_tip = deps
+            .git
+            .rev_parse(&bare, &base_ref)
+            .await
+            .unwrap_or(base_tip);
+        vec![(
+            group.base_sha.clone(),
+            live_tip,
+            format!("refs/heads/{}", group.base_ref),
+        )]
+    } else {
+        updates.clone()
+    };
     crate::webhook::dispatch::notify_ref_events(
         &deps.db,
         &scope.repo_id,
@@ -911,7 +936,7 @@ pub async fn land_group(
         &scope.name,
         &pusher_login,
         &pusher_id,
-        &updates,
+        &synchronize_updates,
         &deps.env_name,
         false,
     )
@@ -925,7 +950,7 @@ pub async fn land_group(
         &scope.repo_id,
         &scope.owner,
         &pusher_id,
-        &updates,
+        &synchronize_updates,
         false,
         deps.actions_enabled,
     )
@@ -1061,6 +1086,71 @@ pub async fn after_pull_closed(
     dequeue_entry_for_pull(deps, repo_id, pull, "closed", sender_login, sender_id).await;
 }
 
+pub async fn dequeue_entry_for_draft_transition(
+    deps: &MqDeps,
+    repo_id: &str,
+    pull: &PullRow,
+    entry_id: &str,
+    sender_login: &str,
+    sender_id: &str,
+) {
+    let reason = "draft";
+    let result: Result<(), AppError> = async {
+        let Some(entry) = deps
+            .db
+            .find_merge_queue_entry(entry_id)
+            .await
+            .map_err(db_err)?
+        else {
+            return Ok(());
+        };
+        if entry.pull_id != pull.id || entry.state != "queued" {
+            return Ok(());
+        }
+        let Some(scope) = repo_coords(&deps.db, repo_id).await else {
+            return Ok(());
+        };
+        let Some(updated) = deps
+            .db
+            .dequeue_merge_queue_entry_for_draft_transition(entry_id, &pull.id, reason)
+            .await
+            .map_err(db_err)?
+        else {
+            return Ok(());
+        };
+        if updated.state != "dequeued" {
+            return Ok(());
+        }
+        emit_pull_queue_event(
+            deps,
+            &scope,
+            pull,
+            "dequeued",
+            Some(reason),
+            sender_login,
+            sender_id,
+        )
+        .await;
+        if let Some(group_id) = updated.group_id.as_deref() {
+            if let Some(group) = deps.db.find_merge_group(group_id).await.map_err(db_err)? {
+                if group.state == "checking" {
+                    destroy_group(deps, &scope, &group, true).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            error = %error.message,
+            pull = pull.number,
+            reason,
+            "merge queue auto-dequeue failed (soft-fail)"
+        );
+    }
+}
+
 /// Dequeue a pull's live entry — shared by every auto-remove reason
 /// (`head_moved`, `closed`, `retargeted`). Emits `pull_request` `dequeued`
 /// and tears down the riding `checking` group (members stay queued).
@@ -1125,4 +1215,50 @@ pub async fn dequeue_entry_for_pull(
             "merge queue auto-dequeue failed (soft-fail)"
         );
     }
+}
+
+async fn dequeue_observed_group_member(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    pull: &PullRow,
+    entry: &oxidean_db::MergeQueueEntryRow,
+    group: &MergeGroupRow,
+    reason: &str,
+    sender_login: &str,
+    sender_id: &str,
+) -> Result<bool, AppError> {
+    let Some(updated) = deps
+        .db
+        .dequeue_merge_queue_entry_for_group_member(&entry.id, &pull.id, &group.id, reason)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(false);
+    };
+    if updated.state != "dequeued" {
+        return Ok(false);
+    }
+    emit_pull_queue_event(
+        deps,
+        scope,
+        pull,
+        "dequeued",
+        Some(reason),
+        sender_login,
+        sender_id,
+    )
+    .await;
+    if let Some(current_group_id) = updated.group_id.as_deref() {
+        if let Some(current_group) = deps
+            .db
+            .find_merge_group(current_group_id)
+            .await
+            .map_err(db_err)?
+        {
+            if current_group.state == "checking" {
+                destroy_group(deps, scope, &current_group, true).await?;
+            }
+        }
+    }
+    Ok(true)
 }

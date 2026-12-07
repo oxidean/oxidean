@@ -1309,8 +1309,9 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         )
         .await
         .expect("apply stale check-run update");
-    assert_eq!(stale_update.status, "completed");
-    assert_eq!(stale_update.conclusion.as_deref(), Some("success"));
+    assert_eq!(stale_update.row.status, "completed");
+    assert_eq!(stale_update.row.conclusion.as_deref(), Some("success"));
+    assert_eq!(stale_update.previous_status, "completed");
     assert!(db
         .set_pull_auto_merge(
             &pull.id,
@@ -1708,6 +1709,157 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("entry remains")
         .group_id
         .is_none());
+
+    let draft_entry = db
+        .insert_merge_queue_entry(
+            &format!("mdo-{nonce}"),
+            &repo.id,
+            &second_pull.id,
+            second_pull.number,
+            "draft-race",
+            &user.id,
+        )
+        .await
+        .expect("insert draft queue entry");
+    db.update_pull_fields(
+        &second_pull.id,
+        &second_pull.title,
+        &second_pull.body,
+        true,
+        &second_pull.base_ref,
+        &second_pull.base_sha,
+    )
+    .await
+    .expect("mark pull draft");
+    assert_eq!(
+        db.dequeue_merge_queue_entry_for_draft_transition(
+            &draft_entry.id,
+            &second_pull.id,
+            "draft",
+        )
+        .await
+        .expect("dequeue draft entry")
+        .expect("draft entry remains")
+        .state,
+        "dequeued"
+    );
+    db.update_pull_fields(
+        &second_pull.id,
+        &second_pull.title,
+        &second_pull.body,
+        false,
+        &second_pull.base_ref,
+        &second_pull.base_sha,
+    )
+    .await
+    .expect("mark pull ready");
+    let requeued = db
+        .insert_merge_queue_entry(
+            &format!("mdn-{nonce}"),
+            &repo.id,
+            &second_pull.id,
+            second_pull.number,
+            "ready-again",
+            &user.id,
+        )
+        .await
+        .expect("insert ready queue entry");
+    assert!(db
+        .dequeue_merge_queue_entry_for_draft_transition(&draft_entry.id, &second_pull.id, "draft",)
+        .await
+        .expect("ignore stale draft entry")
+        .is_none());
+    assert!(db
+        .dequeue_merge_queue_entry_for_draft_transition(&requeued.id, &second_pull.id, "draft",)
+        .await
+        .expect("ignore ready queue entry")
+        .is_none());
+    assert_eq!(
+        db.find_queued_entry_for_pull(&second_pull.id)
+            .await
+            .expect("find ready queue entry")
+            .expect("ready queue entry remains")
+            .id,
+        requeued.id
+    );
+
+    let stale_member = db
+        .insert_merge_queue_entry(
+            &format!("mst-{nonce}"),
+            &repo.id,
+            &pull.id,
+            pull.number,
+            "main",
+            &user.id,
+        )
+        .await
+        .expect("insert stale group member");
+    let stale_group = db
+        .insert_merge_group(
+            &format!("msg-{nonce}"),
+            &repo.id,
+            "main",
+            "base-sha",
+            &format!("refs/heads/queue/stale-old-{nonce}"),
+            "stale-head",
+        )
+        .await
+        .expect("insert stale group");
+    let current_group = db
+        .insert_merge_group(
+            &format!("mcg-{nonce}"),
+            &repo.id,
+            "release",
+            "base-sha",
+            &format!("refs/heads/queue/stale-new-{nonce}"),
+            "current-head",
+        )
+        .await
+        .expect("insert current group");
+    assert!(db
+        .set_entry_group_and_chain(
+            &stale_member.id,
+            None,
+            Some(&stale_group.id),
+            "stale-chain",
+            &pull.head_sha,
+        )
+        .await
+        .expect("attach stale group member"));
+    assert!(db
+        .set_entry_group_and_chain(&stale_member.id, Some(&stale_group.id), None, "", "",)
+        .await
+        .expect("detach stale group member"));
+    assert!(db
+        .set_entry_group_and_chain(
+            &stale_member.id,
+            None,
+            Some(&current_group.id),
+            "current-chain",
+            &pull.head_sha,
+        )
+        .await
+        .expect("attach member to current group"));
+    assert!(db
+        .dequeue_merge_queue_entry_for_group_member(
+            &stale_member.id,
+            &pull.id,
+            &stale_group.id,
+            "head_changed",
+        )
+        .await
+        .expect("ignore stale group membership")
+        .is_none());
+    let current_member = db
+        .find_merge_queue_entry(&stale_member.id)
+        .await
+        .expect("reload current group member")
+        .expect("current group member remains");
+    assert_eq!(current_member.state, "queued");
+    assert_eq!(
+        current_member.group_id.as_deref(),
+        Some(current_group.id.as_str())
+    );
 }
 
 #[test]

@@ -1777,6 +1777,14 @@ impl Database {
             .await
     }
 
+    pub async fn list_stale_pull_merge_publications(
+        &self,
+        cutoff: &str,
+        limit: i64,
+    ) -> Result<Vec<pull_merge_publications::PullMergePublicationRow>, String> {
+        pull_merge_publications::list_stale(self.require_pool()?, cutoff, limit).await
+    }
+
     pub async fn find_pull_merge_publication(
         &self,
         pull_id: &str,
@@ -3232,6 +3240,38 @@ impl Database {
         group_id: &str,
     ) -> Result<Vec<MergeQueueEntryRow>, String> {
         merge_queue::list_merge_queue_entries_for_group(self.require_pool()?, group_id).await
+    }
+
+    pub async fn dequeue_merge_queue_entry_for_draft_transition(
+        &self,
+        id: &str,
+        pull_id: &str,
+        dequeue_reason: &str,
+    ) -> Result<Option<MergeQueueEntryRow>, String> {
+        merge_queue::dequeue_merge_queue_entry_for_draft_transition(
+            self.require_pool()?,
+            id,
+            pull_id,
+            dequeue_reason,
+        )
+        .await
+    }
+
+    pub async fn dequeue_merge_queue_entry_for_group_member(
+        &self,
+        id: &str,
+        pull_id: &str,
+        group_id: &str,
+        dequeue_reason: &str,
+    ) -> Result<Option<MergeQueueEntryRow>, String> {
+        merge_queue::dequeue_merge_queue_entry_for_group_member(
+            self.require_pool()?,
+            id,
+            pull_id,
+            group_id,
+            dequeue_reason,
+        )
+        .await
     }
 
     pub async fn set_merge_queue_entry_state(
@@ -5614,7 +5654,7 @@ impl Database {
         &self,
         id: &str,
         patch: &checks::CheckRunPatch<'_>,
-    ) -> Result<checks::CheckRunRow, String> {
+    ) -> Result<checks::CheckRunUpdate, String> {
         checks::update_check_run(self.require_pool()?, id, patch).await
     }
 

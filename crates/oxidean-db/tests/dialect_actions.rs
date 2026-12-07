@@ -174,8 +174,10 @@ async fn migrate_reseats_pre_rebase_versions() {
             (107, "pull review submission order"),
             (108, "pull auto merge"),
             (109, "pull merge claim"),
+            (110, "pull merge publications"),
+            (111, "merge queue tested head sha"),
         ],
-        "post-repair ledger should hold vcs at 53-55 then the actions block at 56-84, oxpilot at 85-93, contributions at 94-95, pins at 96-98, the oxpilot drop at 99, and the WI-0001 and pull tables at 100-109"
+        "post-repair ledger should hold vcs at 53-55 then the actions block at 56-84, oxpilot at 85-93, contributions at 94-95, pins at 96-98, the oxpilot drop at 99, and the WI-0001 and pull tables at 100-111"
     );
     // Repair is idempotent — a second migrate changes nothing.
     db.migrate().await.expect("idempotent migrate");

@@ -433,6 +433,15 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         None => row.body.clone(),
     };
     let draft = req.draft.unwrap_or(row.draft);
+    let draft_queue_entry_id = if draft && !row.draft {
+        ctx.db
+            .find_queued_entry_for_pull(&row.id)
+            .await
+            .map_err(db_err)?
+            .map(|entry| entry.id)
+    } else {
+        None
+    };
     let (base_ref, base_sha) = if let Some(br) = req.base_ref.as_deref() {
         let base_ref = validate_ref_name(br, "base_ref")?;
         let base_sha = resolve_ref_sha(
@@ -460,7 +469,6 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         row.head_sha.clone()
     };
     let head_changed = new_head_sha != row.head_sha;
-    let base_changed = base_ref != row.base_ref || base_sha != row.base_sha;
 
     let mut auto_merge_disarmed = ctx
         .db
@@ -473,6 +481,11 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         })
         .await
         .map_err(db_err)?;
+    }
+    let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+    let head_changed = head_changed && updated.state == "open" && updated.head_sha == new_head_sha;
+    let base_changed = updated.base_ref != row.base_ref || updated.base_sha != row.base_sha;
+    if head_changed {
         // API-06: refresh refs/pull/{N}/head (same-repo refresh — object present).
         if let Ok(bare) = bare_repo_path(
             &ctx.repos_dir,
@@ -494,7 +507,6 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             .await
             .map_err(db_err)?;
     }
-    let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if auto_merge_disarmed {
         let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
         oxidean_api_core::auto_merge::emit_disabled_for_pull(
@@ -513,15 +525,17 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     if draft && !row.draft {
         let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
         let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
-        oxidean_api_core::merge_queue::dequeue_entry_for_pull(
-            &deps,
-            &accessible.row.id,
-            &updated,
-            "draft",
-            &user.username,
-            &user.id,
-        )
-        .await;
+        if let Some(entry_id) = draft_queue_entry_id.as_deref() {
+            oxidean_api_core::merge_queue::dequeue_entry_for_draft_transition(
+                &deps,
+                &accessible.row.id,
+                &updated,
+                entry_id,
+                &user.username,
+                &user.id,
+            )
+            .await;
+        }
         if let Err(error) =
             oxidean_api_core::merge_queue::form_group(&deps, &scope, &base_ref, None).await
         {

@@ -647,6 +647,9 @@ async fn dequeue_entry_if_unclaimed(
     pool: &DbPool,
     id: &str,
     dequeue_reason: &str,
+    expected_pull_id: Option<&str>,
+    expected_group_id: Option<&str>,
+    expected_draft: Option<bool>,
 ) -> Result<Option<MergeQueueEntryRow>, String> {
     let now = now_expr(pool);
     match pool {
@@ -655,19 +658,27 @@ async fn dequeue_entry_if_unclaimed(
                 .begin()
                 .await
                 .map_err(|e| format!("begin mq dequeue: {e}"))?;
-            let pull_id = sqlx::query_scalar::<_, String>(
-                "SELECT pull_id FROM merge_queue_entries WHERE id = $1 AND state = 'queued' FOR UPDATE",
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = $1 AND state = 'queued' FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("lock mq entry: {e}"))?;
-            let Some(pull_id) = pull_id else {
+            let Some((pull_id, group_id)) = entry else {
                 tx.rollback()
                     .await
                     .map_err(|e| format!("rollback mq dequeue: {e}"))?;
                 return Ok(None);
             };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             let claim = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT merge_claim_id FROM pull_requests WHERE id = $1 FOR UPDATE",
             )
@@ -681,8 +692,45 @@ async fn dequeue_entry_if_unclaimed(
                     .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
                 return find_merge_queue_entry(pool, id).await;
             }
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = $1, updated_at = {now} WHERE id = $2 AND state = 'queued'")))
-                .bind(dequeue_reason).bind(id).execute(&mut *tx).await.map_err(|e| format!("dequeue mq entry: {e}"))?;
+            if let Some(expected_draft) = expected_draft {
+                let draft = sqlx::query_scalar::<_, bool>(
+                    "SELECT draft FROM pull_requests WHERE id = $1 FOR UPDATE",
+                )
+                .bind(&pull_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = $3"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = $1, updated_at = {now} WHERE id = $2 AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit mq dequeue: {e}"))?;
@@ -692,19 +740,27 @@ async fn dequeue_entry_if_unclaimed(
                 .begin()
                 .await
                 .map_err(|e| format!("begin mq dequeue: {e}"))?;
-            let pull_id = sqlx::query_scalar::<_, String>(
-                "SELECT pull_id FROM merge_queue_entries WHERE id = ? AND state = 'queued' FOR UPDATE",
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = ? AND state = 'queued' FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("lock mq entry: {e}"))?;
-            let Some(pull_id) = pull_id else {
+            let Some((pull_id, group_id)) = entry else {
                 tx.rollback()
                     .await
                     .map_err(|e| format!("rollback mq dequeue: {e}"))?;
                 return Ok(None);
             };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             let claim = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT merge_claim_id FROM pull_requests WHERE id = ? FOR UPDATE",
             )
@@ -718,8 +774,45 @@ async fn dequeue_entry_if_unclaimed(
                     .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
                 return find_merge_queue_entry(pool, id).await;
             }
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, queued_pull = NULL, updated_at = {now} WHERE id = ? AND state = 'queued'")))
-                .bind(dequeue_reason).bind(id).execute(&mut *tx).await.map_err(|e| format!("dequeue mq entry: {e}"))?;
+            if let Some(expected_draft) = expected_draft {
+                let draft = sqlx::query_scalar::<_, bool>(
+                    "SELECT draft FROM pull_requests WHERE id = ? FOR UPDATE",
+                )
+                .bind(&pull_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = ?"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, queued_pull = NULL, updated_at = {now} WHERE id = ? AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit mq dequeue: {e}"))?;
@@ -742,19 +835,27 @@ async fn dequeue_entry_if_unclaimed(
                     .map_err(|e| format!("rollback mq dequeue: {e}"))?;
                 return Ok(None);
             }
-            let pull_id = sqlx::query_scalar::<_, String>(
-                "SELECT pull_id FROM merge_queue_entries WHERE id = ? AND state = 'queued'",
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = ? AND state = 'queued'",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("read mq pull: {e}"))?;
-            let Some(pull_id) = pull_id else {
+            let Some((pull_id, group_id)) = entry else {
                 tx.rollback()
                     .await
                     .map_err(|e| format!("rollback mq dequeue: {e}"))?;
                 return Ok(None);
             };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             let claim = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT merge_claim_id FROM pull_requests WHERE id = ?",
             )
@@ -768,8 +869,44 @@ async fn dequeue_entry_if_unclaimed(
                     .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
                 return find_merge_queue_entry(pool, id).await;
             }
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, updated_at = {now} WHERE id = ? AND state = 'queued'")))
-                .bind(dequeue_reason).bind(id).execute(&mut *tx).await.map_err(|e| format!("dequeue mq entry: {e}"))?;
+            if let Some(expected_draft) = expected_draft {
+                let draft =
+                    sqlx::query_scalar::<_, bool>("SELECT draft FROM pull_requests WHERE id = ?")
+                        .bind(&pull_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                        .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = ?"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, updated_at = {now} WHERE id = ? AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit mq dequeue: {e}"))?;
@@ -780,6 +917,33 @@ async fn dequeue_entry_if_unclaimed(
 
 /// Terminal-state an entry — `merged` | `dequeued` (reason records why:
 /// `removed`, `failed_checks`, `head_moved`, `closed`).
+pub async fn dequeue_merge_queue_entry_for_draft_transition(
+    pool: &DbPool,
+    id: &str,
+    pull_id: &str,
+    dequeue_reason: &str,
+) -> Result<Option<MergeQueueEntryRow>, String> {
+    dequeue_entry_if_unclaimed(pool, id, dequeue_reason, Some(pull_id), None, Some(true)).await
+}
+
+pub async fn dequeue_merge_queue_entry_for_group_member(
+    pool: &DbPool,
+    id: &str,
+    pull_id: &str,
+    group_id: &str,
+    dequeue_reason: &str,
+) -> Result<Option<MergeQueueEntryRow>, String> {
+    dequeue_entry_if_unclaimed(
+        pool,
+        id,
+        dequeue_reason,
+        Some(pull_id),
+        Some(group_id),
+        None,
+    )
+    .await
+}
+
 pub async fn set_merge_queue_entry_state(
     pool: &DbPool,
     id: &str,
@@ -787,7 +951,7 @@ pub async fn set_merge_queue_entry_state(
     dequeue_reason: &str,
 ) -> Result<Option<MergeQueueEntryRow>, String> {
     if state == "dequeued" {
-        return dequeue_entry_if_unclaimed(pool, id, dequeue_reason).await;
+        return dequeue_entry_if_unclaimed(pool, id, dequeue_reason, None, None, None).await;
     }
     let now = now_expr(pool);
     match pool {

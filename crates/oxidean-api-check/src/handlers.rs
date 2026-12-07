@@ -796,10 +796,11 @@ pub async fn runs_update(
         started_at: req.started_at.as_ref().map(|v| v.as_deref()),
         completed_at: req.completed_at.as_ref().map(|v| v.as_deref()),
     };
-    let stored =
+    let update =
         oxidean_api_core::pull::retry_merge_gate_write(|| ctx.db.update_check_run(&row.id, &patch))
             .await
             .map_err(db_err)?;
+    let stored = update.row;
 
     if !output.annotations.is_empty() {
         insert_annotations(ctx, &accessible.row.id, &row.id, &output.annotations).await?;
@@ -807,10 +808,7 @@ pub async fn runs_update(
     roll_suite(ctx, &row.check_suite_id).await?;
 
     let env_name = ctx.env_name.clone();
-    if stored.name != row.name
-        || (stored.status == "completed"
-            && (row.status != "completed" || stored.conclusion != row.conclusion))
-    {
+    if req.check_name.is_some() || req.status.is_some() || req.conclusion.is_some() {
         oxidean_api_core::auto_merge::maybe_fire_for_head(
             &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
             &stored.repository_id,
@@ -818,7 +816,7 @@ pub async fn runs_update(
         )
         .await;
     }
-    if stored.status == "completed" && row.status != "completed" {
+    if stored.status == "completed" && update.previous_status != "completed" {
         dispatch::emit_check_run_webhook(&ctx.db, &stored, "completed", &env_name).await;
         notify_actions_check_run(ctx, &accessible, &stored, "completed", &user).await;
         emit_suite_completed_if_due(ctx, &row.check_suite_id, &env_name, &accessible, &user).await;

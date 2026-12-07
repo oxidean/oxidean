@@ -192,6 +192,60 @@ pub async fn find(pool: &DbPool, pull_id: &str) -> Result<Option<PullMergePublic
     }
 }
 
+pub async fn list_stale(
+    pool: &DbPool,
+    cutoff: &str,
+    limit: i64,
+) -> Result<Vec<PullMergePublicationRow>, String> {
+    match pool {
+        DbPool::Sqlite(p) => sqlx::query(
+            "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_sha, merged_at, last_activity_at
+             FROM pull_merge_publications WHERE last_activity_at < ?1
+             ORDER BY last_activity_at LIMIT ?2",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(p)
+        .await
+        .map_err(|e| format!("list stale pull merge publications failed: {e}"))?
+        .into_iter()
+        .map(|row| map_publication!(row))
+        .collect(),
+        DbPool::Postgres(p) => sqlx::query(
+            "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_sha, merged_at, last_activity_at
+             FROM pull_merge_publications WHERE last_activity_at < $1
+             ORDER BY last_activity_at LIMIT $2",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(p)
+        .await
+        .map_err(|e| format!("list stale pull merge publications failed: {e}"))?
+        .into_iter()
+        .map(|row| map_publication!(row))
+        .collect(),
+        DbPool::MySql(p) => sqlx::query(
+            "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_sha, merged_at, last_activity_at
+             FROM pull_merge_publications WHERE last_activity_at < ?
+             ORDER BY last_activity_at LIMIT ?",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(p)
+        .await
+        .map_err(|e| format!("list stale pull merge publications failed: {e}"))?
+        .into_iter()
+        .map(|row| map_publication!(row))
+        .collect(),
+    }
+}
+
 pub async fn touch(pool: &DbPool, pull_id: &str, claim_id: &str) -> Result<bool, String> {
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let affected = match pool {

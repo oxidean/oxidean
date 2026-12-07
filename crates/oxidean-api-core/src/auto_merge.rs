@@ -109,6 +109,9 @@ pub async fn maybe_fire_pull(
     {
         return Ok(());
     }
+    if row.draft {
+        return Ok(());
+    }
     let (Some(method), Some(set_by)) = (
         row.auto_merge_method
             .as_deref()

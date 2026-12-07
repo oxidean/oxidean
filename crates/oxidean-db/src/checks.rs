@@ -56,6 +56,14 @@ pub struct CheckRunRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct CheckRunUpdate {
+    pub previous_name: String,
+    pub previous_status: String,
+    pub previous_conclusion: Option<String>,
+    pub row: CheckRunRow,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckRunAnnotationRow {
     pub id: String,
     pub check_run_id: String,
@@ -1043,7 +1051,7 @@ pub async fn update_check_run(
     pool: &DbPool,
     id: &str,
     patch: &CheckRunPatch<'_>,
-) -> Result<CheckRunRow, String> {
+) -> Result<CheckRunUpdate, String> {
     let now = now_expr(pool);
     let existing = find_check_run(pool, id)
         .await?
@@ -1092,7 +1100,7 @@ pub async fn update_check_run(
             qb
         }};
     }
-    match pool {
+    let previous = match pool {
         DbPool::Sqlite(p) => {
             let mut tx = p
                 .begin()
@@ -1104,14 +1112,27 @@ pub async fn update_check_run(
                 &existing.head_sha,
             )
             .await?;
-            build!(sqlx::Sqlite)
-                .build()
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("update check run failed: {e}"))?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
+            if !patch.status.is_some_and(|status| status != "completed")
+                || previous.1 != "completed"
+            {
+                build!(sqlx::Sqlite)
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("update check run failed: {e}"))?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            previous
         }
         DbPool::Postgres(p) => {
             let mut tx = p
@@ -1124,14 +1145,27 @@ pub async fn update_check_run(
                 &existing.head_sha,
             )
             .await?;
-            build!(sqlx::Postgres)
-                .build()
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("update check run failed: {e}"))?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
+            if !patch.status.is_some_and(|status| status != "completed")
+                || previous.1 != "completed"
+            {
+                build!(sqlx::Postgres)
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("update check run failed: {e}"))?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            previous
         }
         DbPool::MySql(p) => {
             let mut tx = p
@@ -1144,19 +1178,38 @@ pub async fn update_check_run(
                 &existing.head_sha,
             )
             .await?;
-            build!(sqlx::MySql)
-                .build()
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("update check run failed: {e}"))?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = ? FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
+            if !patch.status.is_some_and(|status| status != "completed")
+                || previous.1 != "completed"
+            {
+                build!(sqlx::MySql)
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("update check run failed: {e}"))?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            previous
         }
-    }
-    find_check_run(pool, id)
+    };
+    let row = find_check_run(pool, id)
         .await?
-        .ok_or_else(|| "check run missing after update".into())
+        .ok_or_else(|| "check run missing after update".to_string())?;
+    Ok(CheckRunUpdate {
+        previous_name: previous.0,
+        previous_status: previous.1,
+        previous_conclusion: previous.2,
+        row,
+    })
 }
 
 /// Insert an annotation row.
