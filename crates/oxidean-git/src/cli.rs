@@ -4766,6 +4766,7 @@ async fn merge_via_worktree(
     run_git(&["clone", bare_s, work_s]).await?;
     run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL]).await?;
     run_git(&["-C", work_s, "config", "user.name", "Oxidean"]).await?;
+    run_git(&["-C", work_s, "config", "commit.gpgsign", "false"]).await?;
     if run_git(&[
         "-C",
         work_s,
