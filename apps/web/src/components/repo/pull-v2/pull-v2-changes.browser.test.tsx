@@ -198,6 +198,7 @@ describe("pull-v2 changes browser DOM races", () => {
       await settle();
       expect(document.querySelectorAll('[data-testid="pull-v2-suggestion"]')).toHaveLength(2);
       expect(document.querySelectorAll('[data-testid="pull-v2-suggestion-batch"]')).toHaveLength(1);
+      tracker.expectNoDomRaces();
       expectNoOctaneOverlayInDocument();
     } finally {
       tracker.dispose();
