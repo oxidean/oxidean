@@ -959,7 +959,7 @@ async fn apply_batch_rejects_noop_suggestions_with_a_useful_error() {
                 "owner": "batchnoop",
                 "name": "batch_noop",
                 "number": number,
-                "comment_ids": [comment_id]
+                "comment_ids": [comment_id.clone()]
             }
         })
         .to_string(),
@@ -971,6 +971,107 @@ async fn apply_batch_rejects_noop_suggestions_with_a_useful_error() {
         .as_str()
         .unwrap()
         .contains("docs/guide.md:1"));
+
+    let response = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply",
+            "input": {
+                "owner": "batchnoop",
+                "name": "batch_noop",
+                "number": number,
+                "comment_id": comment_id
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["ok"], false, "no-op suggestion — {response}");
+    assert_eq!(response["error"]["code"], "pull.suggestion_noop");
+}
+
+#[tokio::test]
+async fn apply_batch_omits_net_noop_paths_from_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("sugg_batch_net_noop.db").display()
+    );
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let app = test_app(db.clone(), dir.path().join("repos")).await;
+    let (cookie, login_v) = signup_and_login(&app, "netnoop@ex.com", "netnoop").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "netnoop", "batch_net_noop").await;
+    let add_noop_file = rpc_json(
+        &app,
+        &cookie,
+        r#"{"procedure":"repo.file.create","input":{"owner":"netnoop","name":"batch_net_noop","branch":"feature","path":"docs/noop.md","content":"alpha\nbeta\n","message":"Add no-op fixture"}}"#,
+    )
+    .await;
+    assert_eq!(
+        add_noop_file["ok"], true,
+        "add no-op fixture — {add_noop_file}"
+    );
+
+    let restore = plant_comment_body(
+        &app,
+        &cookie,
+        "netnoop",
+        "batch_net_noop",
+        number,
+        "docs/noop.md",
+        "RIGHT",
+        1,
+        None,
+        "```suggestion\nalpha\nbeta\n```",
+        false,
+    )
+    .await;
+    let delete = plant_comment_body(
+        &app,
+        &cookie,
+        "netnoop",
+        "batch_net_noop",
+        number,
+        "docs/noop.md",
+        "RIGHT",
+        2,
+        None,
+        "```suggestion\n```",
+        false,
+    )
+    .await;
+    let actual = plant_suggestion(
+        &app,
+        &cookie,
+        "netnoop",
+        "batch_net_noop",
+        number,
+        1,
+        None,
+        "changed line one",
+    )
+    .await;
+    let response = rpc_json(
+        &app,
+        &cookie,
+        &serde_json::json!({
+            "procedure": "pull.suggestions.apply_batch",
+            "input": {
+                "owner": "netnoop",
+                "name": "batch_net_noop",
+                "number": number,
+                "comment_ids": [restore, delete, actual]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["ok"], true, "batch — {response}");
+    assert_eq!(response["data"]["applied"], 1);
 }
 
 #[tokio::test]

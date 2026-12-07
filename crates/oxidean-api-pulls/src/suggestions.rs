@@ -85,7 +85,7 @@ fn suggestion_overlap() -> AppError {
 fn suggestion_noop(path: &str, line: i64) -> AppError {
     AppError::new(
         "pull.suggestion_noop",
-        format!("suggestion for {path}:{line} makes no change; remove it from the batch"),
+        format!("suggestion for {path}:{line} makes no change"),
     )
 }
 
@@ -303,10 +303,27 @@ fn resolve_suggestion(
 }
 
 /// Splice `lines[start..=end]` (1-based inclusive) out of `content`,
-/// substituting `replacement` (empty = delete the range). Operates on
-/// `\n`-terminated line pieces so retained CRLF endings survive; the
-/// suggestion itself is treated as whole lines and gains a `\n` whenever
-/// retained lines follow it or the replaced region was newline-terminated.
+/// substituting `replacement` (empty = delete the range). Retained line
+/// endings survive; replacement lines use the file's dominant line ending.
+fn dominant_line_ending(content: &str) -> &'static str {
+    let crlf = content.match_indices("\r\n").count();
+    let lf = content.bytes().filter(|byte| *byte == b'\n').count() - crlf;
+    if crlf > lf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn normalize_line_endings(text: &str, line_ending: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if line_ending == "\r\n" {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    }
+}
+
 fn splice_lines(
     content: &str,
     start: i64,
@@ -320,14 +337,15 @@ fn splice_lines(
     let s = (start - 1) as usize;
     let e = end as usize; // exclusive
     let replaced_ended_nl = pieces[e - 1].ends_with('\n');
+    let replacement = normalize_line_endings(replacement, dominant_line_ending(content));
     let mut out = String::with_capacity(content.len() + replacement.len());
     for piece in &pieces[..s] {
         out.push_str(piece);
     }
     if !replacement.is_empty() {
-        out.push_str(replacement);
+        out.push_str(&replacement);
         if !replacement.ends_with('\n') && (e < pieces.len() || replaced_ended_nl) {
-            out.push('\n');
+            out.push_str(dominant_line_ending(content));
         }
     }
     for piece in &pieces[e..] {
@@ -693,7 +711,7 @@ pub async fn apply(
         &suggestion.suggestion,
     )?;
     if new_content == content {
-        return Err(suggestion_invalid("suggestion makes no change"));
+        return Err(suggestion_noop(&suggestion.path, suggestion.start_line));
     }
     let diff = current_pull_diff(ctx, &pull, &parts).await?;
     validate_diff_anchor(&diff, &suggestion)?;
@@ -765,6 +783,8 @@ pub async fn apply_batch(
     let mut applied = 0;
     for (path, group) in &by_path {
         let mut group = group.clone();
+        let mut path_applied = 0;
+        let mut path_authors = Vec::with_capacity(group.len());
         // Reject overlapping ranges in the same file — GitHub refuses the
         // batch rather than guessing intent.
         group.sort_by_key(|s| s.start_line);
@@ -773,18 +793,20 @@ pub async fn apply_batch(
                 return Err(suggestion_overlap());
             }
         }
-        let content = head_file_text(ctx, &parts, &path).await?;
+        let content = head_file_text(ctx, &parts, path).await?;
         let mut next = content.clone();
         for s in group.iter().rev() {
             let updated = splice_lines(&next, s.start_line, s.end_line, &s.suggestion)?;
             if updated == next {
-                return Err(suggestion_noop(&path, s.start_line));
+                return Err(suggestion_noop(path, s.start_line));
             }
-            applied += 1;
-            authors.push(s.author_id.clone());
+            path_applied += 1;
+            path_authors.push(s.author_id.clone());
             next = updated;
         }
         if next != content {
+            applied += path_applied;
+            authors.extend(path_authors);
             changes.push(FileChange::Upsert {
                 path: path.clone(),
                 content: next.into_bytes(),
@@ -816,7 +838,10 @@ pub async fn apply_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_fence_close, splice_lines, suggestion_blocks, validate_anchor_range};
+    use super::{
+        dominant_line_ending, is_fence_close, normalize_line_endings, splice_lines,
+        suggestion_blocks, validate_anchor_range,
+    };
 
     #[test]
     fn author_names_cannot_inject_commit_trailers() {
@@ -953,6 +978,17 @@ mod tests {
         assert_eq!(splice_lines("a\nb\n", 2, 2, "B").unwrap(), "a\nB\n");
         // File without trailing newline keeps it that way.
         assert_eq!(splice_lines("a\nb", 2, 2, "B").unwrap(), "a\nB");
+    }
+
+    #[test]
+    fn splice_uses_the_dominant_crlf_line_ending_for_replacements() {
+        let content = "a\r\nb\nc\r\n";
+        assert_eq!(dominant_line_ending(content), "\r\n");
+        assert_eq!(
+            splice_lines(content, 2, 2, "B\nC").unwrap(),
+            "a\r\nB\r\nC\r\nc\r\n"
+        );
+        assert_eq!(normalize_line_endings("B\r\nC\n", "\r\n"), "B\r\nC\r\n");
     }
 
     #[test]
