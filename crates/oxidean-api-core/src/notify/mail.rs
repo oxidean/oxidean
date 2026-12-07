@@ -9,7 +9,7 @@
 //! `webhook::deliver::spawn_deliver` (D-HOOK-11); the durable queue that
 //! digests (NOT-02) want can later sit behind this same seam.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use oxidean_db::Database;
@@ -24,7 +24,7 @@ pub fn env_notify_email_enabled() -> bool {
     match std::env::var("OXIDEAN_NOTIFY_EMAIL_ENABLED") {
         Ok(raw) => {
             let t = raw.trim().to_ascii_lowercase();
-            !(t.is_empty() || t == "0" || t == "false" || t == "no" || t == "off")
+            !(t == "0" || t == "false" || t == "no" || t == "off")
         }
         Err(_) => true,
     }
@@ -48,7 +48,7 @@ async fn resolve_sender(db: &Database) -> Arc<dyn EmailSender> {
 /// Repo owner slug + repo name for links — the same join the inbox uses
 /// (`oxidean-api-notification::owner_slug_for_repo`). `None` when the repo
 /// or its owner no longer resolves: mail is skipped, the row stays.
-async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, String)> {
+async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, String, bool)> {
     let repo = match db.find_repository_by_id(repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return None,
@@ -57,6 +57,10 @@ async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, S
             return None;
         }
     };
+    if repo.deleted_at.is_some() {
+        return None;
+    }
+    let is_private = crate::repo::is_private_visibility(&repo.visibility);
     let owner = if repo.owner_type == "org" {
         match db.find_organization_by_id(&repo.owner_id).await {
             Ok(Some(o)) => o.slug,
@@ -79,7 +83,7 @@ async fn subject_repo_context(db: &Database, repo_id: &str) -> Option<(String, S
     if owner.is_empty() {
         return None;
     }
-    Some((owner, repo.name))
+    Some((owner, repo.name, is_private))
 }
 
 /// Actor display name for the body — username, falling back to a neutral
@@ -225,11 +229,11 @@ pub fn build_notification_email(
     };
     let settings_url = format!("{}/settings/notifications", ctx.origin);
     let text = format!(
-        "{headline}\n\n{}\n\n{url}\n\n—\nYou are receiving this because you watch {}/{}.\nManage notifications: {settings_url}\n",
+        "{headline}\n\n{}\n\n{url}\n\n—\nYou are receiving this notification about {}/{}.\nManage notifications: {settings_url}\n",
         subject.title, ctx.owner, ctx.repo
     );
     let html = format!(
-        "<p>{} {} <a href=\"{}\">{}/{} {}</a>:</p>\n<p>{}</p>\n<p><a href=\"{}\">{}</a></p>\n<p style=\"color:#6a737d;font-size:small\">You are receiving this because you watch {}/{}.<br/>Manage notifications: <a href=\"{}\">{}</a></p>\n",
+        "<p>{} {} <a href=\"{}\">{}/{} {}</a>:</p>\n<p>{}</p>\n<p><a href=\"{}\">{}</a></p>\n<p style=\"color:#6a737d;font-size:small\">You are receiving this notification about {}/{}.<br/>Manage notifications: <a href=\"{}\">{}</a></p>\n",
         escape_html(&ctx.actor),
         escape_html(&phrase),
         escape_html(&url),
@@ -263,13 +267,35 @@ async fn deliver(
     reason: String,
     subject: NotifySubject,
 ) {
-    let Some((owner, repo)) = subject_repo_context(&db, &subject.repo_id).await else {
+    let Some((owner, repo, is_private)) = subject_repo_context(&db, &subject.repo_id).await else {
         tracing::warn!(
             repo_id = %subject.repo_id,
             "notify mail: subject repo unresolvable; skipping mail for fan-out"
         );
         return;
     };
+    let readable_recipients: HashSet<String> = if is_private {
+        match db.readers_of_repo(&subject.repo_id, &recipients).await {
+            Ok(readers) => readers,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    repo_id = %subject.repo_id,
+                    "notify mail: recipient read access lookup failed; skipping fan-out"
+                );
+                return;
+            }
+        }
+    } else {
+        recipients.iter().cloned().collect()
+    };
+    let recipients: Vec<String> = recipients
+        .into_iter()
+        .filter(|recipient_id| readable_recipients.contains(recipient_id))
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
     let actor = actor_display_name(&db, &actor_id).await;
     let addresses: HashMap<String, String> =
         match db.list_primary_verified_emails_for_users(&recipients).await {
@@ -447,6 +473,8 @@ mod tests {
         assert!(!env_notify_email_enabled());
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "off");
         assert!(!env_notify_email_enabled());
+        std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "");
+        assert!(env_notify_email_enabled());
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "1");
         assert!(env_notify_email_enabled());
         std::env::remove_var("OXIDEAN_NOTIFY_EMAIL_ENABLED");
@@ -464,9 +492,13 @@ mod tests {
         assert!(msg
             .text
             .contains("https://forge.test/settings/notifications"));
+        assert!(msg.text.contains("notification about alice/app"));
+        assert!(!msg.text.contains("you watch"));
         let html = msg.html.expect("html body");
         assert!(html.contains("Fix &lt;b&gt; &amp; &quot;quotes&quot;"));
         assert!(html.contains("href=\"https://forge.test/alice/app/issues/42\""));
+        assert!(html.contains("notification about alice/app"));
+        assert!(!html.contains("you watch"));
     }
 
     #[test]
@@ -513,7 +545,9 @@ mod tests {
     async fn seeded_db() -> (tempfile::TempDir, Database, String, String, String, String) {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("sqlite:{}", dir.path().join("mail.db").display());
-        let db = Database::connect(&url).await.expect("connect");
+        let db = Database::connect_as(&url, oxidean_db::Dialect::Sqlite)
+            .await
+            .expect("connect");
         db.migrate().await.expect("migrate");
         let now = "2026-01-01T00:00:00Z";
         let owner = db
@@ -629,6 +663,43 @@ mod tests {
         .await;
         let sent = sender.sent.lock().unwrap();
         assert_eq!(sent.len(), 2, "second recipient still attempted");
+    }
+
+    #[tokio::test]
+    async fn deliver_skips_recipients_without_private_repo_read_access() {
+        let (_dir, db, owner, a, _b, _repo_id) = seeded_db().await;
+        let repo = db
+            .insert_repository(
+                "r-mail-private",
+                &owner,
+                "user",
+                "private-app",
+                "private",
+                "",
+                "main",
+            )
+            .await
+            .expect("private repo");
+        db.insert_repo_collaborator(&repo.id, &a, "read")
+            .await
+            .expect("grant reader access");
+        let sender = Arc::new(RecordingSender::default());
+        let mut s = subject("issue", 5, "T", None);
+        s.repo_id = repo.id;
+
+        deliver(
+            db,
+            sender.clone(),
+            "u-mail-owner".to_string(),
+            vec![a, "u-mail-c".to_string()],
+            "issue_mention".to_string(),
+            s,
+        )
+        .await;
+
+        let sent = sender.sent.lock().unwrap();
+        let tos: Vec<&str> = sent.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(tos, ["a@ex.com"]);
     }
 
     #[tokio::test]

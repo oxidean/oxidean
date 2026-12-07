@@ -65,6 +65,7 @@ services:
       # OXIDEAN_COMPOSE_PUBLIC_ORIGIN so a host `make dev` value of
       # OXIDEAN_PUBLIC_ORIGIN=http://localhost:3000 in `.env` does not leak in.
       OXIDEAN_PUBLIC_ORIGIN: ${OXIDEAN_COMPOSE_PUBLIC_ORIGIN:-http://localhost}
+      OXIDEAN_NOTIFY_EMAIL_ENABLED: ${OXIDEAN_NOTIFY_EMAIL_ENABLED:-}
       API_BIND: 0.0.0.0:8080
       RUST_LOG: ${RUST_LOG:-info}
       # Absolute path required: API CWD is `/`; relative var/repos breaks seed push from /tmp worktrees.

@@ -89,14 +89,14 @@ CI runs the same via the `e2e-stack` job. Default `bun run test` / `web-octane` 
 
 Then:
 
-1. Sign up or click **Resend email**, then open Mailpit — verify mail should appear.
+1. Sign up or click **Resend email**, open Mailpit, and follow the verification link in the message.
 2. Or set **Admin → Auth → email provider** to **smtp** if you previously chose log/resend.
-3. Notification mail rides the same channel: have a second account comment on an issue in a repo that the first account watches (`all` level). The first account's notification email lands in Mailpit too. `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables notification mail only — auth mail is unaffected.
+3. Notification mail rides the same channel: have a second account comment on an issue in a repo that the first account watches (`all` level). The first account's notification email lands in Mailpit too. `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables notification mail only — auth mail is unaffected. Recreate the API container after changing this setting.
 
 ## Resend stub
 
 1. Comment out `OXIDEAN_SMTP_URL`.
-2. Set `OXIDEAN_RESEND_API_KEY=re_dev_local` and `OXIDEAN_RESEND_BASE_URL=http://127.0.0.1:9092`.
+2. Set `OXIDEAN_RESEND_API_KEY=*** and `OXIDEAN_RESEND_BASE_URL=http://127.0.0.1:9092`.
 3. Set admin email provider to **resend** (or rely on boot ENV selection).
 4. Stub logs accept any Bearer token and return `{ "id": "email_dev_local" }`.
 
