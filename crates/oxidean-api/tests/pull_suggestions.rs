@@ -412,6 +412,51 @@ async fn apply_rejects_suggestion_when_git_head_moves_before_pull_refresh() {
 }
 
 #[tokio::test]
+async fn apply_rejects_suggestion_when_live_base_catches_up_to_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("sugg_stale_base.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let repos_dir = dir.path().join("repos");
+    let app = test_app(db.clone(), repos_dir.clone()).await;
+    let (cookie, login_v) = signup_and_login(&app, "stale-base@ex.com", "stalebase").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "stalebase", "sugg_stale_base").await;
+    let comment_id = plant_suggestion(
+        &app,
+        &cookie,
+        "stalebase",
+        "sugg_stale_base",
+        number,
+        2,
+        None,
+        "replace line two",
+    )
+    .await;
+    let bare = repos_dir.join("stalebase").join("sugg_stale_base.git");
+    let git = CliGitBackend::new();
+    let live_head = git
+        .rev_parse(&bare, "refs/heads/feature")
+        .await
+        .expect("read live feature tip");
+    git.update_ref(&bare, "refs/heads/main", &live_head)
+        .await
+        .expect("advance base to the current head");
+
+    let apply = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"stalebase","name":"sugg_stale_base","number":{number},"comment_id":"{comment_id}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(apply["ok"], false, "stale base suggestion — {apply}");
+    assert_eq!(apply["error"]["code"], "pull.suggestion_invalid");
+}
+
+#[tokio::test]
 async fn apply_single_line_suggestion_commits_to_head() {
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("sqlite:{}", dir.path().join("sugg1.db").display());
@@ -434,6 +479,14 @@ async fn apply_single_line_suggestion_commits_to_head() {
         .as_str()
         .unwrap()
         .to_string();
+    let second_pull = rpc_json(
+        &app,
+        &cookie,
+        r#"{"procedure":"pull.create","input":{"owner":"ownone","name":"suggone","title":"Shared head branch","base_ref":"main","head_ref":"feature"}}"#,
+    )
+    .await;
+    assert_eq!(second_pull["ok"], true, "second pull — {second_pull}");
+    let second_number = second_pull["data"]["number"].as_i64().unwrap();
 
     // Suggestion authored by a different (verified, Write) user so the
     // co-author trailer can be asserted.
@@ -495,6 +548,15 @@ async fn apply_single_line_suggestion_commits_to_head() {
     let head_sha_after = head_after["data"]["head_sha"].as_str().unwrap();
     assert_ne!(head_sha_after, head_sha_before);
     assert_eq!(head_sha_after, sha);
+    let second_after = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.get","input":{{"owner":"ownone","name":"suggone","number":{second_number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(second_after["data"]["head_sha"], sha);
 
     let commit = rpc_json(
         &app,

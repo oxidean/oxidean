@@ -1587,6 +1587,14 @@ impl Database {
         pulls::find_by_id(self.require_pool()?, id).await
     }
 
+    pub async fn list_open_pulls_for_head_repo_ref(
+        &self,
+        head_repo_id: &str,
+        head_ref: &str,
+    ) -> Result<Vec<PullRow>, String> {
+        pulls::list_open_by_head_repo_ref(self.require_pool()?, head_repo_id, head_ref).await
+    }
+
     pub async fn list_pulls_for_repo(
         &self,
         repo_id: &str,

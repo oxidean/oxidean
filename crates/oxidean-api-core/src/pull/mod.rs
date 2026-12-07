@@ -346,27 +346,54 @@ pub async fn sync_open_pulls_for_branch(
     env_name: &str,
     job_token_actor: bool,
 ) -> Result<(), String> {
-    let (open, _) = db
-        .list_pulls_for_repo(repository_id, Some("open"), 0, 500)
-        .await?;
-    let matching: Vec<PullRow> = open
-        .into_iter()
-        .filter(|p| p.head_repo_id == repository_id && p.head_ref == branch)
-        .collect();
-    if matching.is_empty() {
-        return Ok(());
-    }
+    sync_open_pulls_for_head_branch(
+        db,
+        repos_dir,
+        git,
+        repository_id,
+        owner,
+        repo_name,
+        branch,
+        after_sha,
+        pusher_login,
+        pusher_id,
+        env_name,
+        job_token_actor,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_open_pulls_for_head_branch(
+    db: &Database,
+    repos_dir: &Path,
+    git: &dyn GitBackend,
+    head_repo_id: &str,
+    head_owner: &str,
+    head_name: &str,
+    branch: &str,
+    after_sha: &str,
+    pusher_login: &str,
+    pusher_id: &str,
+    env_name: &str,
+    job_token_actor: bool,
+) -> Result<(), String> {
+    let matching = db
+        .list_open_pulls_for_head_repo_ref(head_repo_id, branch)
+        .await?;
     for pull in matching {
+        let Some(base) = crate::merge_queue::repo_coords(db, &pull.repo_id).await else {
+            continue;
+        };
         synchronize_pull_after_head_move(
             db,
             repos_dir,
             git,
             &pull,
-            owner,
-            repo_name,
-            owner,
-            repo_name,
+            base.owner(),
+            base.name(),
+            head_owner,
+            head_name,
             after_sha,
             pusher_login,
             pusher_id,

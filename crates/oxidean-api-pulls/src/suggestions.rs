@@ -378,8 +378,6 @@ async fn gate(
     Ok((
         pull,
         ApplyContextParts {
-            base_owner: accessible.owner_username.clone(),
-            base_name: accessible.row.name.clone(),
             head_repo,
             head_slug,
             head_cap,
@@ -391,8 +389,6 @@ async fn gate(
 }
 
 struct ApplyContextParts {
-    base_owner: String,
-    base_name: String,
     head_repo: oxidean_db::RepositoryRow,
     head_slug: String,
     head_cap: Option<Capability>,
@@ -420,9 +416,12 @@ async fn current_pull_diff(
                 )
             })?;
     }
+    let live_base_sha = branch_tip(ctx.git.as_ref(), &parts.base_bare, &pull.base_ref)
+        .await?
+        .ok_or_else(|| suggestion_invalid("pull base branch is unavailable"))?;
     let diff = ctx
         .git
-        .diff(&parts.base_bare, &pull.base_sha, &parts.head_tip)
+        .diff(&parts.base_bare, &live_base_sha, &parts.head_tip)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "could not verify suggestion against pull diff");
@@ -555,15 +554,14 @@ async fn commit_to_head(
         &ctx.env_name,
     )
     .await;
-    oxidean_api_core::pull::synchronize_pull_after_head_move(
+    oxidean_api_core::pull::sync_open_pulls_for_head_branch(
         &ctx.db,
         &ctx.repos_dir,
         ctx.git.as_ref(),
-        pull,
-        &parts.base_owner,
-        &parts.base_name,
+        &parts.head_repo.id,
         &parts.head_slug,
         &parts.head_repo.name,
+        &pull.head_ref,
         &result.sha,
         &user.username,
         &user.id,
