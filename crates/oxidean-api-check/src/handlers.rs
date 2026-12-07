@@ -807,10 +807,9 @@ pub async fn runs_update(
     roll_suite(ctx, &row.check_suite_id).await?;
 
     let env_name = ctx.env_name.clone();
-    if stored.status == "completed"
-        && (row.status != "completed"
-            || stored.name != row.name
-            || stored.conclusion != row.conclusion)
+    if stored.name != row.name
+        || (stored.status == "completed"
+            && (row.status != "completed" || stored.conclusion != row.conclusion))
     {
         oxidean_api_core::auto_merge::maybe_fire_for_head(
             &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),

@@ -1311,7 +1311,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     .expect("insert commit status");
     let before_attach = db
         .insert_merge_queue_entry(
-            "mq-before-attach",
+            &format!("mq-before-attach-{nonce}"),
             &repo.id,
             &pull.id,
             pull.number,
@@ -1519,7 +1519,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
 
     let before_group = db
         .insert_merge_group(
-            "mq-before-group",
+            &format!("mq-before-group-{nonce}"),
             &repo.id,
             "race-before",
             "base-sha",
@@ -1532,11 +1532,15 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .set_entry_group_and_chain(&before_attach.id, None, Some(&before_group.id), "chain-sha",)
         .await
         .expect("attach before dequeue"));
+    db.release_pull_merge_claim(&pull.id, &claim_id)
+        .await
+        .expect("release pull claim before dequeue");
     let dequeued = db
         .set_merge_queue_entry_state(&before_attach.id, "dequeued", "closed")
         .await
         .expect("dequeue attached entry")
         .expect("entry remains");
+    assert_eq!(dequeued.state, "dequeued");
     assert_eq!(dequeued.group_id.as_deref(), Some(before_group.id.as_str()));
 
     let second_number = db

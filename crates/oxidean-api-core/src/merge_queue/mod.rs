@@ -400,22 +400,30 @@ async fn form_group_once(
             return Err(db_err(e));
         }
     };
-    if let Err(e) = deps.git.update_ref(&bare, &head_ref, &chain_tip).await {
-        let _ = deps.db.set_merge_group_state(&group.id, "destroyed").await;
-        return Err(invalid(&format!("publish queue head failed: {e}")));
-    }
     let mut pull_numbers = Vec::with_capacity(survivors.len());
     for (entry, pull, chain_sha) in &survivors {
-        let attached = deps
+        let attached = match deps
             .db
             .set_entry_group_and_chain(&entry.id, None, Some(&group_id), chain_sha)
             .await
-            .map_err(db_err)?;
+        {
+            Ok(attached) => attached,
+            Err(error) => {
+                if let Err(cleanup) = destroy_group_contents(deps, scope, &group, true).await {
+                    tracing::error!(group = %group.id, error = %cleanup.message, "merge queue group cleanup failed");
+                }
+                return Err(db_err(error));
+            }
+        };
         if !attached {
             destroy_group_contents(deps, scope, &group, true).await?;
             return Ok(FormGroupAttempt::Retry);
         }
         pull_numbers.push(pull.number);
+    }
+    if let Err(error) = deps.git.update_ref(&bare, &head_ref, &chain_tip).await {
+        destroy_group_contents(deps, scope, &group, true).await?;
+        return Err(invalid(&format!("publish queue head failed: {error}")));
     }
 
     emit_merge_group(

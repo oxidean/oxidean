@@ -2927,7 +2927,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 .await
                 .map_err(|e| format!("begin pull head update: {e}"))?;
             let current = sqlx::query(
-                "SELECT auto_merge_method, merge_claim_id, state FROM pull_requests WHERE id = $1 FOR UPDATE",
+                "SELECT auto_merge_method, merge_claim_id, state, head_sha FROM pull_requests WHERE id = $1 FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -2957,6 +2957,16 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
+                return Ok(false);
+            }
+            if current
+                .try_get::<String, _>("head_sha")
+                .map_err(|e| e.to_string())?
+                == head_sha
+            {
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
                 return Ok(false);
             }
             let disarmed = current
@@ -2991,7 +3001,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 .await
                 .map_err(|e| format!("begin pull head update: {e}"))?;
             let current = sqlx::query(
-                "SELECT auto_merge_method, merge_claim_id, state FROM pull_requests WHERE id = ? FOR UPDATE",
+                "SELECT auto_merge_method, merge_claim_id, state, head_sha FROM pull_requests WHERE id = ? FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -3021,6 +3031,16 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
+                return Ok(false);
+            }
+            if current
+                .try_get::<String, _>("head_sha")
+                .map_err(|e| e.to_string())?
+                == head_sha
+            {
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
                 return Ok(false);
             }
             let disarmed = current
@@ -3078,12 +3098,13 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 }
                 return Ok(false);
             }
-            let current =
-                sqlx::query("SELECT auto_merge_method, state FROM pull_requests WHERE id = ?")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| format!("read pull head update state: {e}"))?;
+            let current = sqlx::query(
+                "SELECT auto_merge_method, state, head_sha FROM pull_requests WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read pull head update state: {e}"))?;
             let Some(current) = current else {
                 tx.commit()
                     .await
@@ -3098,6 +3119,16 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
+                return Ok(false);
+            }
+            if current
+                .try_get::<String, _>("head_sha")
+                .map_err(|e| e.to_string())?
+                == head_sha
+            {
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
                 return Ok(false);
             }
             let disarmed = current
