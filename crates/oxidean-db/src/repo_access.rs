@@ -37,9 +37,18 @@ pub async fn readable_repo_ids(
                      LOWER(r.visibility) <> 'private'
                      OR (LOWER(r.owner_type) = 'user' AND r.owner_id = $1
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id))
-                     OR EXISTS (SELECT 1 FROM repository_collaborators c
-                                WHERE c.repo_id = r.id AND c.user_id = $1
-                                  AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin'))
+                      OR EXISTS (SELECT 1 FROM repository_collaborators c
+                                 WHERE c.repo_id = r.id AND c.user_id = $1
+                                   AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM organization_members m
+                                       JOIN organizations o ON o.id = m.org_id
+                                       WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                         AND LOWER(r.owner_type) = 'org' AND o.require_two_factor
+                                         AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                         WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                         AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                         WHERE w.user_id = m.user_id)))
                       OR EXISTS (SELECT 1 FROM organization_team_repos tr
                                  JOIN organization_team_members tm ON tm.team_id = tr.team_id
                                  JOIN organization_teams t ON t.id = tr.team_id
@@ -57,9 +66,14 @@ pub async fn readable_repo_ids(
                          SELECT 1 FROM organization_members m
                          JOIN organizations o ON o.id = m.org_id
                          WHERE m.org_id = r.owner_id AND m.user_id = $1
-                           AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                                OR (LOWER(TRIM(m.role)) = 'member'
-                                    AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))))
+                            AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                                 OR (LOWER(TRIM(m.role)) = 'member'
+                                     AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                            AND (NOT o.require_two_factor
+                                 OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                            WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                 OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                            WHERE w.user_id = m.user_id))))
                  )",
             )
             .bind(user_id)
@@ -77,9 +91,18 @@ pub async fn readable_repo_ids(
                      LOWER(r.visibility) <> 'private'
                      OR (LOWER(r.owner_type) = 'user' AND r.owner_id = ?
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id))
-                     OR EXISTS (SELECT 1 FROM repository_collaborators c
-                                WHERE c.repo_id = r.id AND c.user_id = ?
-                                  AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin'))
+                      OR EXISTS (SELECT 1 FROM repository_collaborators c
+                                 WHERE c.repo_id = r.id AND c.user_id = ?
+                                   AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM organization_members m
+                                       JOIN organizations o ON o.id = m.org_id
+                                       WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                         AND LOWER(r.owner_type) = 'org' AND o.require_two_factor = 1
+                                         AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                         WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                         AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                         WHERE w.user_id = m.user_id)))
                       OR EXISTS (SELECT 1 FROM organization_team_repos tr
                                  JOIN organization_team_members tm ON tm.team_id = tr.team_id
                                  JOIN organization_teams t ON t.id = tr.team_id
@@ -97,9 +120,14 @@ pub async fn readable_repo_ids(
                          SELECT 1 FROM organization_members m
                          JOIN organizations o ON o.id = m.org_id
                          WHERE m.org_id = r.owner_id AND m.user_id = ?
-                           AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                                OR (LOWER(TRIM(m.role)) = 'member'
-                                    AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))))
+                            AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                                 OR (LOWER(TRIM(m.role)) = 'member'
+                                     AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                            AND (o.require_two_factor = 0
+                                 OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                            WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                 OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                            WHERE w.user_id = m.user_id))))
                  )",
             );
             let q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(&*q_str));
@@ -124,9 +152,18 @@ pub async fn readable_repo_ids(
                      LOWER(r.visibility) <> 'private'
                      OR (LOWER(r.owner_type) = 'user' AND r.owner_id = ?1
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id))
-                     OR EXISTS (SELECT 1 FROM repository_collaborators c
-                                WHERE c.repo_id = r.id AND c.user_id = ?1
-                                  AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin'))
+                      OR EXISTS (SELECT 1 FROM repository_collaborators c
+                                 WHERE c.repo_id = r.id AND c.user_id = ?1
+                                   AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM organization_members m
+                                       JOIN organizations o ON o.id = m.org_id
+                                       WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                         AND LOWER(r.owner_type) = 'org' AND o.require_two_factor = 1
+                                         AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                         WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                         AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                         WHERE w.user_id = m.user_id)))
                       OR EXISTS (SELECT 1 FROM organization_team_repos tr
                                  JOIN organization_team_members tm ON tm.team_id = tr.team_id
                                  JOIN organization_teams t ON t.id = tr.team_id
@@ -144,9 +181,14 @@ pub async fn readable_repo_ids(
                          SELECT 1 FROM organization_members m
                          JOIN organizations o ON o.id = m.org_id
                          WHERE m.org_id = r.owner_id AND m.user_id = ?1
-                           AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                                OR (LOWER(TRIM(m.role)) = 'member'
-                                    AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))))
+                            AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                                 OR (LOWER(TRIM(m.role)) = 'member'
+                                     AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                            AND (o.require_two_factor = 0
+                                 OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                            WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                 OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                            WHERE w.user_id = m.user_id))))
                  )",
             );
             let q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(&*q_str));
@@ -178,9 +220,19 @@ pub async fn readers_of_repo(
                        WHERE r.id = $1 AND LOWER(r.owner_type) = 'user'
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id)
                      UNION
-                     SELECT c.user_id FROM repository_collaborators c
-                       WHERE c.repo_id = $1
-                         AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                      SELECT c.user_id FROM repository_collaborators c
+                        JOIN repositories r ON r.id = c.repo_id
+                        WHERE c.repo_id = $1
+                          AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM organization_members m
+                              JOIN organizations o ON o.id = m.org_id
+                              WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                AND LOWER(r.owner_type) = 'org' AND o.require_two_factor
+                                AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                WHERE w.user_id = m.user_id))
                      UNION
                       SELECT tm.user_id FROM organization_team_repos tr
                         JOIN organization_team_members tm ON tm.team_id = tr.team_id
@@ -200,9 +252,14 @@ pub async fn readers_of_repo(
                        JOIN organizations o ON o.id = m.org_id
                        JOIN repositories r2 ON r2.owner_id = o.id
                        WHERE r2.id = $1 AND LOWER(r2.owner_type) = 'org'
-                         AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                              OR (LOWER(TRIM(m.role)) = 'member'
-                                  AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                               OR (LOWER(TRIM(m.role)) = 'member'
+                                   AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (NOT o.require_two_factor
+                               OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                          WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                               OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                          WHERE w.user_id = m.user_id))
                  ) sub WHERE sub.uid = ANY($2)",
         )
         .bind(repo_id)
@@ -219,9 +276,19 @@ pub async fn readers_of_repo(
                        WHERE r.id = ? AND LOWER(r.owner_type) = 'user'
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id)
                      UNION
-                     SELECT c.user_id FROM repository_collaborators c
-                       WHERE c.repo_id = ?
-                         AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                      SELECT c.user_id FROM repository_collaborators c
+                        JOIN repositories r ON r.id = c.repo_id
+                        WHERE c.repo_id = ?
+                          AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM organization_members m
+                              JOIN organizations o ON o.id = m.org_id
+                              WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                AND LOWER(r.owner_type) = 'org' AND o.require_two_factor = 1
+                                AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                WHERE w.user_id = m.user_id))
                      UNION
                       SELECT tm.user_id FROM organization_team_repos tr
                         JOIN organization_team_members tm ON tm.team_id = tr.team_id
@@ -241,9 +308,14 @@ pub async fn readers_of_repo(
                        JOIN organizations o ON o.id = m.org_id
                        JOIN repositories r2 ON r2.owner_id = o.id
                        WHERE r2.id = ? AND LOWER(r2.owner_type) = 'org'
-                         AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                              OR (LOWER(TRIM(m.role)) = 'member'
-                                  AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                               OR (LOWER(TRIM(m.role)) = 'member'
+                                   AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (o.require_two_factor = 0
+                               OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                          WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                               OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                          WHERE w.user_id = m.user_id))
                  ) sub WHERE sub.uid IN ({in_list})",
             );
             let q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(&*q_str));
@@ -263,9 +335,19 @@ pub async fn readers_of_repo(
                        WHERE r.id = ?1 AND LOWER(r.owner_type) = 'user'
                          AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_id)
                      UNION
-                     SELECT c.user_id FROM repository_collaborators c
-                       WHERE c.repo_id = ?1
-                         AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                      SELECT c.user_id FROM repository_collaborators c
+                        JOIN repositories r ON r.id = c.repo_id
+                        WHERE c.repo_id = ?1
+                          AND LOWER(TRIM(c.permission)) IN ('read', 'write', 'admin')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM organization_members m
+                              JOIN organizations o ON o.id = m.org_id
+                              WHERE m.org_id = r.owner_id AND m.user_id = c.user_id
+                                AND LOWER(r.owner_type) = 'org' AND o.require_two_factor = 1
+                                AND NOT EXISTS (SELECT 1 FROM user_totp_secrets s
+                                                WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                                AND NOT EXISTS (SELECT 1 FROM webauthn_credentials w
+                                                WHERE w.user_id = m.user_id))
                      UNION
                       SELECT tm.user_id FROM organization_team_repos tr
                         JOIN organization_team_members tm ON tm.team_id = tr.team_id
@@ -285,9 +367,14 @@ pub async fn readers_of_repo(
                        JOIN organizations o ON o.id = m.org_id
                        JOIN repositories r2 ON r2.owner_id = o.id
                        WHERE r2.id = ?1 AND LOWER(r2.owner_type) = 'org'
-                         AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
-                              OR (LOWER(TRIM(m.role)) = 'member'
-                                  AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (LOWER(TRIM(m.role)) IN ('owner', 'admin')
+                               OR (LOWER(TRIM(m.role)) = 'member'
+                                   AND LOWER(TRIM(o.member_base_permission)) IN ('read', 'write')))
+                          AND (o.require_two_factor = 0
+                               OR EXISTS (SELECT 1 FROM user_totp_secrets s
+                                          WHERE s.user_id = m.user_id AND s.confirmed_at IS NOT NULL)
+                               OR EXISTS (SELECT 1 FROM webauthn_credentials w
+                                          WHERE w.user_id = m.user_id))
                  ) sub WHERE sub.uid IN ({in_list})",
             );
             let q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(&*q_str));

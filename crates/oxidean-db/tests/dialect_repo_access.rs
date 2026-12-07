@@ -150,6 +150,31 @@ async fn readable_repo_ids_and_readers_of_repo() {
     assert!(readers.contains(&orgmember.id));
     assert!(!readers.contains(&owner.id) && !readers.contains(&stranger.id));
 
+    // A 2FA-locked org member loses org and repo-collaborator access, while an
+    // outside collaborator keeps the repo-scoped grant.
+    db.insert_repo_collaborator(&org_repo.id, &orgmember.id, "read")
+        .await
+        .expect("member collaborator");
+    db.update_organization_settings(&org.id, None, None, Some(true))
+        .await
+        .expect("require two-factor");
+
+    let set = db
+        .readable_repo_ids(&orgmember.id, &ids)
+        .await
+        .expect("locked member readable");
+    assert!(!has(&set, &org_repo.id));
+
+    let readers = db
+        .readers_of_repo(
+            &org_repo.id,
+            &[collab.id.clone(), orgowner.id.clone(), orgmember.id.clone()],
+        )
+        .await
+        .expect("readers after org lockout");
+    assert!(readers.contains(&collab.id));
+    assert!(!readers.contains(&orgowner.id) && !readers.contains(&orgmember.id));
+
     // Empty inputs short-circuit.
     assert!(db
         .readable_repo_ids(&owner.id, &[])
