@@ -1006,7 +1006,7 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         .expect("insert merge group");
     for entry in &entries {
         assert!(db
-            .set_entry_group_and_chain(&entry.id, None, Some(&group.id), "chain-sha")
+            .set_entry_group_and_chain(&entry.id, None, Some(&group.id), "chain-sha", "tested-head")
             .await
             .expect("attach entry to group"));
     }
@@ -1608,7 +1608,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .await
         .expect("insert before-attach group");
     assert!(db
-        .set_entry_group_and_chain(&before_attach.id, None, Some(&before_group.id), "chain-sha",)
+        .set_entry_group_and_chain(&before_attach.id, None, Some(&before_group.id), "chain-sha", "tested-head")
         .await
         .expect("attach before dequeue"));
     db.release_pull_merge_claim(&pull.id, &claim_id)
@@ -1672,7 +1672,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("entry remains");
     assert!(dequeued.group_id.is_none());
     assert!(!db
-        .set_entry_group_and_chain(&after_attach.id, None, Some(&after_group.id), "chain-sha",)
+        .set_entry_group_and_chain(&after_attach.id, None, Some(&after_group.id), "chain-sha", "tested-head")
         .await
         .expect("reject attachment after dequeue"));
     assert!(db

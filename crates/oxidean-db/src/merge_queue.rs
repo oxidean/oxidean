@@ -40,6 +40,7 @@ pub struct MergeQueueEntryRow {
     pub state: String,
     pub group_id: Option<String>,
     pub enqueued_by: String,
+    pub tested_head_sha: String,
     /// The merge-commit link this PR produced in its group's chain — recorded
     /// on the PR as `merge_commit_sha` when the group lands.
     pub chain_sha: String,
@@ -99,6 +100,9 @@ macro_rules! map_entry {
             enqueued_by: row
                 .try_get("enqueued_by")
                 .map_err(|e| format!("mq entry row: {e}"))?,
+            tested_head_sha: row
+                .try_get("tested_head_sha")
+                .map_err(|e| format!("mq entry row: {e}"))?,
             chain_sha: row
                 .try_get("chain_sha")
                 .map_err(|e| format!("mq entry row: {e}"))?,
@@ -151,19 +155,19 @@ macro_rules! map_group {
 }
 
 const ENTRY_SELECT_PG: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
        to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at \
 FROM merge_queue_entries e";
 
 const ENTRY_SELECT_MYSQL: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at, \
        DATE_FORMAT(e.updated_at, '%Y-%m-%dT%H:%i:%sZ') AS updated_at \
 FROM merge_queue_entries e";
 
 const ENTRY_SELECT_SQLITE: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        strftime('%Y-%m-%dT%H:%M:%SZ', e.created_at) AS created_at, \
        strftime('%Y-%m-%dT%H:%M:%SZ', e.updated_at) AS updated_at \
 FROM merge_queue_entries e";
@@ -846,6 +850,7 @@ pub async fn set_entry_group_and_chain(
     expected_group_id: Option<&str>,
     group_id: Option<&str>,
     chain_sha: &str,
+    tested_head_sha: &str,
 ) -> Result<bool, String> {
     match (expected_group_id, group_id) {
         (None, Some(group_id)) => match pool {
@@ -868,11 +873,12 @@ pub async fn set_entry_group_and_chain(
                     return Ok(false);
                 }
                 let changed = sqlx::query(
-                    "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, updated_at = now() \
-                     WHERE id = $3 AND state = 'queued' AND group_id IS NULL",
+                    "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, tested_head_sha = $3, updated_at = now() \
+                     WHERE id = $4 AND state = 'queued' AND group_id IS NULL",
                 )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
                 .execute(&mut *tx)
                 .await
@@ -901,11 +907,12 @@ pub async fn set_entry_group_and_chain(
                     return Ok(false);
                 }
                 let changed = sqlx::query(
-                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, updated_at = CURRENT_TIMESTAMP \
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, tested_head_sha = ?, updated_at = CURRENT_TIMESTAMP \
                      WHERE id = ? AND state = 'queued' AND group_id IS NULL",
                 )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
                 .execute(&mut *tx)
                 .await
@@ -934,11 +941,12 @@ pub async fn set_entry_group_and_chain(
                     return Ok(false);
                 }
                 let changed = sqlx::query(
-                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, tested_head_sha = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
                      WHERE id = ? AND state = 'queued' AND group_id IS NULL",
                 )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
                 .execute(&mut *tx)
                 .await
@@ -953,7 +961,7 @@ pub async fn set_entry_group_and_chain(
             let changed = match pool {
                 DbPool::Postgres(p) => {
                     sqlx::query(
-                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = now() \
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = now() \
                          WHERE id = $1 AND group_id = $2",
                     )
                     .bind(entry_id)
@@ -965,7 +973,7 @@ pub async fn set_entry_group_and_chain(
                 }
                 DbPool::MySql(p) => {
                     sqlx::query(
-                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = CURRENT_TIMESTAMP \
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = CURRENT_TIMESTAMP \
                          WHERE id = ? AND group_id = ?",
                     )
                     .bind(entry_id)
@@ -977,7 +985,7 @@ pub async fn set_entry_group_and_chain(
                 }
                 DbPool::Sqlite(p) => {
                     sqlx::query(
-                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
                          WHERE id = ? AND group_id = ?",
                     )
                     .bind(entry_id)

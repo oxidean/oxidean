@@ -3156,6 +3156,7 @@ impl Database {
         expected_group_id: Option<&str>,
         group_id: Option<&str>,
         chain_sha: &str,
+        tested_head_sha: &str,
     ) -> Result<bool, String> {
         merge_queue::set_entry_group_and_chain(
             self.require_pool()?,

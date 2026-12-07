@@ -404,7 +404,13 @@ async fn form_group_once(
     for (entry, pull, chain_sha) in &survivors {
         let attached = match deps
             .db
-            .set_entry_group_and_chain(&entry.id, None, Some(&group_id), chain_sha)
+            .set_entry_group_and_chain(
+                &entry.id,
+                None,
+                Some(&group_id),
+                chain_sha,
+                &pull.head_sha,
+            )
             .await
         {
             Ok(attached) => attached,
@@ -589,7 +595,7 @@ async fn destroy_group_contents(
     for entry in entries {
         if keep_entries {
             deps.db
-                .set_entry_group_and_chain(&entry.id, Some(&group.id), None, "")
+                .set_entry_group_and_chain(&entry.id, Some(&group.id), None, "", "")
                 .await
                 .map_err(db_err)?;
         } else {
@@ -630,10 +636,6 @@ pub async fn land_group(
         .rev_parse(&bare, &base_ref)
         .await
         .map_err(|error| invalid(&format!("read queue base before landing: {error}")))?;
-    if base_tip != group.base_sha && base_tip != group.head_sha {
-        return destroy_group(deps, scope, group, true).await;
-    }
-
     let entries = deps
         .db
         .list_merge_queue_entries_for_group(&group.id)
@@ -642,6 +644,29 @@ pub async fn land_group(
     if entries.is_empty() {
         return Err(invalid("merge queue group has no entries"));
     }
+    let already_published = if base_tip == group.head_sha {
+        true
+    } else if base_tip == group.base_sha {
+        false
+    } else {
+        deps.git
+            .is_ancestor(&bare, &group.head_sha, &base_tip)
+            .await
+            .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?
+    };
+    if base_tip != group.base_sha && !already_published {
+        for entry in &entries {
+            deps.db
+                .release_pull_merge_claim(&entry.pull_id, &group.id)
+                .await
+                .map_err(db_err)?;
+        }
+        destroy_group(deps, scope, group, true).await?;
+        if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+            tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
+        }
+        return Ok(());
+    }
     let mut members = Vec::with_capacity(entries.len());
     let mut claim_requests = Vec::with_capacity(entries.len());
     let mut finalizations = Vec::with_capacity(entries.len());
@@ -649,8 +674,33 @@ pub async fn land_group(
         let Some(pull) = load_pull_for_entry(&deps.db, entry).await else {
             return destroy_group(deps, scope, group, true).await;
         };
-        if pull.state != "open" {
-            return destroy_group(deps, scope, group, true).await;
+        if !already_published {
+            let reason = if pull.draft {
+                Some("draft")
+            } else if pull.state != "open" {
+                Some("closed")
+            } else if pull.base_ref != entry.base_ref || entry.base_ref != group.base_ref {
+                Some("retargeted")
+            } else if pull.head_sha != entry.tested_head_sha {
+                Some("head_changed")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                dequeue_entry_for_pull(
+                    deps,
+                    &scope.repo_id,
+                    &pull,
+                    reason,
+                    "oxidean[bot]",
+                    "",
+                )
+                .await;
+                if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                    tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
+                }
+                return Ok(());
+            }
         }
         let claim_id = group.id.clone();
         let merge_sha = if entry.chain_sha.is_empty() {
@@ -661,14 +711,14 @@ pub async fn land_group(
         claim_requests.push(oxidean_db::QueueMergeClaim {
             entry_id: entry.id.clone(),
             pull_id: pull.id.clone(),
-            expected_head_sha: pull.head_sha.clone(),
-            base_ref: pull.base_ref.clone(),
+            expected_head_sha: entry.tested_head_sha.clone(),
+            base_ref: entry.base_ref.clone(),
             claim_id: claim_id.clone(),
         });
         finalizations.push(oxidean_db::QueueMergeFinalization {
             entry_id: entry.id.clone(),
             pull_id: pull.id.clone(),
-            expected_head_sha: pull.head_sha.clone(),
+            expected_head_sha: entry.tested_head_sha.clone(),
             merge_commit_sha: merge_sha,
             merged_by: entry.enqueued_by.clone(),
             claim_id,
@@ -690,7 +740,7 @@ pub async fn land_group(
         ));
     }
 
-    if base_tip == group.base_sha {
+    if !already_published {
         if let Err(error) = deps
             .git
             .update_ref_if_matches(&bare, &base_ref, &group.base_sha, &group.head_sha)
@@ -707,10 +757,28 @@ pub async fn land_group(
                         "queue landing outcome is unknown ({error}); base read failed ({read_error}); retry the completed check suite"
                     ))
                 })?;
-            if published != group.head_sha {
-                return Err(invalid(&format!(
-                    "queue landing did not publish (base is {published}): {error}; claims retained for retry or operator recovery"
-                )));
+            let published_group = published == group.head_sha
+                || deps
+                    .git
+                    .is_ancestor(&bare, &group.head_sha, &published)
+                    .await
+                    .map_err(|read_error| {
+                        invalid(&format!(
+                            "queue landing outcome is unknown ({error}); ancestry read failed ({read_error})"
+                        ))
+                    })?;
+            if !published_group {
+                for claim in &claim_requests {
+                    deps.db
+                        .release_pull_merge_claim(&claim.pull_id, &claim.claim_id)
+                        .await
+                        .map_err(db_err)?;
+                }
+                destroy_group(deps, scope, group, true).await?;
+                if let Err(reform_error) = form_group(deps, scope, &group.base_ref, None).await {
+                    tracing::warn!(error = %reform_error.message, "merge queue re-form after failed publication failed");
+                }
+                return Ok(());
             }
         }
     }

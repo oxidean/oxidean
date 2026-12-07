@@ -508,6 +508,318 @@ async fn merge_queue_waits_for_all_suites() {
 }
 
 #[tokio::test]
+async fn merge_queue_lands_only_the_head_captured_by_the_group() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q3c@ex.com", "q3c", "captured").await;
+    let number = open_pr(&t, &cookie, "q3c", "captured").await;
+    require_queue(&t, &cookie, "q3c", "captured").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q3c","name":"captured","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let group_head = enqueued["data"]["group"]["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo = t
+        .db
+        .find_repository_by_owner_name(&uid, "captured")
+        .await
+        .unwrap()
+        .unwrap();
+    let pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = t
+        .db
+        .find_queued_entry_for_pull(&pull.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.tested_head_sha, pull.head_sha);
+
+    t.git
+        .commit_files(
+            &t.bare("q3c", "captured"),
+            "feature",
+            "feature",
+            "head advances while checking",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"later\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("advance feature head");
+    let new_head = t
+        .git
+        .rev_parse(&t.bare("q3c", "captured"), "refs/heads/feature")
+        .await
+        .unwrap();
+    assert!(t.db.update_pull_head_sha(&pull.id, &new_head).await.unwrap());
+
+    suite(
+        &t.db,
+        &repo.id,
+        &group_head,
+        "completed",
+        Some("success"),
+    )
+    .await;
+    after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
+
+    let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
+    assert_eq!(group.state, "destroyed");
+    let entry = t
+        .db
+        .find_latest_merge_queue_entry_for_pull_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.state, "dequeued");
+    assert_eq!(entry.dequeue_reason, "head_changed");
+    let pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pull.state, "open");
+    assert!(pull.merge_commit_sha.is_none());
+}
+
+#[tokio::test]
+async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q3d@ex.com", "q3d", "published").await;
+    let number = open_pr(&t, &cookie, "q3d", "published").await;
+    require_queue(&t, &cookie, "q3d", "published").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q3d","name":"published","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let group_head = enqueued["data"]["group"]["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo = t
+        .db
+        .find_repository_by_owner_name(&uid, "published")
+        .await
+        .unwrap()
+        .unwrap();
+    let pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = t
+        .db
+        .find_queued_entry_for_pull(&pull.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = oxidean_db::QueueMergeClaim {
+        entry_id: entry.id.clone(),
+        pull_id: pull.id.clone(),
+        expected_head_sha: entry.tested_head_sha.clone(),
+        base_ref: entry.base_ref.clone(),
+        claim_id: group_id.clone(),
+    };
+    assert!(t
+        .db
+        .claim_merge_queue_group(&group_id, &[claim])
+        .await
+        .unwrap());
+
+    let bare = t.bare("q3d", "published");
+    t.git
+        .update_ref(&bare, "refs/heads/main", &group_head)
+        .await
+        .expect("publish the checked group head");
+    t.git
+        .commit_files(
+            &bare,
+            "main",
+            "main",
+            "advance base after group publication",
+            &[FileChange::Upsert {
+                path: "later-base.txt".into(),
+                content: b"later base\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("advance base after publication");
+    let later_base = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+    suite(
+        &t.db,
+        &repo.id,
+        &group_head,
+        "completed",
+        Some("success"),
+    )
+    .await;
+    after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
+
+    let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
+    assert_eq!(group.state, "merged");
+    assert_eq!(t.git.rev_parse(&bare, "refs/heads/main").await.unwrap(), later_base);
+    assert_eq!(
+        t.db.find_pull_by_repo_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q3e@ex.com", "q3e", "recovery").await;
+    let number = open_pr(&t, &cookie, "q3e", "recovery").await;
+    require_queue(&t, &cookie, "q3e", "recovery").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q3e","name":"recovery","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let group_head = enqueued["data"]["group"]["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo = t
+        .db
+        .find_repository_by_owner_name(&uid, "recovery")
+        .await
+        .unwrap()
+        .unwrap();
+    let pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = t
+        .db
+        .find_queued_entry_for_pull(&pull.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = oxidean_db::QueueMergeClaim {
+        entry_id: entry.id.clone(),
+        pull_id: pull.id.clone(),
+        expected_head_sha: entry.tested_head_sha.clone(),
+        base_ref: entry.base_ref.clone(),
+        claim_id: group_id.clone(),
+    };
+    assert!(t
+        .db
+        .claim_merge_queue_group(&group_id, &[claim])
+        .await
+        .unwrap());
+    t.git
+        .commit_files(
+            &t.bare("q3e", "recovery"),
+            "main",
+            "main",
+            "independent base movement",
+            &[FileChange::Upsert {
+                path: "independent.txt".into(),
+                content: b"independent\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("move base without the queue group");
+    let new_base = t
+        .git
+        .rev_parse(&t.bare("q3e", "recovery"), "refs/heads/main")
+        .await
+        .unwrap();
+    suite(
+        &t.db,
+        &repo.id,
+        &group_head,
+        "completed",
+        Some("success"),
+    )
+    .await;
+    after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
+
+    assert_eq!(
+        t.db.find_merge_group(&group_id).await.unwrap().unwrap().state,
+        "destroyed"
+    );
+    let next_group = t
+        .db
+        .find_checking_merge_group(&repo.id, "main")
+        .await
+        .unwrap()
+        .expect("queue reforms on moved base");
+    assert_eq!(next_group.base_sha, new_base);
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &entry.tested_head_sha,
+            &entry.base_ref,
+            None,
+            None,
+            "claim-after-recovery",
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .release_pull_merge_claim(&pull.id, "claim-after-recovery")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn merge_queue_reforms_after_landing_for_waiting_entries() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "q3b@ex.com", "q3b", "waiting").await;
@@ -569,35 +881,31 @@ async fn merge_queue_reforms_after_landing_for_waiting_entries() {
     .await;
     assert_eq!(second_enqueued["ok"], true, "{second_enqueued}");
 
-    let repo = t
-        .db
-        .find_repository_by_owner_name(&uid, "waiting")
-        .await
-        .unwrap()
-        .unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "waiting")
+            .await
+            .unwrap()
+            .unwrap();
     suite(&t.db, &repo.id, &first_head, "completed", Some("success")).await;
     after_suite_completed(&t.deps(), &repo.id, &first_head, "success").await;
 
-    let waiting_pull = t
-        .db
-        .find_pull_by_repo_number(&repo.id, second_number)
-        .await
-        .unwrap()
-        .unwrap();
-    let waiting_entry = t
-        .db
-        .find_queued_entry_for_pull(&waiting_pull.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let waiting_pull =
+        t.db.find_pull_by_repo_number(&repo.id, second_number)
+            .await
+            .unwrap()
+            .unwrap();
+    let waiting_entry =
+        t.db.find_queued_entry_for_pull(&waiting_pull.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(waiting_entry.state, "queued");
     assert!(waiting_entry.group_id.is_some());
-    let next_group = t
-        .db
-        .find_checking_merge_group(&repo.id, "main")
-        .await
-        .unwrap()
-        .expect("waiting entry is re-formed after landing");
+    let next_group =
+        t.db.find_checking_merge_group(&repo.id, "main")
+            .await
+            .unwrap()
+            .expect("waiting entry is re-formed after landing");
     assert_ne!(next_group.head_sha, first_head);
 }
 
@@ -782,12 +1090,11 @@ async fn merge_queue_draft_member_is_dequeued_and_group_invalidated() {
     )
     .await;
     assert_eq!(enqueued["ok"], true, "{enqueued}");
-    let repo = t
-        .db
-        .find_repository_by_owner_name(&uid, "drafting")
-        .await
-        .unwrap()
-        .unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "drafting")
+            .await
+            .unwrap()
+            .unwrap();
     let group_id = enqueued["data"]["group"]["id"]
         .as_str()
         .unwrap()
@@ -802,18 +1109,16 @@ async fn merge_queue_draft_member_is_dequeued_and_group_invalidated() {
     )
     .await;
     assert_eq!(updated["ok"], true, "{updated}");
-    let pull = t
-        .db
-        .find_pull_by_repo_number(&repo.id, number)
-        .await
-        .unwrap()
-        .unwrap();
-    let entry = t
-        .db
-        .find_latest_merge_queue_entry_for_pull_number(&repo.id, number)
-        .await
-        .unwrap()
-        .unwrap();
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    let entry =
+        t.db.find_latest_merge_queue_entry_for_pull_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(entry.state, "dequeued");
     assert_eq!(entry.dequeue_reason, "draft");
     assert!(pull.draft);

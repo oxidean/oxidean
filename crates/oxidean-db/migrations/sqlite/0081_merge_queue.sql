@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS merge_queue_entries (
     CHECK (state IN ('queued', 'merged', 'dequeued')),
   group_id     TEXT REFERENCES merge_groups(id) ON DELETE SET NULL,
   enqueued_by  TEXT NOT NULL DEFAULT '',
+  tested_head_sha TEXT NOT NULL DEFAULT '',
   chain_sha    TEXT NOT NULL DEFAULT '',
   dequeue_reason TEXT NOT NULL DEFAULT '',
   created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
