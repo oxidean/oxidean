@@ -891,6 +891,9 @@ pub async fn land_group(
         deps.repos_dir.clone(),
         scope.repo_id.clone(),
     );
+    if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+        tracing::warn!(error = %error.message, "merge queue re-form after landing failed");
+    }
     Ok(())
 }
 

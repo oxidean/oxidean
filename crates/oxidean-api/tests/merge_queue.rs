@@ -118,7 +118,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let signup = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"password1"}}}}"#
+            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password": "***"}}}}"#
         )))
         .await
         .unwrap();
@@ -127,7 +127,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let login = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"password1","remember_me":false}}}}"#
+            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password": "***","remember_me":false}}}}"#
         )))
         .await
         .unwrap();
@@ -507,6 +507,100 @@ async fn merge_queue_waits_for_all_suites() {
     assert_eq!(group.state, "merged");
 }
 
+#[tokio::test]
+async fn merge_queue_reforms_after_landing_for_waiting_entries() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q3b@ex.com", "q3b", "waiting").await;
+    let first = open_pr(&t, &cookie, "q3b", "waiting").await;
+    require_queue(&t, &cookie, "q3b", "waiting").await;
+    let branch = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchCreate","input":{"owner":"q3b","name":"waiting","branch":"feature-two","start":"main"}}"#,
+    )
+    .await;
+    assert_eq!(branch["ok"], true, "{branch}");
+    t.git
+        .commit_files(
+            &t.bare("q3b", "waiting"),
+            "feature-two",
+            "feature-two",
+            "second feature",
+            &[FileChange::Upsert {
+                path: "second.txt".into(),
+                content: b"second\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("seed second feature");
+    let second = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.create","input":{"owner":"q3b","name":"waiting","title":"Second","base_ref":"main","head_ref":"feature-two"}}"#,
+    )
+    .await;
+    assert_eq!(second["ok"], true, "{second}");
+    let second_number = second["data"]["number"].as_i64().unwrap();
+
+    let first_enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q3b","name":"waiting","number":{first}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(first_enqueued["ok"], true, "{first_enqueued}");
+    let first_head = first_enqueued["data"]["group"]["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q3b","name":"waiting","number":{second_number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(second_enqueued["ok"], true, "{second_enqueued}");
+
+    let repo = t
+        .db
+        .find_repository_by_owner_name(&uid, "waiting")
+        .await
+        .unwrap()
+        .unwrap();
+    suite(&t.db, &repo.id, &first_head, "completed", Some("success")).await;
+    after_suite_completed(&t.deps(), &repo.id, &first_head, "success").await;
+
+    let waiting_pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, second_number)
+        .await
+        .unwrap()
+        .unwrap();
+    let waiting_entry = t
+        .db
+        .find_queued_entry_for_pull(&waiting_pull.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting_entry.state, "queued");
+    assert!(waiting_entry.group_id.is_some());
+    let next_group = t
+        .db
+        .find_checking_merge_group(&repo.id, "main")
+        .await
+        .unwrap()
+        .expect("waiting entry is re-formed after landing");
+    assert_ne!(next_group.head_sha, first_head);
+}
+
 /// A push to the base branch invalidates the checking group; entries stay
 /// queued and a fresh group forms on the new tip.
 #[tokio::test]
@@ -671,6 +765,60 @@ async fn merge_queue_head_move_and_manual_dequeue() {
     assert_eq!(deq["ok"], true, "{deq}");
     assert_eq!(deq["data"]["entry"]["state"], "dequeued");
     assert_eq!(deq["data"]["entry"]["dequeue_reason"], "manual");
+}
+
+#[tokio::test]
+async fn merge_queue_draft_member_is_dequeued_and_group_invalidated() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q5b@ex.com", "q5b", "drafting").await;
+    let number = open_pr(&t, &cookie, "q5b", "drafting").await;
+    require_queue(&t, &cookie, "q5b", "drafting").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q5b","name":"drafting","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let repo = t
+        .db
+        .find_repository_by_owner_name(&uid, "drafting")
+        .await
+        .unwrap()
+        .unwrap();
+    let group_id = enqueued["data"]["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let updated = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.update","input":{{"owner":"q5b","name":"drafting","number":{number},"draft":true}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(updated["ok"], true, "{updated}");
+    let pull = t
+        .db
+        .find_pull_by_repo_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = t
+        .db
+        .find_latest_merge_queue_entry_for_pull_number(&repo.id, number)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.state, "dequeued");
+    assert_eq!(entry.dequeue_reason, "draft");
+    assert!(pull.draft);
+    let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
+    assert_eq!(group.state, "destroyed");
 }
 
 /// GitHub `/repos/{o}/{r}/merge-queue/entries*` REST surface.

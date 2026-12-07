@@ -4579,8 +4579,8 @@ mod submission_order_tests {
     use super::insert_pull_review;
     use crate::pool::DbPool;
     use sqlx::{
-        Row,
         sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+        Row,
     };
     use std::{sync::Arc, time::Duration};
     use tokio::sync::Barrier;

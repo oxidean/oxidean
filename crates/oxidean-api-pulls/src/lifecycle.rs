@@ -510,6 +510,24 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         )
         .await;
     }
+    if draft && !row.draft {
+        let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+        let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
+        oxidean_api_core::merge_queue::dequeue_entry_for_pull(
+            &deps,
+            &accessible.row.id,
+            &updated,
+            "draft",
+            &user.username,
+            &user.id,
+        )
+        .await;
+        if let Err(error) =
+            oxidean_api_core::merge_queue::form_group(&deps, &scope, &base_ref, None).await
+        {
+            tracing::warn!(error = %error.message, pull = %updated.id, "merge queue re-form after draft change failed");
+        }
+    }
     if head_changed || base_changed {
         if let Err(error) = oxidean_api_core::pull::refresh_codeowners_review_requests(
             &ctx.db,
