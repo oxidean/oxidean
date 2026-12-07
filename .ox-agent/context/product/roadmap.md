@@ -107,7 +107,7 @@ v1 runs push, pull_request, and manual dispatch on self-hosted runners. The Acti
 
 ## Notifications and email
 
-- [~] **NOT-01** Outbound email for watched/assigned/mentioned issue and PR activity. Email infra exists (`EmailSender`: SMTP/Resend/log) but is wired to auth mail only; notification fan-out writes DB rows, no email send. Implementation is in [PR #285](https://github.com/oxidean/oxidean/pull/285) (work item `WI-0005`); follow-up fixes are pushed, with CI and a current-head review pending.
+- [~] **NOT-01** Outbound email for watched/assigned/mentioned issue and PR activity. Implementation is in [PR #285](https://github.com/oxidean/oxidean/pull/285) (work item `WI-0005`): it sends to recipients with a primary verified address after successful notification inserts, rechecks read access for private repos, and can be disabled with `OXIDEAN_NOTIFY_EMAIL_ENABLED=0`. Follow-up review fixes are pushed; current-head review and CI are pending.
 - [ ] **NOT-02** Email digests (COLLAB-V2-06).
 - [ ] **NOT-03** Reply-by-email: inbound replies append to the issue/PR thread.
 - [~] **NOT-04** Notification filters: watch levels (`all`/`participating`/`ignore` with mention suppression), `user.follow`, and auto-unwatch on access loss shipped (DEBT-06). Global mute, per-type filters, and email prefs remain open.
