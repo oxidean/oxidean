@@ -818,52 +818,155 @@ pub async fn set_merge_queue_entry_state(
 pub async fn set_entry_group_and_chain(
     pool: &DbPool,
     entry_id: &str,
+    expected_group_id: Option<&str>,
     group_id: Option<&str>,
     chain_sha: &str,
-) -> Result<(), String> {
-    let now = now_expr(pool);
-    match pool {
-        DbPool::Postgres(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, \
-                   updated_at = {now} WHERE id = $3"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+) -> Result<bool, String> {
+    match (expected_group_id, group_id) {
+        (None, Some(group_id)) => match pool {
+            DbPool::Postgres(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM merge_groups WHERE id = $1 FOR UPDATE",
+                )
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.as_deref() != Some("checking") {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, updated_at = now() \
+                     WHERE id = $3 AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, \
-                   updated_at = {now} WHERE id = ?"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+            DbPool::MySql(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM merge_groups WHERE id = ? FOR UPDATE",
+                )
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.as_deref() != Some("checking") {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, updated_at = CURRENT_TIMESTAMP \
+                     WHERE id = ? AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
-        }
-        DbPool::Sqlite(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, \
-                   updated_at = {now} WHERE id = ?"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+            DbPool::Sqlite(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query(
+                    "UPDATE merge_groups SET updated_at = updated_at WHERE id = ? AND state = 'checking'",
+                )
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.rows_affected() != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                     WHERE id = ? AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+        },
+        (Some(expected_group_id), None) => {
+            let changed = match pool {
+                DbPool::Postgres(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = now() \
+                         WHERE id = $1 AND group_id = $2",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+                DbPool::MySql(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = CURRENT_TIMESTAMP \
+                         WHERE id = ? AND group_id = ?",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+                DbPool::Sqlite(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                         WHERE id = ? AND group_id = ?",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+            };
+            Ok(changed == 1)
         }
+        _ => Err("invalid expected and target merge group ids".into()),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -4819,9 +4819,10 @@ async fn merge_via_worktree(
                 return Err(e);
             }
             let staged = run_git_stdout(&["-C", work_s, "diff", "--cached", "--name-only"]).await?;
-            if !staged.is_empty() {
-                run_git(&["-C", work_s, "commit", "-m", message]).await?;
+            if staged.is_empty() {
+                return Err(GitError::Process("no changes to squash".into()));
             }
+            run_git(&["-C", work_s, "commit", "-m", message]).await?;
         }
         MergeMode::Rebase => {
             run_git(&[
@@ -5848,6 +5849,30 @@ mod tests {
             .await
             .expect_err("conflicting merge must error");
         assert!(err.to_string().contains("conflict"));
+    }
+
+    #[tokio::test]
+    async fn squash_merge_rejects_head_without_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("squash-empty.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let err = git
+            .squash_merge(&bare, "main", &base, "Squash empty")
+            .await
+            .expect_err("an unchanged squash must not report success");
+        assert!(err.to_string().contains("no changes to squash"));
+        assert_eq!(git.rev_parse(&bare, "refs/heads/main").await.unwrap(), base);
     }
 
     #[tokio::test]

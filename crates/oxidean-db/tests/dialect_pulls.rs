@@ -1005,9 +1005,10 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         .await
         .expect("insert merge group");
     for entry in &entries {
-        db.set_entry_group_and_chain(&entry.id, Some(&group.id), "chain-sha")
+        assert!(db
+            .set_entry_group_and_chain(&entry.id, None, Some(&group.id), "chain-sha")
             .await
-            .expect("attach entry to group");
+            .expect("attach entry to group"));
     }
     let requests = |prefix: &str| {
         entries
@@ -1154,4 +1155,422 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         .finalize_merge_queue_group(&group.id, &finalizations, "2026-12-08T00:00:00Z",)
         .await
         .expect("idempotent finalization retry"));
+}
+
+#[tokio::test]
+async fn merge_claim_blocks_review_and_check_gate_mutations() {
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| format!("sqlite:{}", dir.path().join("merge-gate.db").display()));
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    let username = format!("mergegate{nonce}");
+    let user = db
+        .create_user(
+            &format!("u-{nonce}"),
+            &format!("{username}@example.com"),
+            &username,
+            Some("hash"),
+            "Merge Gate User",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create user");
+    let repo = db
+        .insert_repository(
+            &format!("r-{nonce}"),
+            &user.id,
+            "user",
+            &username,
+            "private",
+            "",
+            "main",
+        )
+        .await
+        .expect("insert repo");
+    let number = db
+        .allocate_next_issue_number(&repo.id)
+        .await
+        .expect("allocate pull number");
+    let pull = db
+        .insert_pull(
+            &format!("p-{nonce}"),
+            &repo.id,
+            number,
+            "Merge gate",
+            "body",
+            &user.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "feature",
+            "head-sha",
+            false,
+        )
+        .await
+        .expect("insert pull");
+    let review = db
+        .insert_pull_review(
+            &format!("review-{nonce}"),
+            &pull.id,
+            &user.id,
+            "approved",
+            "",
+            Some(&pull.head_sha),
+        )
+        .await
+        .expect("insert approval");
+    let comment = db
+        .insert_pull_comment(
+            &format!("comment-{nonce}"),
+            &pull.id,
+            &user.id,
+            "review thread",
+            Some("src/lib.rs"),
+            Some("RIGHT"),
+            Some(1),
+            None,
+            Some(&pull.head_sha),
+            false,
+        )
+        .await
+        .expect("insert review thread");
+    let pending_comment = db
+        .insert_pull_comment(
+            &format!("pending-comment-{nonce}"),
+            &pull.id,
+            &user.id,
+            "pending review comment",
+            Some("src/lib.rs"),
+            Some("RIGHT"),
+            Some(2),
+            None,
+            Some(&pull.head_sha),
+            true,
+        )
+        .await
+        .expect("insert pending comment");
+    let suite = db
+        .insert_check_suite(&oxidean_db::checks::NewCheckSuite {
+            id: &format!("suite-{nonce}"),
+            repository_id: &repo.id,
+            head_sha: &pull.head_sha,
+            head_branch: Some("feature"),
+            app: "api",
+            run_id: None,
+            status: "completed",
+            conclusion: Some("success"),
+            url: None,
+            creator_id: Some(&user.id),
+        })
+        .await
+        .expect("insert suite");
+    let check = db
+        .insert_check_run(&oxidean_db::checks::NewCheckRun {
+            id: &format!("check-{nonce}"),
+            repository_id: &repo.id,
+            check_suite_id: &suite.id,
+            name: "build",
+            head_sha: &pull.head_sha,
+            status: "completed",
+            conclusion: Some("success"),
+            details_url: None,
+            external_id: None,
+            output_title: None,
+            output_summary: None,
+            output_text: None,
+            job_id: None,
+            run_id: None,
+            creator_id: Some(&user.id),
+            started_at: None,
+            completed_at: None,
+        })
+        .await
+        .expect("insert check run");
+    db.upsert_commit_status(
+        &format!("status-{nonce}"),
+        &repo.id,
+        &pull.head_sha,
+        "ci/build",
+        "success",
+        "passed",
+        None,
+        Some(&user.id),
+    )
+    .await
+    .expect("insert commit status");
+    let claim_id = format!("claim-{nonce}");
+    assert!(db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            &claim_id,
+        )
+        .await
+        .expect("claim pull"));
+
+    assert_eq!(
+        db.insert_pull_review(
+            &format!("new-review-{nonce}"),
+            &pull.id,
+            &user.id,
+            "changes_requested",
+            "",
+            Some(&pull.head_sha),
+        )
+        .await
+        .expect_err("new reviews must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.insert_pull_comment(
+            &format!("late-comment-{nonce}"),
+            &pull.id,
+            &user.id,
+            "late review comment",
+            Some("src/lib.rs"),
+            Some("RIGHT"),
+            Some(3),
+            None,
+            Some(&pull.head_sha),
+            false,
+        )
+        .await
+        .expect_err("new review comments must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.delete_pull_comment(&comment.id)
+            .await
+            .expect_err("thread deletion must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.link_pull_comments_to_review(
+            &pull.id,
+            &review.id,
+            &user.id,
+            std::slice::from_ref(&pending_comment.id),
+        )
+        .await
+        .expect_err("pending review submission must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.dismiss_pull_review(&review.id, None, "2026-12-08T00:00:00Z")
+            .await
+            .expect_err("review dismissal must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.set_pull_comment_resolved(&comment.id, true)
+            .await
+            .expect_err("thread resolution must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.upsert_commit_status(
+            &format!("new-status-{nonce}"),
+            &repo.id,
+            &pull.head_sha,
+            "ci/build",
+            "failure",
+            "failed",
+            None,
+            Some(&user.id),
+        )
+        .await
+        .expect_err("commit status update must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.update_check_run(
+            &check.id,
+            &oxidean_db::checks::CheckRunPatch {
+                status: Some("completed"),
+                conclusion: Some(Some("failure")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("check run update must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.insert_check_run(&oxidean_db::checks::NewCheckRun {
+            id: &format!("new-check-{nonce}"),
+            repository_id: &repo.id,
+            check_suite_id: &suite.id,
+            name: "late-check",
+            head_sha: &pull.head_sha,
+            status: "completed",
+            conclusion: Some("failure"),
+            details_url: None,
+            external_id: None,
+            output_title: None,
+            output_summary: None,
+            output_text: None,
+            job_id: None,
+            run_id: None,
+            creator_id: Some(&user.id),
+            started_at: None,
+            completed_at: None,
+        })
+        .await
+        .expect_err("new check runs must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+
+    assert_eq!(
+        db.find_pull_review_by_id(&review.id)
+            .await
+            .expect("read approval")
+            .expect("approval exists")
+            .state,
+        "approved"
+    );
+    assert!(
+        db.find_pull_comment_by_id(&pending_comment.id)
+            .await
+            .expect("read pending comment")
+            .expect("pending comment exists")
+            .pending
+    );
+    assert!(db
+        .find_pull_comment_by_id(&format!("late-comment-{nonce}"))
+        .await
+        .expect("read late comment")
+        .is_none());
+    assert!(
+        !db.find_pull_comment_by_id(&comment.id)
+            .await
+            .expect("read comment")
+            .expect("comment exists")
+            .resolved
+    );
+    assert_eq!(
+        db.list_commit_statuses(&repo.id, &pull.head_sha)
+            .await
+            .expect("read status")
+            .first()
+            .expect("status exists")
+            .state,
+        "success"
+    );
+    assert_eq!(
+        db.find_check_run(&check.id)
+            .await
+            .expect("read check run")
+            .expect("check exists")
+            .conclusion
+            .as_deref(),
+        Some("success")
+    );
+
+    let before_attach = db
+        .insert_merge_queue_entry(
+            "mq-before-attach",
+            &repo.id,
+            &pull.id,
+            pull.number,
+            "race-before",
+            &user.id,
+        )
+        .await
+        .expect("insert before-attach entry");
+    let before_group = db
+        .insert_merge_group(
+            "mq-before-group",
+            &repo.id,
+            "race-before",
+            "base-sha",
+            "refs/heads/queue/race-before",
+            "head-sha",
+        )
+        .await
+        .expect("insert before-attach group");
+    assert!(db
+        .set_entry_group_and_chain(&before_attach.id, None, Some(&before_group.id), "chain-sha",)
+        .await
+        .expect("attach before dequeue"));
+    let dequeued = db
+        .set_merge_queue_entry_state(&before_attach.id, "dequeued", "closed")
+        .await
+        .expect("dequeue attached entry")
+        .expect("entry remains");
+    assert_eq!(dequeued.group_id.as_deref(), Some(before_group.id.as_str()));
+
+    let second_number = db
+        .allocate_next_issue_number(&repo.id)
+        .await
+        .expect("allocate second queue number");
+    let second_pull = db
+        .insert_pull(
+            &format!("p-queue-race-{nonce}"),
+            &repo.id,
+            second_number,
+            "Queue race",
+            "body",
+            &user.id,
+            "main",
+            "base-sha",
+            &repo.id,
+            "feature-queue-race",
+            "queue-race-head",
+            false,
+        )
+        .await
+        .expect("insert second queue pull");
+    let after_attach = db
+        .insert_merge_queue_entry(
+            "mq-after-attach",
+            &repo.id,
+            &second_pull.id,
+            second_pull.number,
+            "race-after",
+            &user.id,
+        )
+        .await
+        .expect("insert after-attach entry");
+    let after_group = db
+        .insert_merge_group(
+            "mq-after-group",
+            &repo.id,
+            "race-after",
+            "base-sha",
+            "refs/heads/queue/race-after",
+            "head-sha",
+        )
+        .await
+        .expect("insert after-attach group");
+    let dequeued = db
+        .set_merge_queue_entry_state(&after_attach.id, "dequeued", "closed")
+        .await
+        .expect("dequeue unassigned entry")
+        .expect("entry remains");
+    assert!(dequeued.group_id.is_none());
+    assert!(!db
+        .set_entry_group_and_chain(&after_attach.id, None, Some(&after_group.id), "chain-sha",)
+        .await
+        .expect("reject attachment after dequeue"));
+    assert!(db
+        .find_merge_queue_entry(&after_attach.id)
+        .await
+        .expect("reload dequeued entry")
+        .expect("entry remains")
+        .group_id
+        .is_none());
 }

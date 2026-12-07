@@ -211,6 +211,11 @@ pub async fn insert_pull(
     let draft_i: i64 = if draft { 1 } else { 0 };
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull insert transaction failed: {e}"))?;
+            lock_repo_merge_gate_postgres(&mut tx, repo_id).await?;
             sqlx::query(
                 "INSERT INTO pull_requests (
                   id, repo_id, number, title, body, author_id, base_ref, base_sha,
@@ -229,11 +234,19 @@ pub async fn insert_pull(
             .bind(head_ref)
             .bind(head_sha)
             .bind(draft)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull insert transaction failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull insert transaction failed: {e}"))?;
+            lock_repo_merge_gate_mysql(&mut tx, repo_id).await?;
             sqlx::query(
                 "INSERT INTO pull_requests (
                   id, repo_id, number, title, body, author_id, base_ref, base_sha,
@@ -252,11 +265,19 @@ pub async fn insert_pull(
             .bind(head_ref)
             .bind(head_sha)
             .bind(draft_i)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull insert transaction failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull insert transaction failed: {e}"))?;
+            lock_repo_merge_gate_sqlite(&mut tx, repo_id).await?;
             sqlx::query(
                 "INSERT INTO pull_requests (
                   id, repo_id, number, title, body, author_id, base_ref, base_sha,
@@ -275,9 +296,12 @@ pub async fn insert_pull(
             .bind(head_ref)
             .bind(head_sha)
             .bind(draft_i)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull insert transaction failed: {e}"))?;
         }
     }
     find_by_repo_and_number(pool, repo_id, number)
@@ -1630,62 +1654,127 @@ pub async fn claim_pull_merge(
     expected_auto_merge_set_by: Option<&str>,
     claim_id: &str,
 ) -> Result<bool, String> {
-    let affected = match pool {
-        DbPool::Sqlite(p) => sqlx::query(
-            "UPDATE pull_requests SET merge_claim_id = ?6
-             WHERE id = ?1 AND state = 'open' AND draft = 0 AND head_sha = ?2
-               AND base_ref = ?3 AND merge_claim_id IS NULL
-               AND (?4 IS NULL OR auto_merge_method = ?4)
-               AND (?5 IS NULL OR auto_merge_set_by = ?5)",
-        )
-        .bind(id)
-        .bind(expected_head_sha)
-        .bind(expected_base_ref)
-        .bind(expected_auto_merge_method)
-        .bind(expected_auto_merge_set_by)
-        .bind(claim_id)
-        .execute(p)
-        .await
-        .map_err(|e| format!("claim pull merge failed: {e}"))?
-        .rows_affected(),
-        DbPool::Postgres(p) => sqlx::query(
-            "UPDATE pull_requests SET merge_claim_id = $6
-             WHERE id = $1 AND state = 'open' AND draft = false AND head_sha = $2
-               AND base_ref = $3 AND merge_claim_id IS NULL
-               AND ($4::text IS NULL OR auto_merge_method = $4)
-               AND ($5::text IS NULL OR auto_merge_set_by = $5)",
-        )
-        .bind(id)
-        .bind(expected_head_sha)
-        .bind(expected_base_ref)
-        .bind(expected_auto_merge_method)
-        .bind(expected_auto_merge_set_by)
-        .bind(claim_id)
-        .execute(p)
-        .await
-        .map_err(|e| format!("claim pull merge failed: {e}"))?
-        .rows_affected(),
-        DbPool::MySql(p) => sqlx::query(
-            "UPDATE pull_requests SET merge_claim_id = ?
-             WHERE id = ? AND state = 'open' AND draft = 0 AND head_sha = ?
-               AND base_ref = ? AND merge_claim_id IS NULL
-               AND (? IS NULL OR auto_merge_method = ?)
-               AND (? IS NULL OR auto_merge_set_by = ?)",
-        )
-        .bind(claim_id)
-        .bind(id)
-        .bind(expected_head_sha)
-        .bind(expected_base_ref)
-        .bind(expected_auto_merge_method)
-        .bind(expected_auto_merge_method)
-        .bind(expected_auto_merge_set_by)
-        .bind(expected_auto_merge_set_by)
-        .execute(p)
-        .await
-        .map_err(|e| format!("claim pull merge failed: {e}"))?
-        .rows_affected(),
-    };
-    Ok(affected > 0)
+    match pool {
+        DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull merge claim failed: {e}"))?;
+            let repo_id =
+                sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = ?1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| format!("read pull repository for merge claim failed: {e}"))?;
+            let Some(repo_id) = repo_id else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull merge claim failed: {e}"))?;
+                return Ok(false);
+            };
+            lock_repo_merge_gate_sqlite(&mut tx, &repo_id).await?;
+            let changed = sqlx::query(
+                "UPDATE pull_requests SET merge_claim_id = ?6
+                 WHERE id = ?1 AND state = 'open' AND draft = 0 AND head_sha = ?2
+                   AND base_ref = ?3 AND merge_claim_id IS NULL
+                   AND (?4 IS NULL OR auto_merge_method = ?4)
+                   AND (?5 IS NULL OR auto_merge_set_by = ?5)",
+            )
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(expected_base_ref)
+            .bind(expected_auto_merge_method)
+            .bind(expected_auto_merge_set_by)
+            .bind(claim_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("claim pull merge failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull merge claim failed: {e}"))?;
+            Ok(changed.rows_affected() > 0)
+        }
+        DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull merge claim failed: {e}"))?;
+            let repo_id =
+                sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| format!("read pull repository for merge claim failed: {e}"))?;
+            let Some(repo_id) = repo_id else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull merge claim failed: {e}"))?;
+                return Ok(false);
+            };
+            lock_repo_merge_gate_postgres(&mut tx, &repo_id).await?;
+            let changed = sqlx::query(
+                "UPDATE pull_requests SET merge_claim_id = $6
+                 WHERE id = $1 AND state = 'open' AND draft = false AND head_sha = $2
+                   AND base_ref = $3 AND merge_claim_id IS NULL
+                   AND ($4::text IS NULL OR auto_merge_method = $4)
+                   AND ($5::text IS NULL OR auto_merge_set_by = $5)",
+            )
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(expected_base_ref)
+            .bind(expected_auto_merge_method)
+            .bind(expected_auto_merge_set_by)
+            .bind(claim_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("claim pull merge failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull merge claim failed: {e}"))?;
+            Ok(changed.rows_affected() > 0)
+        }
+        DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull merge claim failed: {e}"))?;
+            let repo_id =
+                sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| format!("read pull repository for merge claim failed: {e}"))?;
+            let Some(repo_id) = repo_id else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull merge claim failed: {e}"))?;
+                return Ok(false);
+            };
+            lock_repo_merge_gate_mysql(&mut tx, &repo_id).await?;
+            let changed = sqlx::query(
+                "UPDATE pull_requests SET merge_claim_id = ?
+                 WHERE id = ? AND state = 'open' AND draft = 0 AND head_sha = ?
+                   AND base_ref = ? AND merge_claim_id IS NULL
+                   AND (? IS NULL OR auto_merge_method = ?)
+                   AND (? IS NULL OR auto_merge_set_by = ?)",
+            )
+            .bind(claim_id)
+            .bind(id)
+            .bind(expected_head_sha)
+            .bind(expected_base_ref)
+            .bind(expected_auto_merge_method)
+            .bind(expected_auto_merge_method)
+            .bind(expected_auto_merge_set_by)
+            .bind(expected_auto_merge_set_by)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("claim pull merge failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull merge claim failed: {e}"))?;
+            Ok(changed.rows_affected() > 0)
+        }
+    }
 }
 
 pub async fn release_pull_merge_claim(
@@ -1985,6 +2074,11 @@ pub async fn insert_pull_comment(
 ) -> Result<PullCommentRow, String> {
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull comment failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO pull_comments
  (id, pull_id, author_id, body, path, side, line, start_line, commit_sha, pending)
@@ -2000,11 +2094,19 @@ pub async fn insert_pull_comment(
             .bind(start_line)
             .bind(commit_sha)
             .bind(pending)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull comment failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull comment failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO pull_comments
  (id, pull_id, author_id, body, path, side, line, start_line, commit_sha, pending)
@@ -2020,11 +2122,19 @@ pub async fn insert_pull_comment(
             .bind(start_line)
             .bind(commit_sha)
             .bind(pending)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull comment failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull comment failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO pull_comments
  (id, pull_id, author_id, body, path, side, line, start_line, commit_sha, pending)
@@ -2040,9 +2150,12 @@ pub async fn insert_pull_comment(
             .bind(start_line)
             .bind(commit_sha)
             .bind(pending)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull comment failed: {e}"))?;
         }
     }
     find_pull_comment_by_id(pool, id)
@@ -2190,41 +2303,278 @@ pub async fn list_pull_comment_author_ids(
     }
 }
 
+pub(crate) async fn lock_repo_merge_gate_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: &str,
+) -> Result<(), String> {
+    let locked =
+        sqlx::query_scalar::<_, String>("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| format!("lock repository merge gate failed: {e}"))?;
+    if locked.is_none() {
+        return Err("repository missing while locking merge gate".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_repo_merge_gate_mysql(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    repo_id: &str,
+) -> Result<(), String> {
+    let locked =
+        sqlx::query_scalar::<_, String>("SELECT id FROM repositories WHERE id = ? FOR UPDATE")
+            .bind(repo_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| format!("lock repository merge gate failed: {e}"))?;
+    if locked.is_none() {
+        return Err("repository missing while locking merge gate".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_repo_merge_gate_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repo_id: &str,
+) -> Result<(), String> {
+    let locked = sqlx::query("UPDATE repositories SET updated_at = updated_at WHERE id = ?")
+        .bind(repo_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| format!("lock repository merge gate failed: {e}"))?;
+    if locked.rows_affected() != 1 {
+        return Err("repository missing while locking merge gate".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_pull_merge_gate_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pull_id: &str,
+) -> Result<(), String> {
+    let repo_id =
+        sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = $1")
+            .bind(pull_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| format!("read pull repository for merge gate failed: {e}"))?;
+    let Some(repo_id) = repo_id else {
+        return Ok(());
+    };
+    lock_repo_merge_gate_postgres(tx, &repo_id).await?;
+    let claim = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests WHERE id = $1 FOR UPDATE",
+    )
+    .bind(pull_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gate failed: {e}"))?
+    .flatten();
+    if claim.is_some() {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_pull_merge_gate_mysql(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    pull_id: &str,
+) -> Result<(), String> {
+    let repo_id = sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = ?")
+        .bind(pull_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| format!("read pull repository for merge gate failed: {e}"))?;
+    let Some(repo_id) = repo_id else {
+        return Ok(());
+    };
+    lock_repo_merge_gate_mysql(tx, &repo_id).await?;
+    let claim = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests WHERE id = ? FOR UPDATE",
+    )
+    .bind(pull_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gate failed: {e}"))?
+    .flatten();
+    if claim.is_some() {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_pull_merge_gate_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    pull_id: &str,
+) -> Result<(), String> {
+    let repo_id =
+        sqlx::query_scalar::<_, String>("SELECT repo_id FROM pull_requests WHERE id = ?1")
+            .bind(pull_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| format!("read pull repository for merge gate failed: {e}"))?;
+    let Some(repo_id) = repo_id else {
+        return Ok(());
+    };
+    lock_repo_merge_gate_sqlite(tx, &repo_id).await?;
+    sqlx::query(
+        "UPDATE pull_requests SET merge_claim_id = merge_claim_id \
+         WHERE id = ?1 AND merge_claim_id IS NULL",
+    )
+    .bind(pull_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gate failed: {e}"))?;
+    let claim = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests WHERE id = ?1",
+    )
+    .bind(pull_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| format!("read pull merge gate failed: {e}"))?
+    .flatten();
+    if claim.is_some() {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_head_merge_gate_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: &str,
+    head_sha: &str,
+) -> Result<(), String> {
+    lock_repo_merge_gate_postgres(tx, repo_id).await?;
+    let claims = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests \
+         WHERE repo_id = $1 AND state = 'open' AND head_sha = $2 FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(head_sha)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
+    if claims.iter().any(Option::is_some) {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_head_merge_gate_mysql(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    repo_id: &str,
+    head_sha: &str,
+) -> Result<(), String> {
+    lock_repo_merge_gate_mysql(tx, repo_id).await?;
+    let claims = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests \
+         WHERE repo_id = ? AND state = 'open' AND head_sha = ? FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(head_sha)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
+    if claims.iter().any(Option::is_some) {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_head_merge_gate_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repo_id: &str,
+    head_sha: &str,
+) -> Result<(), String> {
+    lock_repo_merge_gate_sqlite(tx, repo_id).await?;
+    sqlx::query(
+        "UPDATE pull_requests SET merge_claim_id = merge_claim_id \
+         WHERE repo_id = ?1 AND state = 'open' AND head_sha = ?2",
+    )
+    .bind(repo_id)
+    .bind(head_sha)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
+    let claims = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT merge_claim_id FROM pull_requests \
+         WHERE repo_id = ?1 AND state = 'open' AND head_sha = ?2",
+    )
+    .bind(repo_id)
+    .bind(head_sha)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| format!("read pull merge gates failed: {e}"))?;
+    if claims.iter().any(Option::is_some) {
+        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    }
+    Ok(())
+}
+
 pub async fn set_pull_comment_resolved(
     pool: &DbPool,
     id: &str,
     resolved: bool,
 ) -> Result<PullCommentRow, String> {
+    let comment = find_pull_comment_by_id(pool, id)
+        .await?
+        .ok_or_else(|| "resolve pull comment failed: row missing".to_string())?;
     let r = if resolved { 1i64 } else { 0 };
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin resolve pull comment transaction failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, &comment.pull_id).await?;
             sqlx::query("UPDATE pull_comments SET resolved = $2, updated_at = NOW() WHERE id = $1")
                 .bind(id)
                 .bind(resolved)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("resolve pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit resolve pull comment failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin resolve pull comment transaction failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, &comment.pull_id).await?;
             sqlx::query(
                 "UPDATE pull_comments SET resolved = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?",
             )
             .bind(r)
             .bind(id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("resolve pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit resolve pull comment failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin resolve pull comment transaction failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, &comment.pull_id).await?;
             sqlx::query(
                 "UPDATE pull_comments SET resolved = ?2,
  updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?1",
             )
             .bind(id)
             .bind(r)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("resolve pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit resolve pull comment failed: {e}"))?;
         }
     }
     find_pull_comment_by_id(pool, id)
@@ -2275,27 +2625,54 @@ pub async fn update_pull_comment_body(
 
 /// Deleting a pull comment cascades its `pull_comment_revisions` rows.
 pub async fn delete_pull_comment(pool: &DbPool, id: &str) -> Result<(), String> {
+    let comment = find_pull_comment_by_id(pool, id)
+        .await?
+        .ok_or_else(|| "delete pull comment failed: row missing".to_string())?;
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin delete pull comment failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, &comment.pull_id).await?;
             sqlx::query("DELETE FROM pull_comments WHERE id = $1")
                 .bind(id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("delete pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit delete pull comment failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin delete pull comment failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, &comment.pull_id).await?;
             sqlx::query("DELETE FROM pull_comments WHERE id = ?")
                 .bind(id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("delete pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit delete pull comment failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin delete pull comment failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, &comment.pull_id).await?;
             sqlx::query("DELETE FROM pull_comments WHERE id = ?1")
                 .bind(id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("delete pull comment failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit delete pull comment failed: {e}"))?;
         }
     }
     Ok(())
@@ -2448,35 +2825,55 @@ pub async fn list_pull_comment_revisions(
 pub async fn mark_pull_line_comments_outdated(pool: &DbPool, pull_id: &str) -> Result<(), String> {
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin mark comments outdated failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
             sqlx::query(
-                "UPDATE pull_comments SET outdated = TRUE, updated_at = NOW()
- WHERE pull_id = $1 AND path IS NOT NULL",
+                "UPDATE pull_comments SET outdated = TRUE, updated_at = NOW() WHERE pull_id = $1 AND path IS NOT NULL",
             )
             .bind(pull_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("mark outdated failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mark comments outdated failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin mark comments outdated failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             sqlx::query(
-                "UPDATE pull_comments SET outdated = 1, updated_at = UTC_TIMESTAMP()
- WHERE pull_id = ? AND path IS NOT NULL",
+                "UPDATE pull_comments SET outdated = 1, updated_at = UTC_TIMESTAMP() WHERE pull_id = ? AND path IS NOT NULL",
             )
             .bind(pull_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("mark outdated failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mark comments outdated failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin mark comments outdated failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             sqlx::query(
-                "UPDATE pull_comments SET outdated = 1,
- updated_at = strftime('%Y-%m-%d %H:%M:%S','now')
- WHERE pull_id = ?1 AND path IS NOT NULL",
+                "UPDATE pull_comments SET outdated = 1, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE pull_id = ?1 AND path IS NOT NULL",
             )
             .bind(pull_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("mark outdated failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mark comments outdated failed: {e}"))?;
         }
     }
     Ok(())
@@ -2783,6 +3180,7 @@ pub async fn insert_pull_review(
                 .begin()
                 .await
                 .map_err(|e| format!("begin pull review transaction failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
             let submission_order = sqlx::query_scalar::<_, i64>(
                 "UPDATE pull_review_submission_order SET last_order = last_order + 1 \
                  WHERE id = 1 RETURNING last_order",
@@ -2813,6 +3211,7 @@ pub async fn insert_pull_review(
                 .begin()
                 .await
                 .map_err(|e| format!("begin pull review transaction failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             let last_order = sqlx::query_scalar::<_, i64>(
                 "SELECT last_order FROM pull_review_submission_order WHERE id = 1 FOR UPDATE",
             )
@@ -2850,6 +3249,7 @@ pub async fn insert_pull_review(
                 .begin()
                 .await
                 .map_err(|e| format!("begin pull review transaction failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             let submission_order = sqlx::query_scalar::<_, i64>(
                 "UPDATE pull_review_submission_order SET last_order = last_order + 1 \
                  WHERE id = 1 RETURNING last_order",
@@ -3068,19 +3468,35 @@ pub async fn dismiss_pull_review(
     reason: Option<&str>,
     dismissed_at: &str,
 ) -> Result<PullReviewRow, String> {
+    let review = find_pull_review_by_id(pool, id)
+        .await?
+        .ok_or_else(|| "dismiss review failed: row missing".to_string())?;
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin dismiss review transaction failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, &review.pull_id).await?;
             sqlx::query(
                 "UPDATE pull_reviews SET state = 'dismissed', dismissed_at = $2::timestamptz, dismiss_reason = $3 WHERE id = $1",
             )
             .bind(id)
             .bind(dismissed_at)
             .bind(reason)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("dismiss review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit dismiss review failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin dismiss review transaction failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, &review.pull_id).await?;
             sqlx::query(
                 "UPDATE pull_reviews SET state = 'dismissed',
                  dismissed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
@@ -3089,20 +3505,31 @@ pub async fn dismiss_pull_review(
             .bind(dismissed_at)
             .bind(reason)
             .bind(id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("dismiss review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit dismiss review failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin dismiss review transaction failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, &review.pull_id).await?;
             sqlx::query(
                 "UPDATE pull_reviews SET state = 'dismissed', dismissed_at = ?2, dismiss_reason = ?3 WHERE id = ?1",
             )
             .bind(id)
             .bind(dismissed_at)
             .bind(reason)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("dismiss review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit dismiss review failed: {e}"))?;
         }
     }
     find_pull_review_by_id(pool, id)
@@ -3840,20 +4267,33 @@ pub async fn link_pull_comments_to_review(
         return Ok(());
     }
     match pool {
-        DbPool::Postgres(p) => sqlx::query(
-            "UPDATE pull_comments SET review_id = $1, pending = FALSE \
-             WHERE pull_id = $2 AND author_id = $3 AND review_id IS NULL \
-             AND id = ANY($4)",
-        )
-        .bind(review_id)
-        .bind(pull_id)
-        .bind(author_id)
-        .bind(comment_ids)
-        .execute(p)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("link pull comments to review failed: {e}")),
+        DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin link review comments failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
+            sqlx::query(
+                "UPDATE pull_comments SET review_id = $1, pending = FALSE \
+                 WHERE pull_id = $2 AND author_id = $3 AND review_id IS NULL AND id = ANY($4)",
+            )
+            .bind(review_id)
+            .bind(pull_id)
+            .bind(author_id)
+            .bind(comment_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit link review comments failed: {e}"))?;
+        }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin link review comments failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             let in_list = crate::dialect::in_placeholders(
                 crate::dialect::Dialect::MySql,
                 4,
@@ -3861,20 +4301,26 @@ pub async fn link_pull_comments_to_review(
             );
             let q_str = format!(
                 "UPDATE pull_comments SET review_id = ?, pending = 0 \
-                 WHERE pull_id = ? AND author_id = ? AND review_id IS NULL \
-                 AND id IN ({in_list})"
+                 WHERE pull_id = ? AND author_id = ? AND review_id IS NULL AND id IN ({in_list})"
             );
             let q = sqlx::query(sqlx::AssertSqlSafe(&*q_str))
                 .bind(review_id)
                 .bind(pull_id)
                 .bind(author_id);
             let q = comment_ids.iter().fold(q, |q, id| q.bind(id));
-            q.execute(p)
+            q.execute(&mut *tx)
                 .await
-                .map(|_| ())
-                .map_err(|e| format!("link pull comments to review failed: {e}"))
+                .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit link review comments failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin link review comments failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             let in_list = crate::dialect::in_placeholders(
                 crate::dialect::Dialect::Sqlite,
                 4,
@@ -3882,20 +4328,22 @@ pub async fn link_pull_comments_to_review(
             );
             let q_str = format!(
                 "UPDATE pull_comments SET review_id = ?1, pending = 0 \
-                 WHERE pull_id = ?2 AND author_id = ?3 AND review_id IS NULL \
-                 AND id IN ({in_list})"
+                 WHERE pull_id = ?2 AND author_id = ?3 AND review_id IS NULL AND id IN ({in_list})"
             );
             let q = sqlx::query(sqlx::AssertSqlSafe(&*q_str))
                 .bind(review_id)
                 .bind(pull_id)
                 .bind(author_id);
             let q = comment_ids.iter().fold(q, |q, id| q.bind(id));
-            q.execute(p)
+            q.execute(&mut *tx)
                 .await
-                .map(|_| ())
-                .map_err(|e| format!("link pull comments to review failed: {e}"))
+                .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit link review comments failed: {e}"))?;
         }
     }
+    Ok(())
 }
 
 /// Latest non-dismissed review commit SHA for (pull, author) — backs

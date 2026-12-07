@@ -719,6 +719,11 @@ pub fn rollup_suite_state(runs: &[CheckRunRow]) -> (String, Option<String>) {
 pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<CheckRunRow, String> {
     match pool {
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_sqlite(&mut tx, r.repository_id, r.head_sha).await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -742,11 +747,20 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_postgres(&mut tx, r.repository_id, r.head_sha)
+                .await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -770,11 +784,19 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_mysql(&mut tx, r.repository_id, r.head_sha).await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -798,9 +820,12 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
     }
     find_check_run(pool, r.id)
@@ -808,7 +833,6 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
         .ok_or_else(|| "check run missing after insert".into())
 }
 
-/// Check run by id.
 pub async fn find_check_run(pool: &DbPool, id: &str) -> Result<Option<CheckRunRow>, String> {
     let cols = run_cols_for(pool);
     let ph = match pool {
@@ -1021,6 +1045,9 @@ pub async fn update_check_run(
     patch: &CheckRunPatch<'_>,
 ) -> Result<CheckRunRow, String> {
     let now = now_expr(pool);
+    let existing = find_check_run(pool, id)
+        .await?
+        .ok_or_else(|| "check run missing before update".to_string())?;
     macro_rules! build {
         ($ty:ty) => {{
             let mut qb = sqlx::QueryBuilder::<$ty>::new("UPDATE check_runs SET ");
@@ -1064,25 +1091,64 @@ pub async fn update_check_run(
     }
     match pool {
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_sqlite(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
             build!(sqlx::Sqlite)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_postgres(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
             build!(sqlx::Postgres)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_mysql(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
             build!(sqlx::MySql)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
     }
     find_check_run(pool, id)

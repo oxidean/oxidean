@@ -250,6 +250,11 @@ pub async fn emit_pull_queue_event(
     .await;
 }
 
+enum FormGroupAttempt {
+    Done(Option<Box<MergeGroupRow>>),
+    Retry,
+}
+
 /// Form the next `checking` group for a train — no-op while one is already
 /// checking (entries wait; they join the *next* group, GitHub parity) or
 /// when nothing is queued. Returns the formed group.
@@ -259,6 +264,21 @@ pub async fn form_group(
     base_ref: &str,
     actor: Option<&UserRow>,
 ) -> Result<Option<MergeGroupRow>, AppError> {
+    for _ in 0..2 {
+        match form_group_once(deps, scope, base_ref, actor).await? {
+            FormGroupAttempt::Done(group) => return Ok(group.map(|group| *group)),
+            FormGroupAttempt::Retry => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn form_group_once(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    base_ref: &str,
+    actor: Option<&UserRow>,
+) -> Result<FormGroupAttempt, AppError> {
     if deps
         .db
         .find_checking_merge_group(&scope.repo_id, base_ref)
@@ -266,7 +286,7 @@ pub async fn form_group(
         .map_err(db_err)?
         .is_some()
     {
-        return Ok(None);
+        return Ok(FormGroupAttempt::Done(None));
     }
     let pending: Vec<MergeQueueEntryRow> = deps
         .db
@@ -277,7 +297,7 @@ pub async fn form_group(
         .filter(|e| e.group_id.is_none())
         .collect();
     if pending.is_empty() {
-        return Ok(None);
+        return Ok(FormGroupAttempt::Done(None));
     }
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let base_sha = deps
@@ -345,7 +365,7 @@ pub async fn form_group(
         }
     }
     if survivors.is_empty() {
-        return Ok(None);
+        return Ok(FormGroupAttempt::Done(None));
     }
 
     let group_id = uuid::Uuid::new_v4().to_string();
@@ -375,7 +395,7 @@ pub async fn form_group(
                 .map_err(db_err)?
                 .is_some()
             {
-                return Ok(None);
+                return Ok(FormGroupAttempt::Done(None));
             }
             return Err(db_err(e));
         }
@@ -386,10 +406,15 @@ pub async fn form_group(
     }
     let mut pull_numbers = Vec::with_capacity(survivors.len());
     for (entry, pull, chain_sha) in &survivors {
-        deps.db
-            .set_entry_group_and_chain(&entry.id, Some(&group_id), chain_sha)
+        let attached = deps
+            .db
+            .set_entry_group_and_chain(&entry.id, None, Some(&group_id), chain_sha)
             .await
             .map_err(db_err)?;
+        if !attached {
+            destroy_group_contents(deps, scope, &group, true).await?;
+            return Ok(FormGroupAttempt::Retry);
+        }
         pull_numbers.push(pull.number);
     }
 
@@ -402,7 +427,7 @@ pub async fn form_group(
         actor,
     )
     .await;
-    Ok(Some(group))
+    Ok(FormGroupAttempt::Done(Some(Box::new(group))))
 }
 
 /// `merge_group` webhook + `on: merge_group` lifecycle. `checks_requested`
@@ -484,7 +509,6 @@ pub async fn remove_entry(
     sender_login: &str,
     sender_id: &str,
 ) -> Result<MergeQueueEntryRow, AppError> {
-    let rode_group = entry.group_id.clone();
     let entry = deps
         .db
         .set_merge_queue_entry_state(&entry.id, "dequeued", reason)
@@ -506,8 +530,8 @@ pub async fn remove_entry(
         )
         .await;
     }
-    if let Some(gid) = rode_group {
-        if let Some(group) = deps.db.find_merge_group(&gid).await.map_err(db_err)? {
+    if let Some(gid) = entry.group_id.as_deref() {
+        if let Some(group) = deps.db.find_merge_group(gid).await.map_err(db_err)? {
             if group.state == "checking" {
                 destroy_group(deps, scope, &group, true).await?;
             }
@@ -527,15 +551,25 @@ pub async fn destroy_group(
     group: &MergeGroupRow,
     keep_entries: bool,
 ) -> Result<(), AppError> {
+    if destroy_group_contents(deps, scope, group, keep_entries).await? {
+        form_group(deps, scope, &group.base_ref, None).await?;
+    }
+    Ok(())
+}
+
+async fn destroy_group_contents(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    group: &MergeGroupRow,
+    keep_entries: bool,
+) -> Result<bool, AppError> {
     let destroyed = deps
         .db
         .destroy_merge_group_if_unclaimed(&group.id)
         .await
         .map_err(db_err)?;
     if !destroyed {
-        // A competing lander either owns the claims or already won a terminal
-        // transition. Never let a stale destroyer tear down a published group.
-        return Ok(());
+        return Ok(false);
     }
     let entries = deps
         .db
@@ -547,7 +581,7 @@ pub async fn destroy_group(
     for entry in entries {
         if keep_entries {
             deps.db
-                .set_entry_group_and_chain(&entry.id, None, "")
+                .set_entry_group_and_chain(&entry.id, Some(&group.id), None, "")
                 .await
                 .map_err(db_err)?;
         } else {
@@ -569,8 +603,7 @@ pub async fn destroy_group(
             }
         }
     }
-    form_group(deps, scope, &group.base_ref, None).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Land a verified group: claim every member together, publish the tested
@@ -983,13 +1016,15 @@ pub async fn dequeue_entry_for_pull(
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        let rode_group = entry.group_id.clone();
-        let updated = deps
+        let Some(updated) = deps
             .db
             .set_merge_queue_entry_state(&entry.id, "dequeued", reason)
             .await
-            .map_err(db_err)?;
-        if updated.is_none_or(|updated| updated.state != "dequeued") {
+            .map_err(db_err)?
+        else {
+            return Ok(());
+        };
+        if updated.state != "dequeued" {
             // The group's all-or-none publisher owns the pull; do not detach
             // its queue entry while Git publication is in flight.
             return Ok(());
@@ -1004,8 +1039,8 @@ pub async fn dequeue_entry_for_pull(
             sender_id,
         )
         .await;
-        if let Some(gid) = rode_group {
-            if let Some(group) = deps.db.find_merge_group(&gid).await.map_err(db_err)? {
+        if let Some(gid) = updated.group_id.as_deref() {
+            if let Some(group) = deps.db.find_merge_group(gid).await.map_err(db_err)? {
                 if group.state == "checking" {
                     destroy_group(deps, &scope, &group, true).await?;
                 }

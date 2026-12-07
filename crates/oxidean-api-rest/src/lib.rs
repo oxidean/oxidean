@@ -223,9 +223,11 @@ fn status_for_error(err: &AppError) -> StatusCode {
         }
         "db.not_configured" => StatusCode::SERVICE_UNAVAILABLE,
         "rpc.payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "pull.merge_conflict" | "release.tag_taken" | "auth.taken" | "email.taken" => {
-            StatusCode::CONFLICT
-        }
+        "pull.merge_conflict"
+        | "pull.merge_in_progress"
+        | "release.tag_taken"
+        | "auth.taken"
+        | "email.taken" => StatusCode::CONFLICT,
         "repo.branch_protection" => StatusCode::FORBIDDEN,
         _ => {
             if code.ends_with("forbidden") {

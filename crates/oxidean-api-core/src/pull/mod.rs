@@ -41,6 +41,11 @@ pub fn db_err(e: String) -> AppError {
             "db.not_configured",
             "no database configured for this instance",
         )
+    } else if e == oxidean_db::PULL_MERGE_IN_PROGRESS {
+        AppError::new(
+            "pull.merge_in_progress",
+            "merge publication is in progress; retry",
+        )
     } else {
         tracing::error!("pull db error: {e}");
         AppError::new("pull.internal", "pull operation failed")

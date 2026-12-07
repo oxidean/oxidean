@@ -1,5 +1,7 @@
 //! Uniform database adapter boundary — the only place dialect branching is allowed (D-08).
 
+pub const PULL_MERGE_IN_PROGRESS: &str = "pull merge publication is in progress";
+
 pub mod actions;
 pub mod actions_cache;
 pub mod admin;
@@ -3118,11 +3120,18 @@ impl Database {
     pub async fn set_entry_group_and_chain(
         &self,
         entry_id: &str,
+        expected_group_id: Option<&str>,
         group_id: Option<&str>,
         chain_sha: &str,
-    ) -> Result<(), String> {
-        merge_queue::set_entry_group_and_chain(self.require_pool()?, entry_id, group_id, chain_sha)
-            .await
+    ) -> Result<bool, String> {
+        merge_queue::set_entry_group_and_chain(
+            self.require_pool()?,
+            entry_id,
+            expected_group_id,
+            group_id,
+            chain_sha,
+        )
+        .await
     }
 
     pub async fn insert_merge_group(
