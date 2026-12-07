@@ -14,7 +14,9 @@ mod review_order;
 pub use review_order::latest_unambiguous_reviews_by_author;
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
 use oxidean_core::{
     AppError, CreatePullRequest, IssueAssigneePublic, LabelPublic, MergeMethod,
@@ -34,6 +36,7 @@ use crate::webhook::payloads;
 
 const TITLE_MAX_CHARS: usize = 1_024;
 const BODY_MAX_CHARS: usize = 65_536;
+pub const PULL_MERGE_IN_PROGRESS: &str = oxidean_db::PULL_MERGE_IN_PROGRESS;
 
 pub fn db_err(e: String) -> AppError {
     if e == "database not configured" {
@@ -41,7 +44,7 @@ pub fn db_err(e: String) -> AppError {
             "db.not_configured",
             "no database configured for this instance",
         )
-    } else if e == oxidean_db::PULL_MERGE_IN_PROGRESS {
+    } else if e == PULL_MERGE_IN_PROGRESS {
         AppError::new(
             "pull.merge_in_progress",
             "merge publication is in progress; retry",
@@ -49,6 +52,25 @@ pub fn db_err(e: String) -> AppError {
     } else {
         tracing::error!("pull db error: {e}");
         AppError::new("pull.internal", "pull operation failed")
+    }
+}
+
+/// Retry gate writes after an in-flight merge publication releases its claim.
+pub async fn retry_merge_gate_write<T, F, Fut>(mut write: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        match write().await {
+            Err(error)
+                if error == PULL_MERGE_IN_PROGRESS && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -428,7 +450,15 @@ pub async fn synchronize_pull_after_head_move(
         )
         .await?;
     }
-    let auto_merge_disarmed = db.update_pull_head_sha(&pull.id, new_head_sha).await?;
+    let auto_merge_disarmed =
+        retry_merge_gate_write(|| db.update_pull_head_sha(&pull.id, new_head_sha)).await?;
+    let current = db
+        .find_pull_by_id(&pull.id)
+        .await?
+        .ok_or_else(|| "pull missing after head update".to_string())?;
+    if current.state != "open" {
+        return Ok(current);
+    }
     if auto_merge_disarmed {
         if let Some(scope) = crate::merge_queue::repo_coords(db, &pull.repo_id).await {
             if let Some(updated) = db.find_pull_by_id(&pull.id).await? {

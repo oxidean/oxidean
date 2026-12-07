@@ -191,6 +191,11 @@ async fn execute_claimed(
         let msg = e.to_string().to_lowercase();
         if msg.contains("conflict") {
             AppError::new("pull.merge_conflict", "merge conflict")
+        } else if msg.contains("no changes to squash") {
+            AppError::new(
+                "pull.empty_squash",
+                "pull request contains no changes to merge",
+            )
         } else {
             AppError::new("pull.merge_failed", format!("merge failed: {e}"))
         }

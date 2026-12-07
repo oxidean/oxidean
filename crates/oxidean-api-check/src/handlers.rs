@@ -687,27 +687,26 @@ pub async fn runs_create(
 
     let run_id = Uuid::new_v4().to_string();
     let output = req.output.unwrap_or_default();
-    let row = ctx
-        .db
-        .insert_check_run(&oxidean_db::checks::NewCheckRun {
-            id: &run_id,
-            repository_id: &accessible.row.id,
-            check_suite_id: &suite.id,
-            name: &check_name,
-            head_sha: &sha,
-            status: &status,
-            conclusion: req.conclusion.as_deref(),
-            details_url: req.details_url.as_deref(),
-            external_id: req.external_id.as_deref(),
-            output_title: output.title.as_deref(),
-            output_summary: output.summary.as_deref(),
-            output_text: output.text.as_deref(),
-            job_id: None,
-            run_id: None,
-            creator_id: Some(&user.id),
-            started_at: req.started_at.as_deref(),
-            completed_at: req.completed_at.as_deref(),
-        })
+    let new_run = oxidean_db::checks::NewCheckRun {
+        id: &run_id,
+        repository_id: &accessible.row.id,
+        check_suite_id: &suite.id,
+        name: &check_name,
+        head_sha: &sha,
+        status: &status,
+        conclusion: req.conclusion.as_deref(),
+        details_url: req.details_url.as_deref(),
+        external_id: req.external_id.as_deref(),
+        output_title: output.title.as_deref(),
+        output_summary: output.summary.as_deref(),
+        output_text: output.text.as_deref(),
+        job_id: None,
+        run_id: None,
+        creator_id: Some(&user.id),
+        started_at: req.started_at.as_deref(),
+        completed_at: req.completed_at.as_deref(),
+    };
+    let row = oxidean_api_core::pull::retry_merge_gate_write(|| ctx.db.insert_check_run(&new_run))
         .await
         .map_err(db_err)?;
 
@@ -785,25 +784,22 @@ pub async fn runs_update(
     }
 
     let output = req.output.unwrap_or_default();
-    let stored = ctx
-        .db
-        .update_check_run(
-            &row.id,
-            &oxidean_db::checks::CheckRunPatch {
-                name: req.check_name.as_deref(),
-                status: req.status.as_deref(),
-                conclusion: req.conclusion.as_ref().map(|c| c.as_deref()),
-                details_url: req.details_url.as_ref().map(|v| v.as_deref()),
-                external_id: req.external_id.as_ref().map(|v| v.as_deref()),
-                output_title: output.title.as_ref().map(|v| Some(v.as_str())),
-                output_summary: output.summary.as_ref().map(|v| Some(v.as_str())),
-                output_text: output.text.as_ref().map(|v| Some(v.as_str())),
-                started_at: req.started_at.as_ref().map(|v| v.as_deref()),
-                completed_at: req.completed_at.as_ref().map(|v| v.as_deref()),
-            },
-        )
-        .await
-        .map_err(db_err)?;
+    let patch = oxidean_db::checks::CheckRunPatch {
+        name: req.check_name.as_deref(),
+        status: req.status.as_deref(),
+        conclusion: req.conclusion.as_ref().map(|c| c.as_deref()),
+        details_url: req.details_url.as_ref().map(|v| v.as_deref()),
+        external_id: req.external_id.as_ref().map(|v| v.as_deref()),
+        output_title: output.title.as_ref().map(|v| Some(v.as_str())),
+        output_summary: output.summary.as_ref().map(|v| Some(v.as_str())),
+        output_text: output.text.as_ref().map(|v| Some(v.as_str())),
+        started_at: req.started_at.as_ref().map(|v| v.as_deref()),
+        completed_at: req.completed_at.as_ref().map(|v| v.as_deref()),
+    };
+    let stored =
+        oxidean_api_core::pull::retry_merge_gate_write(|| ctx.db.update_check_run(&row.id, &patch))
+            .await
+            .map_err(db_err)?;
 
     if !output.annotations.is_empty() {
         insert_annotations(ctx, &accessible.row.id, &row.id, &output.annotations).await?;

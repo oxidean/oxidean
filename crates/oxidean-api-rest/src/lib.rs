@@ -223,6 +223,7 @@ fn status_for_error(err: &AppError) -> StatusCode {
         }
         "db.not_configured" => StatusCode::SERVICE_UNAVAILABLE,
         "rpc.payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "pull.empty_squash" => StatusCode::UNPROCESSABLE_ENTITY,
         "pull.merge_conflict"
         | "pull.merge_in_progress"
         | "merge_queue.conflict"

@@ -64,16 +64,18 @@ pub async fn upsert_job_status(
     let context = status_context(workflow_name, job_key);
     let state = job_status_to_commit_state(job_status);
     let id = Uuid::new_v4().to_string();
-    db.upsert_commit_status(
-        &id,
-        repository_id,
-        head_sha,
-        &context,
-        state,
-        description,
-        target_url,
-        creator_id,
-    )
+    crate::pull::retry_merge_gate_write(|| {
+        db.upsert_commit_status(
+            &id,
+            repository_id,
+            head_sha,
+            &context,
+            state,
+            description,
+            target_url,
+            creator_id,
+        )
+    })
     .await?;
     Ok(())
 }

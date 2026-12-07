@@ -85,9 +85,8 @@ pub async fn create(
     // GIT-20: commit statuses are writes — frozen while archived.
     acl::ensure_not_archived(&accessible)?;
     let id = Uuid::new_v4().to_string();
-    let row = ctx
-        .db
-        .upsert_commit_status(
+    let row = oxidean_api_core::pull::retry_merge_gate_write(|| {
+        ctx.db.upsert_commit_status(
             &id,
             &accessible.row.id,
             req.sha.trim(),
@@ -97,8 +96,9 @@ pub async fn create(
             req.target_url.as_deref(),
             Some(user.id.as_str()),
         )
-        .await
-        .map_err(db_err)?;
+    })
+    .await
+    .map_err(db_err)?;
     // `on: status` — a commit status was posted through the API. Actions'
     // own status publisher writes rows directly (never through this RPC), so
     // job-token recursion can't occur here.

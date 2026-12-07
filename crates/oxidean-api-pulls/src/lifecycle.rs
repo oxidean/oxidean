@@ -467,10 +467,11 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         .await
         .map_err(db_err)?;
     if head_changed {
-        ctx.db
-            .update_pull_head_sha(&row.id, &new_head_sha)
-            .await
-            .map_err(db_err)?;
+        oxidean_api_core::pull::retry_merge_gate_write(|| {
+            ctx.db.update_pull_head_sha(&row.id, &new_head_sha)
+        })
+        .await
+        .map_err(db_err)?;
         // API-06: refresh refs/pull/{N}/head (same-repo refresh — object present).
         if let Ok(bare) = bare_repo_path(
             &ctx.repos_dir,

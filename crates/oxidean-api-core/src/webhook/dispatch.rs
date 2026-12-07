@@ -981,28 +981,26 @@ async fn project_check_run_for_job(
         Some(r) => r,
         None => {
             let run_row_id = Uuid::new_v4().to_string();
-            match db
-                .insert_check_run(&oxidean_db::checks::NewCheckRun {
-                    id: &run_row_id,
-                    repository_id: &run.repository_id,
-                    check_suite_id: &suite.id,
-                    name: &job.name,
-                    head_sha: &run.head_sha,
-                    status: check_status,
-                    conclusion,
-                    details_url: None,
-                    external_id: None,
-                    output_title: None,
-                    output_summary: None,
-                    output_text: None,
-                    job_id: Some(&job.id),
-                    run_id: Some(&run.id),
-                    creator_id: run.triggered_by.as_deref(),
-                    started_at: job.started_at.as_deref(),
-                    completed_at: job.finished_at.as_deref(),
-                })
-                .await
-            {
+            let new_run = oxidean_db::checks::NewCheckRun {
+                id: &run_row_id,
+                repository_id: &run.repository_id,
+                check_suite_id: &suite.id,
+                name: &job.name,
+                head_sha: &run.head_sha,
+                status: check_status,
+                conclusion,
+                details_url: None,
+                external_id: None,
+                output_title: None,
+                output_summary: None,
+                output_text: None,
+                job_id: Some(&job.id),
+                run_id: Some(&run.id),
+                creator_id: run.triggered_by.as_deref(),
+                started_at: job.started_at.as_deref(),
+                completed_at: job.finished_at.as_deref(),
+            };
+            match crate::pull::retry_merge_gate_write(|| db.insert_check_run(&new_run)).await {
                 Ok(r) => {
                     emit_check_run_webhook(db, &r, "created", &env_name).await;
                     // Legs born terminal (skipped/failed-at-emit) land
@@ -1026,18 +1024,14 @@ async fn project_check_run_for_job(
     let mut stored = row;
     if transitioned {
         let was_completed = stored.status == "completed";
-        match db
-            .update_check_run(
-                &stored.id,
-                &oxidean_db::checks::CheckRunPatch {
-                    status: Some(check_status),
-                    conclusion: Some(conclusion),
-                    started_at: Some(job.started_at.as_deref()),
-                    completed_at: Some(job.finished_at.as_deref()),
-                    ..Default::default()
-                },
-            )
-            .await
+        let patch = oxidean_db::checks::CheckRunPatch {
+            status: Some(check_status),
+            conclusion: Some(conclusion),
+            started_at: Some(job.started_at.as_deref()),
+            completed_at: Some(job.finished_at.as_deref()),
+            ..Default::default()
+        };
+        match crate::pull::retry_merge_gate_write(|| db.update_check_run(&stored.id, &patch)).await
         {
             Ok(r) => stored = r,
             Err(e) => {

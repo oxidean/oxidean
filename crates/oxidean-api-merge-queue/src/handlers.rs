@@ -241,6 +241,8 @@ pub async fn enqueue(
             // enqueue landing between our check and INSERT surfaces here.
             if e.contains("unique") || e.contains("UNIQUE") {
                 conflict("pull request is already queued")
+            } else if e == oxidean_api_core::pull::PULL_MERGE_IN_PROGRESS {
+                conflict("merge publication is in progress; retry")
             } else {
                 db_err(e)
             }

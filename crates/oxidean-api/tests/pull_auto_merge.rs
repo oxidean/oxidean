@@ -1231,3 +1231,61 @@ async fn auto_merge_draft_waits_on_unprotected_base() {
     let merged = get_pull(&t, &cookie, "amdraftopen", "core", number).await;
     assert_eq!(merged["state"], "merged", "{merged}");
 }
+
+#[tokio::test]
+async fn merge_gate_write_retries_after_claim_release() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "am-retry@ex.com", "amretry", "core").await;
+    let _pr = open_pr(&t, &cookie, "amretry", "core").await;
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let claim_id = "merge-claim";
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            claim_id,
+        )
+        .await
+        .unwrap());
+
+    let db = t.db.clone();
+    let write_repo_id = repo_id.clone();
+    let head_sha = pull.head_sha.clone();
+    let write = tokio::spawn(async move {
+        oxidean_api_core::pull::retry_merge_gate_write(|| {
+            db.upsert_commit_status(
+                "retry-status",
+                &write_repo_id,
+                &head_sha,
+                "ci/retry",
+                "success",
+                "passed",
+                None,
+                None,
+            )
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    t.db.release_pull_merge_claim(&pull.id, claim_id)
+        .await
+        .unwrap();
+
+    assert!(write.await.unwrap().is_ok());
+    let statuses =
+        t.db.list_commit_statuses(&repo_id, &pull.head_sha)
+            .await
+            .unwrap();
+    assert!(statuses
+        .iter()
+        .any(|status| status.context == "ci/retry" && status.state == "success"));
+}
