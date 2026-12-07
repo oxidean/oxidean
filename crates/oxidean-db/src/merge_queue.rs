@@ -212,6 +212,11 @@ pub async fn insert_merge_queue_entry(
 ) -> Result<MergeQueueEntryRow, String> {
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO merge_queue_entries
                    (id, repo_id, pull_id, pull_number, base_ref, position, state, enqueued_by)
@@ -226,11 +231,19 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_number)
             .bind(base_ref)
             .bind(enqueued_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             // MySQL bars the target table in the INSERT…SELECT source — the
             // derived table materializes it first. `queued_pull` is a
             // maintained (not generated) column: generated expressions cannot
@@ -251,11 +264,19 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_id)
             .bind(repo_id)
             .bind(base_ref)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO merge_queue_entries
                    (id, repo_id, pull_id, pull_number, base_ref, position, state, enqueued_by)
@@ -270,9 +291,12 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_number)
             .bind(base_ref)
             .bind(enqueued_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
     }
     find_merge_queue_entry(pool, id)

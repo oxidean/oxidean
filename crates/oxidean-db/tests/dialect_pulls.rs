@@ -1309,6 +1309,17 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     )
     .await
     .expect("insert commit status");
+    let before_attach = db
+        .insert_merge_queue_entry(
+            "mq-before-attach",
+            &repo.id,
+            &pull.id,
+            pull.number,
+            "race-before",
+            &user.id,
+        )
+        .await
+        .expect("insert before-attach entry");
     let claim_id = format!("claim-{nonce}");
     assert!(db
         .claim_pull_merge(
@@ -1322,6 +1333,32 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .await
         .expect("claim pull"));
 
+    assert_eq!(
+        db.update_pull_fields(
+            &pull.id,
+            &pull.title,
+            &pull.body,
+            pull.draft,
+            &pull.base_ref,
+            &pull.base_sha,
+        )
+        .await
+        .expect_err("pull updates must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert_eq!(
+        db.insert_merge_queue_entry(
+            &format!("queue-{nonce}"),
+            &repo.id,
+            &pull.id,
+            number,
+            "main",
+            &user.id,
+        )
+        .await
+        .expect_err("queue admission must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
     assert_eq!(
         db.insert_pull_review(
             &format!("new-review-{nonce}"),
@@ -1480,17 +1517,6 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         Some("success")
     );
 
-    let before_attach = db
-        .insert_merge_queue_entry(
-            "mq-before-attach",
-            &repo.id,
-            &pull.id,
-            pull.number,
-            "race-before",
-            &user.id,
-        )
-        .await
-        .expect("insert before-attach entry");
     let before_group = db
         .insert_merge_group(
             "mq-before-group",
