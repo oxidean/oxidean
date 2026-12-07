@@ -1761,7 +1761,7 @@ impl Database {
         draft: bool,
         base_ref: &str,
         base_sha: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::update_fields(
             self.require_pool()?,
             id,
@@ -2186,6 +2186,39 @@ impl Database {
             require_code_owner_reviews,
         )
         .await
+    }
+
+    pub async fn insert_pull_review_with_comments(
+        &self,
+        id: &str,
+        pull_id: &str,
+        author_id: &str,
+        state: &str,
+        body: &str,
+        commit_sha: Option<&str>,
+        comment_ids: &[String],
+    ) -> Result<PullReviewRow, String> {
+        let row = pulls::insert_pull_review_with_comments(
+            self.require_pool()?,
+            id,
+            pull_id,
+            author_id,
+            state,
+            body,
+            commit_sha,
+            comment_ids,
+        )
+        .await?;
+        let _ = contribution_days::bump_for_pull(
+            self.require_pool()?,
+            author_id,
+            pull_id,
+            contribution_days::day_of(&row.submitted_at),
+            "review",
+            1,
+        )
+        .await;
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]

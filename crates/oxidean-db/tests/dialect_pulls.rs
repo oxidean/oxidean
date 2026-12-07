@@ -1297,6 +1297,57 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         })
         .await
         .expect("insert check run");
+    assert!(db
+        .set_pull_auto_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            "squash",
+            &user.id,
+            None,
+            None,
+        )
+        .await
+        .expect("arm pull"));
+    assert!(!db
+        .update_pull_head_sha(&pull.id, &pull.head_sha)
+        .await
+        .expect("repeat unchanged head"));
+    assert!(db
+        .find_pull_by_id(&pull.id)
+        .await
+        .expect("read pull after unchanged head")
+        .expect("pull remains")
+        .auto_merge_method
+        .is_some());
+    assert!(db
+        .update_pull_fields(
+            &pull.id,
+            &pull.title,
+            &pull.body,
+            pull.draft,
+            "release",
+            &pull.base_sha,
+        )
+        .await
+        .expect("retarget disarms auto-merge"));
+    assert!(db
+        .find_pull_by_id(&pull.id)
+        .await
+        .expect("read retargeted pull")
+        .expect("pull remains")
+        .auto_merge_method
+        .is_none());
+    db.update_pull_fields(
+        &pull.id,
+        &pull.title,
+        &pull.body,
+        pull.draft,
+        &pull.base_ref,
+        &pull.base_sha,
+    )
+    .await
+    .expect("restore pull base");
     db.upsert_commit_status(
         &format!("status-{nonce}"),
         &repo.id,
@@ -1332,6 +1383,34 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         )
         .await
         .expect("claim pull"));
+
+    let review_id = format!("review-submit-{nonce}");
+    assert_eq!(
+        db.insert_pull_review_with_comments(
+            &review_id,
+            &pull.id,
+            &user.id,
+            "commented",
+            "pending comment submission",
+            Some(&pull.head_sha),
+            &[pending_comment.id.clone()],
+        )
+        .await
+        .expect_err("review submission must be rejected during publication"),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
+    assert!(db
+        .find_pull_review_by_id(&review_id)
+        .await
+        .expect("read rejected review")
+        .is_none());
+    let unchanged_comment = db
+        .find_pull_comment_by_id(&pending_comment.id)
+        .await
+        .expect("read pending comment")
+        .expect("pending comment remains");
+    assert!(unchanged_comment.pending);
+    assert!(unchanged_comment.review_id.is_none());
 
     assert_eq!(
         db.update_pull_fields(

@@ -42,7 +42,7 @@ pub async fn list(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullListResp
             return Err(AppError::new(
                 "rpc.bad_input",
                 format!("invalid pull state filter: {other}"),
-            ))
+            ));
         }
     };
     let offset = req.offset.unwrap_or(0);
@@ -462,12 +462,13 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     let head_changed = new_head_sha != row.head_sha;
     let base_changed = base_ref != row.base_ref || base_sha != row.base_sha;
 
-    ctx.db
+    let mut auto_merge_disarmed = ctx
+        .db
         .update_pull_fields(&row.id, &title, &body, draft, &base_ref, &base_sha)
         .await
         .map_err(db_err)?;
     if head_changed {
-        oxidean_api_core::pull::retry_merge_gate_write(|| {
+        auto_merge_disarmed |= oxidean_api_core::pull::retry_merge_gate_write(|| {
             ctx.db.update_pull_head_sha(&row.id, &new_head_sha)
         })
         .await
@@ -493,24 +494,22 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             .await
             .map_err(db_err)?;
     }
-    if head_changed || base_ref != row.base_ref {
-        // COL-07: retarget or head-move disarms auto-merge — the gate
-        // evaluated a different change.
+    let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+    if auto_merge_disarmed {
         let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
-        oxidean_api_core::auto_merge::disable_for_pull(
+        oxidean_api_core::auto_merge::emit_disabled_for_pull(
             &ctx.db,
             ctx.git.as_ref(),
             &ctx.repos_dir,
             &ctx.env_name,
             oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx),
             &scope,
-            &row,
+            &updated,
             &user.username,
             &user.id,
         )
-        .await?;
+        .await;
     }
-    let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if head_changed || base_changed {
         if let Err(error) = oxidean_api_core::pull::refresh_codeowners_review_requests(
             &ctx.db,

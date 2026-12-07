@@ -461,19 +461,25 @@ pub async fn synchronize_pull_after_head_move(
     }
     if auto_merge_disarmed {
         if let Some(scope) = crate::merge_queue::repo_coords(db, &pull.repo_id).await {
-            if let Some(updated) = db.find_pull_by_id(&pull.id).await? {
-                crate::auto_merge::emit_disabled_for_pull(
-                    db,
-                    git,
-                    repos_dir,
-                    env_name,
-                    job_token_actor,
-                    &scope,
-                    &updated,
-                    actor_login,
-                    actor_id,
-                )
-                .await;
+            match db.find_pull_by_id(&pull.id).await {
+                Ok(Some(updated)) => {
+                    crate::auto_merge::emit_disabled_for_pull(
+                        db,
+                        git,
+                        repos_dir,
+                        env_name,
+                        job_token_actor,
+                        &scope,
+                        &updated,
+                        actor_login,
+                        actor_id,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, pull = %pull.id, "auto-merge disabled event lookup failed");
+                }
+                Ok(None) => {}
             }
         }
     }

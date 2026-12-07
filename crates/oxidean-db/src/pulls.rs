@@ -1595,7 +1595,7 @@ pub async fn update_fields(
     draft: bool,
     base_ref: &str,
     base_sha: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let draft_i: i64 = if draft { 1 } else { 0 };
     match pool {
         DbPool::Sqlite(p) => {
@@ -1604,12 +1604,25 @@ pub async fn update_fields(
                 .await
                 .map_err(|e| format!("begin update pull failed: {e}"))?;
             lock_pull_merge_gate_sqlite(&mut tx, id).await?;
-            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id)
+            let current = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT base_ref, auto_merge_method FROM pull_requests WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read pull before update failed: {e}"))?;
+            let retargeted = current
+                .as_ref()
+                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let disarmed =
+                retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
+            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
                 .map_err(|e| format!("commit update pull failed: {e}"))?;
+            Ok(disarmed)
         }
         DbPool::Postgres(p) => {
             let mut tx = p
@@ -1617,12 +1630,25 @@ pub async fn update_fields(
                 .await
                 .map_err(|e| format!("begin update pull failed: {e}"))?;
             lock_pull_merge_gate_postgres(&mut tx, id).await?;
-            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, updated_at = now() WHERE id = $6 AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id)
+            let current = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT base_ref, auto_merge_method FROM pull_requests WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read pull before update failed: {e}"))?;
+            let retargeted = current
+                .as_ref()
+                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let disarmed =
+                retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
+            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
                 .map_err(|e| format!("commit update pull failed: {e}"))?;
+            Ok(disarmed)
         }
         DbPool::MySql(p) => {
             let mut tx = p
@@ -1630,15 +1656,27 @@ pub async fn update_fields(
                 .await
                 .map_err(|e| format!("begin update pull failed: {e}"))?;
             lock_pull_merge_gate_mysql(&mut tx, id).await?;
-            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id)
+            let current = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT base_ref, auto_merge_method FROM pull_requests WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read pull before update failed: {e}"))?;
+            let retargeted = current
+                .as_ref()
+                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let disarmed =
+                retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
+            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(retargeted).bind(retargeted).bind(retargeted).bind(retargeted).bind(id)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
                 .map_err(|e| format!("commit update pull failed: {e}"))?;
+            Ok(disarmed)
         }
     }
-    Ok(())
 }
 
 /// Atomically reserve an open pull for merge publication. Auto-merge callers
@@ -3237,6 +3275,20 @@ pub async fn insert_pull_review(
     body: &str,
     commit_sha: Option<&str>,
 ) -> Result<PullReviewRow, String> {
+    insert_pull_review_with_comments(pool, id, pull_id, author_id, state, body, commit_sha, &[])
+        .await
+}
+
+pub async fn insert_pull_review_with_comments(
+    pool: &DbPool,
+    id: &str,
+    pull_id: &str,
+    author_id: &str,
+    state: &str,
+    body: &str,
+    commit_sha: Option<&str>,
+    comment_ids: &[String],
+) -> Result<PullReviewRow, String> {
     match pool {
         DbPool::Postgres(p) => {
             let mut tx = p
@@ -3265,6 +3317,22 @@ pub async fn insert_pull_review(
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull review failed: {e}"))?;
+            if !comment_ids.is_empty() {
+                let linked = sqlx::query(
+                    "UPDATE pull_comments SET review_id = $1, pending = FALSE \
+                     WHERE pull_id = $2 AND author_id = $3 AND review_id IS NULL AND id = ANY($4)",
+                )
+                .bind(id)
+                .bind(pull_id)
+                .bind(author_id)
+                .bind(comment_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+                if linked.rows_affected() != comment_ids.len() as u64 {
+                    return Err("review comments changed during submission".into());
+                }
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull review failed: {e}"))?;
@@ -3303,6 +3371,29 @@ pub async fn insert_pull_review(
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull review failed: {e}"))?;
+            if !comment_ids.is_empty() {
+                let in_list = crate::dialect::in_placeholders(
+                    crate::dialect::Dialect::MySql,
+                    4,
+                    comment_ids.len(),
+                );
+                let query = format!(
+                    "UPDATE pull_comments SET review_id = ?, pending = 0 \
+                     WHERE pull_id = ? AND author_id = ? AND review_id IS NULL AND id IN ({in_list})"
+                );
+                let query = sqlx::query(sqlx::AssertSqlSafe(&*query))
+                    .bind(id)
+                    .bind(pull_id)
+                    .bind(author_id);
+                let query = comment_ids.iter().fold(query, |query, id| query.bind(id));
+                let linked = query
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+                if linked.rows_affected() != comment_ids.len() as u64 {
+                    return Err("review comments changed during submission".into());
+                }
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull review failed: {e}"))?;
@@ -3334,6 +3425,29 @@ pub async fn insert_pull_review(
             .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert pull review failed: {e}"))?;
+            if !comment_ids.is_empty() {
+                let in_list = crate::dialect::in_placeholders(
+                    crate::dialect::Dialect::Sqlite,
+                    4,
+                    comment_ids.len(),
+                );
+                let query = format!(
+                    "UPDATE pull_comments SET review_id = ?1, pending = 0 \
+                     WHERE pull_id = ?2 AND author_id = ?3 AND review_id IS NULL AND id IN ({in_list})"
+                );
+                let query = sqlx::query(sqlx::AssertSqlSafe(&*query))
+                    .bind(id)
+                    .bind(pull_id)
+                    .bind(author_id);
+                let query = comment_ids.iter().fold(query, |query, id| query.bind(id));
+                let linked = query
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("link pull comments to review failed: {e}"))?;
+                if linked.rows_affected() != comment_ids.len() as u64 {
+                    return Err("review comments changed during submission".into());
+                }
+            }
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull review failed: {e}"))?;
@@ -3391,7 +3505,9 @@ pub async fn find_pull_review_by_id(
 pub async fn list_pull_reviews(pool: &DbPool, pull_id: &str) -> Result<Vec<PullReviewRow>, String> {
     match pool {
         DbPool::Postgres(p) => {
-            let q = format!("{PRV_SELECT_PG} WHERE pull_id = $1 ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC");
+            let q = format!(
+                "{PRV_SELECT_PG} WHERE pull_id = $1 ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC"
+            );
             let rows = sqlx::query(sqlx::AssertSqlSafe(&*q))
                 .bind(pull_id)
                 .fetch_all(p)
@@ -3404,8 +3520,9 @@ pub async fn list_pull_reviews(pool: &DbPool, pull_id: &str) -> Result<Vec<PullR
             Ok(out)
         }
         DbPool::MySql(p) => {
-            let q =
-                format!("{PRV_SELECT_MYSQL} WHERE pull_id = ? ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC");
+            let q = format!(
+                "{PRV_SELECT_MYSQL} WHERE pull_id = ? ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC"
+            );
             let rows = sqlx::query(sqlx::AssertSqlSafe(&*q))
                 .bind(pull_id)
                 .fetch_all(p)
@@ -3418,8 +3535,9 @@ pub async fn list_pull_reviews(pool: &DbPool, pull_id: &str) -> Result<Vec<PullR
             Ok(out)
         }
         DbPool::Sqlite(p) => {
-            let q =
-                format!("{PRV_SELECT_SQLITE} WHERE pull_id = ?1 ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC");
+            let q = format!(
+                "{PRV_SELECT_SQLITE} WHERE pull_id = ?1 ORDER BY CASE WHEN submission_order IS NULL THEN 0 ELSE 1 END ASC, submission_order ASC, submitted_at ASC, id ASC"
+            );
             let rows = sqlx::query(sqlx::AssertSqlSafe(&*q))
                 .bind(pull_id)
                 .fetch_all(p)
@@ -4461,8 +4579,8 @@ mod submission_order_tests {
     use super::insert_pull_review;
     use crate::pool::DbPool;
     use sqlx::{
-        sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
         Row,
+        sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     };
     use std::{sync::Arc, time::Duration};
     use tokio::sync::Barrier;

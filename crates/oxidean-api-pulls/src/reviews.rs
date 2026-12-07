@@ -139,18 +139,15 @@ pub async fn reviews_submit(
     let id = Uuid::new_v4().to_string();
     let row = ctx
         .db
-        .insert_pull_review(
+        .insert_pull_review_with_comments(
             &id,
             &pull.id,
             &user.id,
             state.as_str(),
             &body,
             Some(pull.head_sha.as_str()),
+            &comment_ids,
         )
-        .await
-        .map_err(db_err)?;
-    ctx.db
-        .link_pull_comments_to_review(&pull.id, &row.id, &user.id, &comment_ids)
         .await
         .map_err(db_err)?;
     let subject = notify::subject_for_pull(&pull);

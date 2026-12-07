@@ -276,6 +276,7 @@ pub async fn insert_merge_queue_entry(
                 .begin()
                 .await
                 .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_repo_merge_gate_sqlite(&mut tx, repo_id).await?;
             crate::pulls::lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO merge_queue_entries
@@ -1616,8 +1617,9 @@ pub async fn set_merge_group_state(
     let now = now_expr(pool);
     match pool {
         DbPool::Postgres(p) => {
-            let sql =
-                format!("UPDATE merge_groups SET state = $1, updated_at = {now} WHERE id = $2 AND state = 'checking'");
+            let sql = format!(
+                "UPDATE merge_groups SET state = $1, updated_at = {now} WHERE id = $2 AND state = 'checking'"
+            );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(id)
@@ -1642,7 +1644,9 @@ pub async fn set_merge_group_state(
                 .map_err(|e| format!("set merge_group state failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
-            let sql = format!("UPDATE merge_groups SET state = ?, updated_at = {now} WHERE id = ? AND state = 'checking'");
+            let sql = format!(
+                "UPDATE merge_groups SET state = ?, updated_at = {now} WHERE id = ? AND state = 'checking'"
+            );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(id)
