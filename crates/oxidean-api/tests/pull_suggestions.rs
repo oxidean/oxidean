@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use oxidean_api::email::{EmailSender, LogSink};
 use oxidean_api::{build_cors, router_with_state, AppState};
 use oxidean_db::Database;
+use oxidean_git::{CliGitBackend, FileChange, GitBackend};
 use tower::ServiceExt;
 
 async fn test_app(db: Database, repos_dir: std::path::PathBuf) -> axum::Router {
@@ -271,6 +272,72 @@ async fn apply_rejects_suggestion_anchored_to_previous_head() {
         &format!(
             r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"oldhead","name":"sugg_old_head","number":{number},"comment_id":"{}"}}}}"#,
             comment["data"]["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(apply["ok"], false, "stale suggestion — {apply}");
+    assert_eq!(apply["error"]["code"], "pull.suggestion_invalid");
+}
+
+#[tokio::test]
+async fn apply_rejects_suggestion_when_git_head_moves_before_pull_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("sugg_stale_pull.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+    let repos_dir = dir.path().join("repos");
+    let app = test_app(db.clone(), repos_dir.clone()).await;
+
+    let (cookie, login_v) = signup_and_login(&app, "stalepull@ex.com", "stalepull").await;
+    verify_user(&db, login_v["data"]["id"].as_str().unwrap()).await;
+    let number = setup_pr(&app, &cookie, "stalepull", "sugg_stale_pull").await;
+    let before = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.get","input":{{"owner":"stalepull","name":"sugg_stale_pull","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    let stored_head = before["data"]["head_sha"].as_str().unwrap().to_string();
+    let bare = repos_dir.join("stalepull").join("sugg_stale_pull.git");
+    let git = CliGitBackend::new();
+    git.commit_files(
+        &bare,
+        "feature",
+        "feature",
+        "Advance feature without pull refresh",
+        &[FileChange::Upsert {
+            path: "docs/guide.md".into(),
+            content: b"line one\nnew line two\nline three\nline four\nline five\n".to_vec(),
+        }],
+        "T",
+        "t@t",
+        None,
+        "admin",
+    )
+    .await
+    .expect("advance feature head");
+    let live_head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+    assert_ne!(live_head, stored_head);
+
+    let comment_id = plant_suggestion(
+        &app,
+        &cookie,
+        "stalepull",
+        "sugg_stale_pull",
+        number,
+        2,
+        None,
+        "replace line two",
+    )
+    .await;
+    let apply = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"stalepull","name":"sugg_stale_pull","number":{number},"comment_id":"{comment_id}"}}}}"#
         ),
     )
     .await;

@@ -176,6 +176,7 @@ fn resolve_suggestion(
     row: &PullCommentRow,
     pull: &PullRow,
     index: usize,
+    head_tip: &str,
 ) -> Result<ResolvedSuggestion, AppError> {
     if row.pull_id != pull.id {
         return Err(AppError::new("pull.comment_not_found", "Comment not found"));
@@ -190,7 +191,7 @@ fn resolve_suggestion(
             "suggestion is on an outdated diff position",
         ));
     }
-    if row.commit_sha.as_deref() != Some(pull.head_sha.as_str()) {
+    if row.commit_sha.as_deref() != Some(head_tip) {
         return Err(suggestion_invalid(
             "suggestion is anchored to a different head commit",
         ));
@@ -507,7 +508,7 @@ pub async fn apply(
     if index < 0 {
         return Err(suggestion_not_found());
     }
-    let suggestion = resolve_suggestion(&row, &pull, index as usize)?;
+    let suggestion = resolve_suggestion(&row, &pull, index as usize, &parts.head_tip)?;
     let content = head_file_text(ctx, &parts, &suggestion.path).await?;
     let new_content = splice_lines(
         &content,
@@ -573,7 +574,7 @@ pub async fn apply_batch(
             .await
             .map_err(db_err)?
             .ok_or_else(|| AppError::new("pull.comment_not_found", "Comment not found"))?;
-        let suggestion = resolve_suggestion(&row, &pull, 0)?;
+        let suggestion = resolve_suggestion(&row, &pull, 0, &parts.head_tip)?;
         by_path
             .entry(suggestion.path.clone())
             .or_default()
