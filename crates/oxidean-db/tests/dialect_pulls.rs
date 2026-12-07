@@ -745,9 +745,10 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         [pull.id.as_str()]
     );
 
-    db.update_pull_head_sha(&pull.id, "new-head-sha")
+    assert!(db
+        .update_pull_head_sha(&pull.id, "new-head-sha")
         .await
-        .expect("advance stored head");
+        .expect("advance stored head and disarm auto-merge"));
     assert!(!db
         .set_pull_auto_merge(
             &pull.id,
@@ -779,6 +780,7 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         .expect("pull exists");
     assert_eq!(still_open.state, "open");
     assert_eq!(still_open.head_sha, "new-head-sha");
+    assert!(still_open.auto_merge_method.is_none());
 
     let closed_number = db
         .allocate_next_issue_number(&repo.id)

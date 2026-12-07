@@ -328,12 +328,39 @@ pub async fn disable_for_pull(
     if !cleared {
         return Ok(());
     }
+    emit_disabled_for_pull(
+        db,
+        git,
+        repos_dir,
+        env_name,
+        job_token_actor,
+        scope,
+        &updated,
+        sender_login,
+        sender_id,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn emit_disabled_for_pull(
+    db: &oxidean_db::Database,
+    git: &dyn oxidean_git::GitBackend,
+    repos_dir: &std::path::Path,
+    env_name: &str,
+    job_token_actor: bool,
+    scope: &QueueScope,
+    updated: &PullRow,
+    sender_login: &str,
+    sender_id: &str,
+) {
     emit_pull_event_db(
         db,
         &scope.owner,
         &scope.name,
         &scope.repo_id,
-        &updated,
+        updated,
         "auto_merge_disabled",
         sender_login,
         sender_id,
@@ -354,7 +381,7 @@ pub async fn disable_for_pull(
         db,
         git,
         repos_dir,
-        &updated,
+        updated,
         &scope.owner,
         &scope.name,
         &head_owner,
@@ -365,7 +392,6 @@ pub async fn disable_for_pull(
         false,
     )
     .await;
-    Ok(())
 }
 
 #[cfg(test)]

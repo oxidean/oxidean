@@ -423,23 +423,24 @@ pub async fn synchronize_pull_after_head_move(
         )
         .await?;
     }
-    db.update_pull_head_sha(&pull.id, new_head_sha).await?;
-    // COL-07: a head move disarms auto-merge (GitHub parity — pushing new
-    // commits to the head branch cancels a pending auto-merge).
-    if let Some(scope) = crate::merge_queue::repo_coords(db, &pull.repo_id).await {
-        crate::auto_merge::disable_for_pull(
-            db,
-            git,
-            repos_dir,
-            env_name,
-            job_token_actor,
-            &scope,
-            pull,
-            actor_login,
-            actor_id,
-        )
-        .await
-        .map_err(|e| e.message)?;
+    let auto_merge_disarmed = db.update_pull_head_sha(&pull.id, new_head_sha).await?;
+    if auto_merge_disarmed {
+        if let Some(scope) = crate::merge_queue::repo_coords(db, &pull.repo_id).await {
+            if let Some(updated) = db.find_pull_by_id(&pull.id).await? {
+                crate::auto_merge::emit_disabled_for_pull(
+                    db,
+                    git,
+                    repos_dir,
+                    env_name,
+                    job_token_actor,
+                    &scope,
+                    &updated,
+                    actor_login,
+                    actor_id,
+                )
+                .await;
+            }
+        }
     }
     // API-06: keep refs/pull/{N}/head tracking the new head tip. The ref lives
     // in the PR's *base* repo — for fork heads `sync_head_ref` fetches the

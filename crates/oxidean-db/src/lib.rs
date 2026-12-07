@@ -1919,7 +1919,7 @@ impl Database {
         pulls::mark_pull_line_comments_outdated(self.require_pool()?, pull_id).await
     }
 
-    pub async fn update_pull_head_sha(&self, id: &str, head_sha: &str) -> Result<(), String> {
+    pub async fn update_pull_head_sha(&self, id: &str, head_sha: &str) -> Result<bool, String> {
         pulls::update_pull_head_sha(self.require_pool()?, id, head_sha).await
     }
 

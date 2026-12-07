@@ -2524,19 +2524,180 @@ pub async fn set_pull_milestone(
     Ok(())
 }
 
-pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Result<(), String> {
-    let affected = match pool {
-        DbPool::Postgres(p) => sqlx::query("UPDATE pull_requests SET head_sha = $2, updated_at = NOW() WHERE id = $1 AND merge_claim_id IS NULL")
-            .bind(id).bind(head_sha).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
-        DbPool::MySql(p) => sqlx::query("UPDATE pull_requests SET head_sha = ?, updated_at = UTC_TIMESTAMP() WHERE id = ? AND merge_claim_id IS NULL")
-            .bind(head_sha).bind(id).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
-        DbPool::Sqlite(p) => sqlx::query("UPDATE pull_requests SET head_sha = ?2, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?1 AND merge_claim_id IS NULL")
-            .bind(id).bind(head_sha).execute(p).await.map_err(|e| format!("update head_sha failed: {e}"))?.rows_affected(),
-    };
-    if affected == 0 && pull_merge_claim_id(pool, id).await?.is_some() {
-        return Err("pull merge publication is in progress".into());
+pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Result<bool, String> {
+    match pool {
+        DbPool::Postgres(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull head update: {e}"))?;
+            let current = sqlx::query(
+                "SELECT auto_merge_method, merge_claim_id FROM pull_requests WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock pull head update: {e}"))?;
+            let Some(current) = current else {
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit missing pull head update: {e}"))?;
+                return Ok(false);
+            };
+            if current
+                .try_get::<Option<String>, _>("merge_claim_id")
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback claimed pull head update: {e}"))?;
+                return Err("pull merge publication is in progress".into());
+            }
+            let disarmed = current
+                .try_get::<Option<String>, _>("auto_merge_method")
+                .map_err(|e| e.to_string())?
+                .is_some();
+            let updated = sqlx::query(
+                "UPDATE pull_requests SET head_sha = $2, auto_merge_method = NULL, \
+                 auto_merge_set_by = NULL, auto_merge_commit_title = NULL, \
+                 auto_merge_commit_message = NULL, updated_at = NOW() \
+                 WHERE id = $1 AND merge_claim_id IS NULL",
+            )
+            .bind(id)
+            .bind(head_sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("update head_sha failed: {e}"))?;
+            if updated.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull head update: {e}"))?;
+                return Err("pull merge publication is in progress".into());
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull head update: {e}"))?;
+            Ok(disarmed)
+        }
+        DbPool::MySql(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull head update: {e}"))?;
+            let current = sqlx::query(
+                "SELECT auto_merge_method, merge_claim_id FROM pull_requests WHERE id = ? FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock pull head update: {e}"))?;
+            let Some(current) = current else {
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit missing pull head update: {e}"))?;
+                return Ok(false);
+            };
+            if current
+                .try_get::<Option<String>, _>("merge_claim_id")
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback claimed pull head update: {e}"))?;
+                return Err("pull merge publication is in progress".into());
+            }
+            let disarmed = current
+                .try_get::<Option<String>, _>("auto_merge_method")
+                .map_err(|e| e.to_string())?
+                .is_some();
+            let updated = sqlx::query(
+                "UPDATE pull_requests SET head_sha = ?, auto_merge_method = NULL, \
+                 auto_merge_set_by = NULL, auto_merge_commit_title = NULL, \
+                 auto_merge_commit_message = NULL, updated_at = UTC_TIMESTAMP() \
+                 WHERE id = ? AND merge_claim_id IS NULL",
+            )
+            .bind(head_sha)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("update head_sha failed: {e}"))?;
+            if updated.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull head update: {e}"))?;
+                return Err("pull merge publication is in progress".into());
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull head update: {e}"))?;
+            Ok(disarmed)
+        }
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin pull head update: {e}"))?;
+            let lock = sqlx::query(
+                "UPDATE pull_requests SET updated_at = updated_at WHERE id = ? AND merge_claim_id IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("lock pull head update: {e}"))?;
+            if lock.rows_affected() != 1 {
+                let claim = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT merge_claim_id FROM pull_requests WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull merge claim: {e}"))?
+                .flatten();
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback unavailable pull head update: {e}"))?;
+                if claim.is_some() {
+                    return Err("pull merge publication is in progress".into());
+                }
+                return Ok(false);
+            }
+            let current = sqlx::query("SELECT auto_merge_method FROM pull_requests WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull head update state: {e}"))?;
+            let disarmed = current
+                .as_ref()
+                .map(|row| row.try_get::<Option<String>, _>("auto_merge_method"))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .is_some();
+            let updated = sqlx::query(
+                "UPDATE pull_requests SET head_sha = ?2, auto_merge_method = NULL, \
+                 auto_merge_set_by = NULL, auto_merge_commit_title = NULL, \
+                 auto_merge_commit_message = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                 WHERE id = ?1 AND merge_claim_id IS NULL",
+            )
+            .bind(id)
+            .bind(head_sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("update head_sha failed: {e}"))?;
+            if updated.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback pull head update: {e}"))?;
+                return Err("pull merge publication is in progress".into());
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit pull head update: {e}"))?;
+            Ok(disarmed)
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
