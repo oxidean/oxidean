@@ -72,13 +72,13 @@ machinery rather than a parallel system.
 
 ## Test evidence
 
-`crates/oxidean-api/tests/pull_auto_merge.rs` — 8 integration tests:
+`crates/oxidean-api/tests/pull_auto_merge.rs` — 14 integration tests:
 enable validation (flag/method/state/disable-idempotency), fires on
 required status green (armed method honored, merged_by = enabler),
 fires on check-run completion, fires on review approval, disarms on
 head push (green on new head does not merge), draft arm + ready-fire,
 queue-required rejection, and a deadline timeout that skips a required
-scheduler-dependent job. All 8 pass.
+scheduler-dependent job. All 14 pass.
 
 Full `cargo nextest -p oxidean-api` (1089) and touched-crate suites
 (db/core/api-core/pulls/check/repo/merge-queue/rest, 431) green;
