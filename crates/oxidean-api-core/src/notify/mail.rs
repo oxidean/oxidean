@@ -10,23 +10,26 @@
 //! digests (NOT-02) want can later sit behind this same seam.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use oxidean_db::Database;
+use tokio::sync::Semaphore;
 
 use crate::email::{self, EmailSender, OutboundEmail};
 
 use super::NotifySubject;
 
-/// `OXIDEAN_NOTIFY_EMAIL_ENABLED` master switch — same truthy parse as
-/// `mcp_env_truthy` (unset/anything but 0|false|no|off means on).
+static EMAIL_DELIVERY_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// `OXIDEAN_NOTIFY_EMAIL_ENABLED` master switch. Outbound mail stays off unless
+/// an operator explicitly opts in.
 pub fn env_notify_email_enabled() -> bool {
     match std::env::var("OXIDEAN_NOTIFY_EMAIL_ENABLED") {
         Ok(raw) => {
             let t = raw.trim().to_ascii_lowercase();
-            !(t == "0" || t == "false" || t == "no" || t == "off")
+            !(t.is_empty() || t == "0" || t == "false" || t == "no" || t == "off")
         }
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -240,11 +243,11 @@ pub fn build_notification_email(
     };
     let settings_url = format!("{}/settings/notifications", ctx.origin);
     let text = format!(
-        "{headline}\n\n{}\n\n{url}\n\n—\nYou are receiving this notification about {}/{}.\nManage notifications: {settings_url}\n",
+        "{headline}\n\n{}\n\n{url}\n\n—\nYou are receiving this notification about {}/{}.\nView notification settings: {settings_url}\n",
         subject.title, ctx.owner, ctx.repo
     );
     let html = format!(
-        "<p>{} {} <a href=\"{}\">{}/{} {}</a>:</p>\n<p>{}</p>\n<p><a href=\"{}\">{}</a></p>\n<p style=\"color:#6a737d;font-size:small\">You are receiving this notification about {}/{}.<br/>Manage notifications: <a href=\"{}\">{}</a></p>\n",
+        "<p>{} {} <a href=\"{}\">{}/{} {}</a>:</p>\n<p>{}</p>\n<p><a href=\"{}\">{}</a></p>\n<p style=\"color:#6a737d;font-size:small\">You are receiving this notification about {}/{}.<br/>View notification settings: <a href=\"{}\">{}</a></p>\n",
         escape_html(&ctx.actor),
         escape_html(&phrase),
         escape_html(&url),
@@ -354,12 +357,22 @@ pub fn maybe_spawn(
     if recipients.is_empty() || !env_notify_email_enabled() {
         return;
     }
+    let Some(permit) = EMAIL_DELIVERY_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(8)))
+        .clone()
+        .try_acquire_owned()
+        .ok()
+    else {
+        tracing::warn!("notification email dispatch skipped at concurrency limit");
+        return;
+    };
     let db = db.clone();
     let actor_id = actor_id.to_string();
     let recipients = recipients.to_vec();
     let reason = reason.to_string();
     let subject = subject.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let sender = resolve_sender(&db).await;
         deliver(db, sender, actor_id, recipients, reason, subject).await;
     });
@@ -504,11 +517,11 @@ mod tests {
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "off");
         assert!(!env_notify_email_enabled());
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "");
-        assert!(env_notify_email_enabled());
+        assert!(!env_notify_email_enabled());
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "1");
         assert!(env_notify_email_enabled());
         std::env::remove_var("OXIDEAN_NOTIFY_EMAIL_ENABLED");
-        assert!(env_notify_email_enabled());
+        assert!(!env_notify_email_enabled());
     }
 
     #[test]
