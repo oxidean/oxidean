@@ -43,6 +43,8 @@ re-evaluates armed pulls, and head movement **disarms** them.
 - Fire attempts are soft-fail. Each re-loads and re-verifies
   (`state=="open"`, still armed) before executing, and
   `evaluate_merge_gate` is the single green test. A repeated merge whose
-  result tree is already on the base returns the current base tip instead
-  of creating another commit. `mark_pull_merged` is a conditional
-  open-to-merged transition; losing attempts skip attribution and fan-out.
+  non-empty changes are already on the base returns the current base tip
+  instead of creating another commit. An empty merge-commit request still
+  creates a merge commit so the pull head remains reachable. `mark_pull_merged`
+  is a conditional open-to-merged transition; losing attempts skip
+  attribution and fan-out.

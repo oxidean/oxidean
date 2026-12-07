@@ -4700,6 +4700,7 @@ async fn merge_via_worktree(
     )
     .trim()
     .to_string();
+    let merge_commit_mode = matches!(mode, MergeMode::MergeCommit);
 
     match mode {
         MergeMode::MergeCommit => {
@@ -4754,7 +4755,28 @@ async fn merge_via_worktree(
     )
     .trim()
     .to_string();
-    if merged_tree == base_tree {
+    let preserve_empty_merge_commit = if merged_tree == base_tree && merge_commit_mode {
+        let merge_base = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", work_s, "merge-base", &base_sha, head_sha]).await?,
+        )
+        .trim()
+        .to_string();
+        let head_tree = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", work_s, "rev-parse", &format!("{head_sha}^{{tree}}")]).await?,
+        )
+        .trim()
+        .to_string();
+        let merge_base_tree = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", work_s, "rev-parse", &format!("{merge_base}^{{tree}}")])
+                .await?,
+        )
+        .trim()
+        .to_string();
+        head_tree == merge_base_tree
+    } else {
+        false
+    };
+    if merged_tree == base_tree && !preserve_empty_merge_commit {
         return Ok(base_sha);
     }
 
@@ -5818,6 +5840,51 @@ mod tests {
             git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
             first
         );
+    }
+
+    #[tokio::test]
+    async fn empty_merge_commit_preserves_head_ancestry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("empty-merge.git");
+        let work = tmp.path().join("empty-merge-work");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+        run_git(&["clone", bare_s, work_s]).await.unwrap();
+        run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "config", "user.name", "Oxidean"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "-b", "feature", "origin/main"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "--allow-empty", "-m", "empty"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "feature"])
+            .await
+            .unwrap();
+        let head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let merge = git
+            .merge_commit(&bare, "main", &head, "Merge empty PR")
+            .await
+            .expect("empty merge commit");
+
+        assert_ne!(merge, base);
+        assert!(git.is_ancestor(&bare, &head, &merge).await.unwrap());
     }
 
     #[tokio::test]
