@@ -1566,7 +1566,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("insert second queue pull");
     let after_attach = db
         .insert_merge_queue_entry(
-            "mq-after-attach",
+            &format!("mq-after-attach-{nonce}"),
             &repo.id,
             &second_pull.id,
             second_pull.number,
@@ -1577,7 +1577,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("insert after-attach entry");
     let after_group = db
         .insert_merge_group(
-            "mq-after-group",
+            &format!("mq-after-group-{nonce}"),
             &repo.id,
             "race-after",
             "base-sha",
