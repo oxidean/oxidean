@@ -1,9 +1,13 @@
 schema_version: 1
-generated_at: "2026-11-22T19:36:04Z"
+generated_at: "2026-12-07T16:00:35Z"
 files:
     - path: context/decisions/adr-2026-11-22-codeowners-enforced-review-requests.md
-      sha256: 02f76aa34a078a01a35519d916cb114ffc4807f5cfbea8ae8ca6ce161fb18825
-      bytes: 4327
+      sha256: 4e2207d69333a101475d9c80a068df4e13b1de47097c0f9521c2b2368bf754d1
+      bytes: 5589
+      kind: decision
+    - path: context/decisions/adr-2026-11-22-org-teams.md
+      sha256: c335d203707a4d965d4c9fae3344186c88615f2b20d8c21eaf115b231235aacb
+      bytes: 3951
       kind: decision
     - path: context/decisions/standing-decisions.md
       sha256: b557d51a295b0655c08d3f10b9cd7570208df2ba362dc1f08252c103f99df550
@@ -14,8 +18,8 @@ files:
       bytes: 1718
       kind: other
     - path: context/product/roadmap.md
-      sha256: 132df796b15191f06685f68037f71fc0f0a199650b0004e7057fc23fdad0f9a8
-      bytes: 25828
+      sha256: 2745ba4ccdd69a79de2f725affbc1951ac9430351908b889945e6cfe18e85946
+      bytes: 24820
       kind: other
     - path: context/product/tech-stack.md
       sha256: efea7fb72bee455f870dc07463f39a188de11823b226b873b5b3d7edd2d65c2e
