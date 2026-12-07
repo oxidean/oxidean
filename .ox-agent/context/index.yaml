@@ -1,5 +1,5 @@
 schema_version: 1
-generated_at: "2026-12-07T15:43:31Z"
+generated_at: "2026-12-07T20:59:25Z"
 files:
     - path: context/decisions/adr-2026-11-22-codeowners-enforced-review-requests.md
       sha256: 4e2207d69333a101475d9c80a068df4e13b1de47097c0f9521c2b2368bf754d1
@@ -22,8 +22,8 @@ files:
       bytes: 1718
       kind: other
     - path: context/product/roadmap.md
-      sha256: f75ea23ac84810bf08fd032aaeeab3efdde7a2f1484038ce6254a5bf10e8998c
-      bytes: 24760
+      sha256: c7095f60f4dc5011cb87cf13203879ff3a5e5e507f4b6d36608e746bde11ee9a
+      bytes: 24960
       kind: other
     - path: context/product/tech-stack.md
       sha256: efea7fb72bee455f870dc07463f39a188de11823b226b873b5b3d7edd2d65c2e
