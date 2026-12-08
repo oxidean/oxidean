@@ -295,13 +295,14 @@ fn pick_exact_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str) -> Option
     refs.iter().find(|r| r.name == want).map(|r| r.oid.as_str())
 }
 
-/// Exact branch-tip resolution for head synchronization: only the literal
-/// `refs/heads/<refname>` counts — a `refs/heads/`-qualified input is used
-/// as-is, so a branch literally named `refs/topic` resolves to
-/// `refs/heads/refs/topic`. No `/`-suffixed branch, tag, or raw-oid
-/// fallback. `None` means the branch is absent or the ref listing failed;
-/// callers must treat that as "unknown" rather than substituting a stale
-/// event sha.
+/// Exact branch-tip resolution for head synchronization: `refname` is a
+/// short branch name and only the literal `refs/heads/<refname>` counts —
+/// `refs/heads/` is prepended unconditionally, so a branch literally named
+/// `refs/topic` resolves to `refs/heads/refs/topic` and one named
+/// `refs/heads/topic` to `refs/heads/refs/heads/topic`. No `/`-suffixed
+/// branch, tag, or raw-oid fallback. `None` means the branch is absent or
+/// the ref listing failed; callers must treat that as "unknown" rather
+/// than substituting a stale event sha.
 pub async fn resolve_branch_sha_at(
     git: &dyn GitBackend,
     repos_dir: &Path,
@@ -311,11 +312,7 @@ pub async fn resolve_branch_sha_at(
 ) -> Option<String> {
     let path = bare_repo_path(repos_dir, owner, repo_name).ok()?;
     let refs = git.list_refs(&path).await.ok()?;
-    let want = if refname.starts_with("refs/heads/") {
-        refname.to_string()
-    } else {
-        format!("refs/heads/{refname}")
-    };
+    let want = format!("refs/heads/{refname}");
     pick_exact_ref_oid(&refs, &want).map(str::to_string)
 }
 

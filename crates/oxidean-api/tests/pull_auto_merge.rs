@@ -2338,3 +2338,143 @@ async fn branch_named_refs_prefix_resolves_under_heads() {
     .await;
     assert_eq!(got.as_deref(), Some(want.as_str()));
 }
+
+/// A branch literally named `refs/heads/topic` stores
+/// `head_ref = "refs/heads/topic"` and lives at
+/// `refs/heads/refs/heads/topic` — the resolver must not read the prefix as
+/// a qualified ref and return `refs/heads/topic`'s tip instead.
+#[tokio::test]
+async fn branch_named_refs_heads_prefix_resolves_under_heads() {
+    let t = test_app().await;
+    let (_cookie, _uid) = seed(&t, "refsprefix2@ex.com", "refsprefix2", "core").await;
+    let bare = t.bare("refsprefix2", "core");
+    t.git
+        .branch_create(&bare, "refs/heads/topic", "main")
+        .await
+        .unwrap();
+    t.git
+        .commit_files(
+            &bare,
+            "refs/heads/topic",
+            "refs/heads/topic",
+            "work",
+            &[FileChange::Upsert {
+                path: "work.txt".into(),
+                content: b"work\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let want = t
+        .git
+        .rev_parse(&bare, "refs/heads/refs/heads/topic")
+        .await
+        .unwrap();
+    let got = oxidean_api::pull::resolve_branch_sha_at(
+        &t.git,
+        &t.repos_dir,
+        "refsprefix2",
+        "core",
+        "refs/heads/topic",
+    )
+    .await;
+    assert_eq!(got.as_deref(), Some(want.as_str()));
+}
+
+/// A live no-op saved publication (`merge_sha == base_sha`) cannot prove
+/// publication by ancestry, but recovery still republishes and finalizes it
+/// under the saved options — a differently shaped merge request must be
+/// blocked with `merge_in_progress` rather than slipping past with e.g. a
+/// different `delete_branch`. The matching request then completes the merge.
+#[tokio::test]
+async fn noop_publication_blocks_differently_shaped_merge_request() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "noopblock@ex.com", "noopblock", "core").await;
+    open_pr(&t, &cookie, "noopblock", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let bare = t.bare("noopblock", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "noopblock".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "noopblock",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &row,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: true,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    // No-op candidate: the prepared result IS the base tip.
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &base_sha)
+        .await
+        .unwrap());
+
+    // A merge-commit request differs from the saved squash + delete_branch —
+    // it must not be reported as this request's success.
+    let blocked = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.merge","input":{"owner":"noopblock","name":"core","number":1,"method":"merge","delete_branch":false}}"#,
+    )
+    .await;
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(
+        blocked["error"]["code"], "pull.merge_in_progress",
+        "{blocked}"
+    );
+    assert!(t
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // The matching request (squash, delete_branch) recovers and finalizes.
+    let merged = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.merge","input":{"owner":"noopblock","name":"core","number":1,"method":"squash","delete_branch":true}}"#,
+    )
+    .await;
+    assert_eq!(merged["ok"], true, "{merged}");
+    assert_eq!(merged["data"]["pull"]["state"], "merged");
+}

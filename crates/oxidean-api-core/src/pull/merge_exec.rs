@@ -790,6 +790,33 @@ pub async fn recover_pending_publication(
             }
             return Ok(None);
         }
+        // Branch protection is not serialized by the publication lock, so
+        // the gate check above can be stale by the time the push runs —
+        // re-read the effective rule and actor eligibility immediately
+        // before publishing, same as the fresh path in
+        // `publish_saved_merge_if_claimed`.
+        let protection = crate::protection::effective_for_branch(
+            &deps.db,
+            &publication.repository_id,
+            &publication.base_ref,
+        )
+        .await?;
+        if protection.required_merge_queue
+            || !merge_actor_eligible(deps, &publication.merged_by).await?
+        {
+            let released = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
+                .await
+                .map_err(db_err)?;
+            if released {
+                let _ = deps
+                    .git
+                    .discard_prepared_merge(&path, &publication.claim_id)
+                    .await;
+            }
+            return Ok(None);
+        }
         if let Err(error) = deps
             .git
             .publish_prepared_merge_at_base(
@@ -831,21 +858,30 @@ pub async fn recover_pending_publication(
                     return Ok(None);
                 }
                 Some(actual_base) => {
-                    let published = if merge_sha == publication.base_sha {
-                        actual_base == publication.base_sha
-                    } else {
-                        deps.git
-                            .is_ancestor(&path, &merge_sha, &actual_base)
-                            .await
-                            .map_err(|lookup_error| {
-                                AppError::new(
-                                    "pull.merge_failed",
-                                    format!(
-                                        "merge publication recovery failed ({error}); ancestry check failed: {lookup_error}"
-                                    ),
-                                )
-                            })?
-                    };
+                    if merge_sha == publication.base_sha {
+                        // No-op candidate: the prepared result IS the base
+                        // tip, so an unchanged base cannot prove the publish
+                        // gate accepted it — same rule as the fresh path.
+                        // Propagate the error; the retained claim goes
+                        // through recovery again, which re-validates the
+                        // gate before retrying.
+                        return Err(AppError::new(
+                            "pull.merge_failed",
+                            format!("merge publication recovery failed: {error}"),
+                        ));
+                    }
+                    let published = deps
+                        .git
+                        .is_ancestor(&path, &merge_sha, &actual_base)
+                        .await
+                        .map_err(|lookup_error| {
+                            AppError::new(
+                                "pull.merge_failed",
+                                format!(
+                                    "merge publication recovery failed ({error}); ancestry check failed: {lookup_error}"
+                                ),
+                            )
+                        })?;
                     if !published {
                         return Err(AppError::new(
                             "pull.merge_failed",

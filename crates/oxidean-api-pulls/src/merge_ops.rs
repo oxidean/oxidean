@@ -63,8 +63,11 @@ fn pending_publication_matches(
 /// base, so it has not gone obsolete. An obsolete candidate (base advanced
 /// without it) or an already-landed one must reach recovery first: recovery
 /// retires the former and finalizes the latter regardless of this request's
-/// options. Lookup failures return `false` so recovery keeps its existing
-/// error handling.
+/// options. A no-op candidate (`merge_sha == base_sha`) cannot prove
+/// publication by ancestry, but recovery still republishes and finalizes it
+/// under the saved options — so a differently shaped request must be blocked
+/// the same way. Lookup failures return `false` so recovery keeps its
+/// existing error handling.
 async fn saved_merge_needs_republish(
     ctx: &RpcCtx,
     accessible: &AccessibleRepo,
@@ -87,7 +90,12 @@ async fn saved_merge_needs_republish(
         return false;
     }
     if merge_sha == publication.base_sha {
-        return false;
+        // No-op candidate: ancestry cannot distinguish published from
+        // unpublished (the merge IS the base tip), but the publication row
+        // only exists until finalize runs — recovery will republish and
+        // finalize under the saved options, so this request must not slip
+        // past with different options (e.g. `delete_branch`).
+        return true;
     }
     match ctx.git.is_ancestor(&bare, merge_sha, &base_tip).await {
         Ok(ancestor) => !ancestor,
