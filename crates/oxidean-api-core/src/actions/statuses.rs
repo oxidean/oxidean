@@ -246,7 +246,12 @@ pub async fn publish_from_job_update(
         job_status,
         "success" | "failure" | "cancelled" | "skipped" | "neutral"
     ) {
-        crate::webhook::dispatch::notify_workflow_job(db, job_id, "completed").await;
+        crate::webhook::dispatch::notify_workflow_job_nonblocking_projection(
+            db,
+            job_id,
+            "completed",
+        )
+        .await;
         crate::webhook::dispatch::notify_deployment_job_status(db, job_id).await;
     }
     Ok(())
