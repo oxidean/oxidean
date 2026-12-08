@@ -91,7 +91,7 @@ Then:
 
 1. Sign up or click **Resend email**, open Mailpit, and follow the verification link in the message.
 2. Or set **Admin → Auth → email provider** to **smtp** if you previously chose log/resend.
-3. Notification mail rides the same channel: have a second account comment on an issue in a repo that the first account watches (`all` level). The first account's notification email lands in Mailpit too. `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables notification mail only — auth mail is unaffected. Recreate the API container after changing this setting.
+3. To test notification mail through Mailpit, enable `OXIDEAN_NOTIFY_EMAIL_ENABLED=true` in `.env` (or uncomment it in `docs/dev-auth.env.compose.example`) and recreate the API container. Then have a second account comment on an issue in a repo that the first account watches (`all` level). The first account's notification email lands in Mailpit. Notification mail is disabled by default, and `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables it without affecting auth mail.
 
 ## Resend stub
 
