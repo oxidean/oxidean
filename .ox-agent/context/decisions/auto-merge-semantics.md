@@ -95,9 +95,19 @@ Read the Git base tip and compare it with the returned `base_sha` and
 git --git-dir='<BARE_REPO_PATH>' rev-parse 'refs/heads/<BASE_REF>'
 ```
 
-Confirm that every existing check suite for the group's head completed
-successfully. Query them with this authenticated RPC, replacing the
-placeholders:
+Determine publication from Git before considering check evidence. Treat the
+group as published when the live base tip equals `head_sha` or `head_sha` is
+an ancestor of that tip. Check ancestry with
+`git --git-dir='<BARE_REPO_PATH>' merge-base --is-ancestor '<GROUP_HEAD_SHA>' '<BASE_TIP>'`.
+If Git cannot determine ancestry, stop and retain the claims.
+
+A published group must not have its claims cleared, and the recovery check is
+not publication evidence: a completed-success suite event or a later
+base-push event re-enters landing and recovers finalization.
+
+For an unpublished group, independently verify the exact group head before
+clearing claims or submitting the recovery check. Query the existing check
+suites with this authenticated RPC, replacing the placeholders:
 
 ```json
 {"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>","limit":100}}
@@ -108,14 +118,11 @@ cursor, so it cannot prove completeness beyond 100 suites — if the group
 head could carry more, treat the listing as inconclusive and investigate
 before replaying.
 
-Treat the group as published when the live base tip equals `head_sha` or
-`head_sha` is an ancestor of that tip. Check ancestry with
-`git --git-dir='<BARE_REPO_PATH>' merge-base --is-ancestor '<GROUP_HEAD_SHA>' '<BASE_TIP>'`.
-If Git cannot
-determine ancestry, stop and retain the claims. A published group must not have
-its claims cleared: a completed-success suite event or a later base-push event
-re-enters landing and recovers finalization. Otherwise, with every API
-instance stopped, confirm all group members show the same
+The unpublished-group result must contain at least one suite for
+`<GROUP_HEAD_SHA>`, and every listed suite must be `completed` with
+conclusion `success`; an empty list is not verification. If any listed suite
+failed or remains in progress, repair or rerun those checks first. With every
+API instance stopped, confirm all group members show the same
 `merge_claim_id` in the query above, and use that exact value below. If the
 member claims differ, stop and investigate instead of clearing them.
 
@@ -145,5 +152,5 @@ the landing retries its Git CAS. If the group's `head_sha` is the live base tip
 or an ancestor of it, the retry only finalizes the database rows. If the base
 has moved elsewhere and does not contain the group's `head_sha`, the stale
 group is destroyed and the queued entries are re-formed against the new tip.
-Do not submit the recovery check if any original suite failed or remains in
-progress; repair or rerun those checks first.
+Do not submit the recovery check for a published group, or when the
+unpublished-group verification above is missing, failed, or inconclusive.
