@@ -915,8 +915,12 @@ pub async fn fetch_task(
             match build_task(&state, &j, &runner.id).await {
                 Ok(t) => {
                     task = Some(t);
-                    crate::webhook::dispatch::notify_workflow_job(&state.db, &j.id, "in_progress")
-                        .await;
+                    crate::webhook::dispatch::notify_workflow_job_nonblocking_projection(
+                        &state.db,
+                        &j.id,
+                        "in_progress",
+                    )
+                    .await;
                     crate::webhook::dispatch::notify_deployment_job_status(&state.db, &j.id).await;
                 }
                 Err(resp) => return resp,

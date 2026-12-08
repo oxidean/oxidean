@@ -625,7 +625,7 @@ pub async fn land_group(
 ) -> Result<(), AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let base_ref = format!("refs/heads/{}", group.base_ref);
-    let base_tip = deps
+    let mut base_tip = deps
         .git
         .rev_parse(&bare, &base_ref)
         .await
@@ -638,7 +638,7 @@ pub async fn land_group(
     if entries.is_empty() {
         return Err(invalid("merge queue group has no entries"));
     }
-    let already_published = if base_tip == group.head_sha {
+    let mut already_published = if base_tip == group.head_sha {
         true
     } else if base_tip == group.base_sha {
         false
@@ -650,17 +650,45 @@ pub async fn land_group(
     };
     let landing_claim_id = format!("landing-{}", group.id);
     if base_tip != group.base_sha && !already_published {
-        for entry in &entries {
-            deps.db
-                .release_pull_merge_claim(&entry.pull_id, &landing_claim_id)
-                .await
-                .map_err(db_err)?;
+        if destroy_group_contents(deps, scope, group, true).await? {
+            if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
+            }
+            return Ok(());
         }
-        destroy_group(deps, scope, group, true).await?;
-        if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
-            tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
+        let current = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
+        if current.is_none_or(|current| current.state != "checking") {
+            return Ok(());
         }
-        return Ok(());
+        base_tip = deps
+            .git
+            .rev_parse(&bare, &base_ref)
+            .await
+            .map_err(|error| {
+                invalid(&format!("resolve live queue base after movement: {error}"))
+            })?;
+        already_published = base_tip == group.head_sha
+            || (base_tip != group.base_sha
+                && deps
+                    .git
+                    .is_ancestor(&bare, &group.head_sha, &base_tip)
+                    .await
+                    .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?);
+        if base_tip != group.base_sha && !already_published {
+            for entry in &entries {
+                deps.db
+                    .release_pull_merge_claim(&entry.pull_id, &landing_claim_id)
+                    .await
+                    .map_err(db_err)?;
+            }
+            if !destroy_group_contents(deps, scope, group, true).await? {
+                return Ok(());
+            }
+            if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
+            }
+            return Ok(());
+        }
     }
     let mut members = Vec::with_capacity(entries.len());
     let mut claim_requests = Vec::with_capacity(entries.len());
@@ -890,25 +918,20 @@ pub async fn land_group(
     let pusher_login = username_of(&deps.db, &pusher_id)
         .await
         .unwrap_or_else(|| "oxidean[bot]".into());
-    let updates = vec![(
-        group.base_sha.clone(),
-        group.head_sha.clone(),
-        format!("refs/heads/{}", group.base_ref),
-    )];
-    let synchronize_updates = if already_published {
-        let live_tip = deps
-            .git
+    let after_sha = if already_published {
+        deps.git
             .rev_parse(&bare, &base_ref)
             .await
-            .unwrap_or(base_tip);
-        vec![(
-            group.base_sha.clone(),
-            live_tip,
-            format!("refs/heads/{}", group.base_ref),
-        )]
+            .map_err(|error| invalid(&format!("resolve live queue base for recovery: {error}")))?
     } else {
-        updates.clone()
+        group.head_sha.clone()
     };
+    let updates = vec![(
+        group.base_sha.clone(),
+        after_sha,
+        format!("refs/heads/{}", group.base_ref),
+    )];
+    let synchronize_updates = updates.clone();
     crate::webhook::dispatch::notify_ref_events(
         &deps.db,
         &scope.repo_id,

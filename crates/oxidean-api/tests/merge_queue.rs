@@ -636,6 +636,23 @@ async fn merge_queue_lands_only_the_head_captured_by_the_group() {
 async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "q3d@ex.com", "q3d", "published").await;
+    t.git
+        .commit_files(
+            &t.bare("q3d", "published"),
+            "main",
+            "main",
+            "add push workflow",
+            &[FileChange::Upsert {
+                path: ".github/workflows/ci.yml".into(),
+                content: b"name: CI\non:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .expect("add push workflow");
     let number = open_pr(&t, &cookie, "q3d", "published").await;
     require_queue(&t, &cookie, "q3d", "published").await;
     let enqueued = rpc_json(
@@ -708,7 +725,23 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         .await
         .expect("advance base after publication");
     let later_base = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
-    after_base_pushed(&t.deps(), &repo.id, "main").await;
+    let mut deps = t.deps();
+    deps.actions_enabled = true;
+    after_base_pushed(&deps, &repo.id, "main").await;
+    let runs =
+        t.db.list_action_runs_for_repo(
+            &repo.id,
+            &oxidean_db::actions::ActionRunFilter {
+                event: Some("push".into()),
+                workflow_path: Some(".github/workflows/ci.yml".into()),
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(runs.iter().any(|run| run.head_sha == later_base));
 
     let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
     assert_eq!(group.state, "merged");
