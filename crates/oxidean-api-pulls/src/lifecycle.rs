@@ -544,11 +544,18 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
                 let Some(synchronized_head_sha) = resolved_head_sha else {
                     return Ok((false, None));
                 };
-                let disarmed = ctx
+                match ctx
                     .db
                     .update_pull_head_sha(&row.id, &synchronized_head_sha)
-                    .await?;
-                Ok((disarmed, Some(synchronized_head_sha)))
+                    .await?
+                {
+                    oxidean_db::PullHeadUpdate::Committed { disarmed } => {
+                        Ok((disarmed, Some(synchronized_head_sha)))
+                    }
+                    // Stored head already equals the resolved tip — no
+                    // head move committed, so no head-move effects.
+                    oxidean_db::PullHeadUpdate::Unchanged => Ok((false, None)),
+                }
             })
             .await
             .map_err(db_err)?;

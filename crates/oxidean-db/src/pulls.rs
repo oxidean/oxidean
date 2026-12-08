@@ -3516,7 +3516,26 @@ pub async fn set_pull_milestone(
     Ok(())
 }
 
-pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Result<bool, String> {
+/// Outcome of [`update_pull_head_sha`]. The head write is the only signal
+/// that may drive head-move effects (synchronize fan-out, approval
+/// dismissal, merge-queue dequeue) — callers must not infer it from the
+/// resolved sha alone, since a delayed callback can resolve the sha another
+/// writer already stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullHeadUpdate {
+    /// No write committed — the pull is missing, not open, or its stored
+    /// head already equals the requested sha.
+    Unchanged,
+    /// The head write committed; `disarmed` reports whether an armed
+    /// auto-merge was cleared by the move.
+    Committed { disarmed: bool },
+}
+
+pub async fn update_pull_head_sha(
+    pool: &DbPool,
+    id: &str,
+    head_sha: &str,
+) -> Result<PullHeadUpdate, String> {
     match pool {
         DbPool::Postgres(pool) => {
             let mut tx = pool
@@ -3534,7 +3553,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit missing pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             };
             if current
                 .try_get::<Option<String>, _>("merge_claim_id")
@@ -3554,7 +3573,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             if current
                 .try_get::<String, _>("head_sha")
@@ -3564,7 +3583,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             let disarmed = current
                 .try_get::<Option<String>, _>("auto_merge_method")
@@ -3590,7 +3609,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull head update: {e}"))?;
-            Ok(disarmed)
+            Ok(PullHeadUpdate::Committed { disarmed })
         }
         DbPool::MySql(pool) => {
             let mut tx = pool
@@ -3608,7 +3627,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit missing pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             };
             if current
                 .try_get::<Option<String>, _>("merge_claim_id")
@@ -3628,7 +3647,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             if current
                 .try_get::<String, _>("head_sha")
@@ -3638,7 +3657,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             let disarmed = current
                 .try_get::<Option<String>, _>("auto_merge_method")
@@ -3664,7 +3683,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull head update: {e}"))?;
-            Ok(disarmed)
+            Ok(PullHeadUpdate::Committed { disarmed })
         }
         DbPool::Sqlite(pool) => {
             let mut tx = pool
@@ -3693,7 +3712,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 if claim.is_some() {
                     return Err("pull merge publication is in progress".into());
                 }
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             let current = sqlx::query(
                 "SELECT auto_merge_method, state, head_sha FROM pull_requests WHERE id = ?",
@@ -3706,7 +3725,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit missing pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             };
             if current
                 .try_get::<String, _>("state")
@@ -3716,7 +3735,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit closed pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             if current
                 .try_get::<String, _>("head_sha")
@@ -3726,7 +3745,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
                 tx.commit()
                     .await
                     .map_err(|e| format!("commit unchanged pull head update: {e}"))?;
-                return Ok(false);
+                return Ok(PullHeadUpdate::Unchanged);
             }
             let disarmed = current
                 .try_get::<Option<String>, _>("auto_merge_method")
@@ -3752,7 +3771,7 @@ pub async fn update_pull_head_sha(pool: &DbPool, id: &str, head_sha: &str) -> Re
             tx.commit()
                 .await
                 .map_err(|e| format!("commit pull head update: {e}"))?;
-            Ok(disarmed)
+            Ok(PullHeadUpdate::Committed { disarmed })
         }
     }
 }

@@ -1974,3 +1974,367 @@ async fn publication_rejects_a_source_head_that_moved_after_the_claim() {
         .is_none());
     assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
 }
+
+/// A no-op candidate (head already contained in base) has no commit to
+/// verify on the base — a publish-gate rejection must propagate instead of
+/// being read as "already landed" from an unchanged tip. Recovery then
+/// re-validates the gate and retires the claim.
+#[tokio::test]
+async fn noop_merge_rejection_propagates_and_recovery_retires_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "noop-gate@ex.com", "noopgate", "core").await;
+    open_pr(&t, &cookie, "noopgate", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let bare = t.bare("noopgate", "core");
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    // Fast-forward main onto the feature tip — the head is now contained,
+    // so merge preparation returns the unchanged base sha (a no-op).
+    let feature_sha = row.head_sha.clone();
+    t.git
+        .update_ref(&bare, "refs/heads/main", &feature_sha)
+        .await
+        .unwrap();
+    // Enable the merge queue after the pull exists — the publish-time
+    // re-check is the gate an in-flight merge must not bypass.
+    let rule = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"noopgate","name":"core","pattern":"main","required_merge_queue":true}}"#,
+    )
+    .await;
+    assert_eq!(rule["ok"], true, "{rule}");
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "noopgate".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "noopgate",
+    };
+    let err = oxidean_api::pull::merge_exec::execute(
+        &deps,
+        &scope,
+        &row,
+        oxidean_api::pull::merge_exec::MergeOptions {
+            method: oxidean_core::MergeMethod::Merge,
+            expected_base_sha: None,
+            expected_auto_merge_method: None,
+            expected_auto_merge_set_by: None,
+            merge_claim: None,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+        },
+        &actor,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "pull.merge_queue_required");
+    // Nothing landed — the pull stays open and the claim is retained for
+    // recovery rather than finalized as a merge that never passed the gate.
+    let after = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
+    assert_eq!(after.state, "open");
+    assert!(t
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .unwrap()
+        .is_some());
+    // Recovery re-validates the gate for the no-op candidate and retires it.
+    assert_eq!(
+        oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &row)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(t
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .unwrap()
+        .is_none());
+    let final_pull = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
+    assert_eq!(final_pull.state, "open");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), feature_sha);
+}
+
+/// An obsolete saved publication (the base advanced without it) must not
+/// block a differently-shaped merge request — recovery retires the stale
+/// candidate before the new request is evaluated.
+#[tokio::test]
+async fn merge_recovers_obsolete_publication_before_new_request() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "obsolete@ex.com", "obsolete", "core").await;
+    open_pr(&t, &cookie, "obsolete", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let bare = t.bare("obsolete", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &row.head_sha,
+            "Squash pull",
+            "squash",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "obsolete".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "obsolete",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &row,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &merge_sha)
+        .await
+        .unwrap());
+    // The base advances without the saved squash landing — the candidate
+    // is obsolete and recovery must retire it.
+    t.git
+        .commit_files(
+            &bare,
+            "main",
+            "main",
+            "base moved",
+            &[FileChange::Upsert {
+                path: "moved.txt".into(),
+                content: b"moved\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    // A merge-commit request must not be blocked by the stale squash.
+    let merge = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.merge","input":{"owner":"obsolete","name":"core","number":1,"method":"merge"}}"#,
+    )
+    .await;
+    assert_eq!(merge["ok"], true, "{merge}");
+    assert_eq!(merge["data"]["pull"]["state"], "merged");
+}
+
+/// A deleted head ref must not be blessed by a `/`-suffixed sibling —
+/// `feature/topic`'s tip is not the live head of `topic`.
+#[tokio::test]
+async fn publication_refuses_deleted_head_ref_shadowed_by_suffix_match() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "shadow@ex.com", "shadow", "core").await;
+    let bare = t.bare("shadow", "core");
+    // `topic` and `other/topic` both sit at the feature tip — `feature/topic`
+    // cannot exist alongside `feature` (D/F conflict), so the shadow uses a
+    // different parent.
+    t.git
+        .branch_create(&bare, "topic", "feature")
+        .await
+        .unwrap();
+    t.git
+        .branch_create(&bare, "other/topic", "feature")
+        .await
+        .unwrap();
+    let pr = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.create","input":{"owner":"shadow","name":"core","title":"Change","base_ref":"main","head_ref":"topic"}}"#,
+    )
+    .await;
+    assert_eq!(pr["ok"], true, "{pr}");
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &row.head_sha,
+            "Squash pull",
+            "squash",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "shadow".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "shadow",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &row,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &merge_sha)
+        .await
+        .unwrap());
+    // Delete the source ref — `other/topic` still resolves to the same
+    // sha, but it is not the live tip of `topic`.
+    t.git.branch_delete(&bare, "topic").await.unwrap();
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+    let saved =
+        t.db.find_pull_merge_publication(&row.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let refused =
+        oxidean_api::pull::merge_exec::publish_saved_merge_if_claimed(&deps, &scope, &saved)
+            .await
+            .unwrap_err();
+    assert_eq!(refused.code, "pull.invalid_state");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+}
+
+/// A branch literally named `refs/topic` stores `head_ref = "refs/topic"`
+/// and lives at `refs/heads/refs/topic` — the resolver must not treat the
+/// `refs/` prefix as already-qualified.
+#[tokio::test]
+async fn branch_named_refs_prefix_resolves_under_heads() {
+    let t = test_app().await;
+    let (_cookie, _uid) = seed(&t, "refsprefix@ex.com", "refsprefix", "core").await;
+    let bare = t.bare("refsprefix", "core");
+    t.git
+        .branch_create(&bare, "refs/topic", "main")
+        .await
+        .unwrap();
+    t.git
+        .commit_files(
+            &bare,
+            "refs/topic",
+            "refs/topic",
+            "work",
+            &[FileChange::Upsert {
+                path: "work.txt".into(),
+                content: b"work\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let want = t
+        .git
+        .rev_parse(&bare, "refs/heads/refs/topic")
+        .await
+        .unwrap();
+    let got = oxidean_api::pull::resolve_branch_sha_at(
+        &t.git,
+        &t.repos_dir,
+        "refsprefix",
+        "core",
+        "refs/topic",
+    )
+    .await;
+    assert_eq!(got.as_deref(), Some(want.as_str()));
+}

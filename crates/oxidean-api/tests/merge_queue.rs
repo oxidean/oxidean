@@ -1671,3 +1671,61 @@ async fn rest_merge_queue_entries_surface() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+/// A delayed head callback that resolves the sha another writer already
+/// stored did not advance the head — it must not run head-move effects
+/// (here: dequeuing the pull's live queue entry).
+#[tokio::test]
+async fn delayed_head_callback_does_not_dequeue_current_head() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q-stale-cb@ex.com", "q-stale-cb", "stale-cb").await;
+    let number = open_pr(&t, &cookie, "q-stale-cb", "stale-cb").await;
+    require_queue(&t, &cookie, "q-stale-cb", "stale-cb").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q-stale-cb","name":"stale-cb","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "stale-cb")
+            .await
+            .unwrap()
+            .unwrap();
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    // Stale snapshot from an older callback: its recorded head differs
+    // from both the event sha and the live tip another writer stored.
+    let mut stale = pull.clone();
+    stale.head_sha = pull.base_sha.clone();
+    oxidean_api::pull::synchronize_pull_after_head_move(
+        &t.db,
+        &t.repos_dir,
+        &t.git,
+        &stale,
+        "q-stale-cb",
+        "stale-cb",
+        "q-stale-cb",
+        "stale-cb",
+        &pull.head_sha,
+        "q-stale-cb",
+        &uid,
+        "development",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t.db.find_queued_entry_for_pull(&pull.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "unchanged-head callback must not dequeue the queued entry"
+    );
+}

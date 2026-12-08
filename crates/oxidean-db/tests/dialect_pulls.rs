@@ -747,10 +747,12 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         [pull.id.as_str()]
     );
 
-    assert!(db
-        .update_pull_head_sha(&pull.id, "new-head-sha")
-        .await
-        .expect("advance stored head and disarm auto-merge"));
+    assert_eq!(
+        db.update_pull_head_sha(&pull.id, "new-head-sha")
+            .await
+            .expect("advance stored head and disarm auto-merge"),
+        oxidean_db::PullHeadUpdate::Committed { disarmed: true }
+    );
     assert!(!db
         .set_pull_auto_merge(
             &pull.id,
@@ -1393,10 +1395,12 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         )
         .await
         .expect("arm pull"));
-    assert!(!db
-        .update_pull_head_sha(&pull.id, &pull.head_sha)
-        .await
-        .expect("repeat unchanged head"));
+    assert_eq!(
+        db.update_pull_head_sha(&pull.id, &pull.head_sha)
+            .await
+            .expect("repeat unchanged head"),
+        oxidean_db::PullHeadUpdate::Unchanged
+    );
     assert!(db
         .find_pull_by_id(&pull.id)
         .await

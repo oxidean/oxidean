@@ -120,7 +120,9 @@ pub use pats::PatRow;
 pub use pool::DbPool;
 use pool::DbPool as Pool;
 pub use projects::{ProjectCardLinkRow, ProjectCardRow, ProjectColumnRow, ProjectRow};
-pub use pulls::{PullCommentRow, PullReviewRow, PullRow, PullSearchFilters, RepoMergeSettingsRow};
+pub use pulls::{
+    PullCommentRow, PullHeadUpdate, PullReviewRow, PullRow, PullSearchFilters, RepoMergeSettingsRow,
+};
 pub use redirects::RedirectRow;
 pub use releases::{ReleaseAssetRow, ReleaseRow};
 pub use repo_activity::RepoActivityRow;
@@ -2022,7 +2024,11 @@ impl Database {
         pulls::mark_pull_line_comments_outdated(self.require_pool()?, pull_id).await
     }
 
-    pub async fn update_pull_head_sha(&self, id: &str, head_sha: &str) -> Result<bool, String> {
+    pub async fn update_pull_head_sha(
+        &self,
+        id: &str,
+        head_sha: &str,
+    ) -> Result<PullHeadUpdate, String> {
         pulls::update_pull_head_sha(self.require_pool()?, id, head_sha).await
     }
 

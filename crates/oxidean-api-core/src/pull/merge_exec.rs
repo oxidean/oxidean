@@ -354,6 +354,14 @@ async fn execute_claimed(
     let mut publication = publication;
     publication.merge_sha = Some(sha.clone());
     if let Err(error) = publish_saved_merge_if_claimed(deps, scope, &publication).await {
+        if sha == base_tip {
+            // No-op candidate: the prepared result IS the base tip, so an
+            // unchanged base cannot prove the publish gate accepted it —
+            // the rejection may be a real gate miss (e.g. a merge queue
+            // enabled mid-flight). Propagate it; the retained claim goes
+            // through recovery, which re-validates the gate.
+            return Err(error);
+        }
         let error_message = error.message.clone();
         let actual_base = deps
             .git
@@ -371,19 +379,16 @@ async fn execute_claimed(
                     format!("merge publication failed: {error_message}"),
                 )
             })?;
-        let published = if sha == base_tip {
-            actual_base == base_tip
-        } else {
-            deps.git
-                .is_ancestor(&path, &sha, &actual_base)
-                .await
-                .map_err(|_| {
-                    AppError::new(
-                        "pull.merge_failed",
-                        format!("merge publication failed: {error_message}"),
-                    )
-                })?
-        };
+        let published = deps
+            .git
+            .is_ancestor(&path, &sha, &actual_base)
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("merge publication failed: {error_message}"),
+                )
+            })?;
         if !published {
             // Git definitively rejected the push (e.g. a receive-hook rule
             // the application gate does not model) and the candidate never
@@ -391,7 +396,7 @@ async fn execute_claimed(
             // the same prepared merge. The publication fence serializes
             // this against a concurrent recovery still holding the lock;
             // an uncertain outcome keeps the journal for retry instead.
-            match deps.git.lock_merge_publications(&path).await {
+            let released = match deps.git.lock_merge_publications(&path).await {
                 Ok(_publication_lock) => {
                     match deps
                         .db
@@ -400,22 +405,31 @@ async fn execute_claimed(
                     {
                         Ok(released) => {
                             if released {
-                                retry_merge_queue_after_claim_release(deps, row).await;
                                 if let Err(discard_error) =
                                     deps.git.discard_prepared_merge(&path, claim_id).await
                                 {
                                     tracing::warn!(pull = %row.id, error = %discard_error, "failed to discard rejected merge ref");
                                 }
                             }
+                            released
                         }
                         Err(release_error) => {
-                            tracing::error!(pull = %row.id, error = %release_error, "failed to release rejected merge claim")
+                            tracing::error!(pull = %row.id, error = %release_error, "failed to release rejected merge claim");
+                            false
                         }
                     }
                 }
                 Err(lock_error) => {
-                    tracing::error!(pull = %row.id, error = %lock_error, "merge publication fence failed while releasing rejected claim")
+                    tracing::error!(pull = %row.id, error = %lock_error, "merge publication fence failed while releasing rejected claim");
+                    false
                 }
+            };
+            // The publication lock is dropped here — queue resolution
+            // re-acquires the same repository lock and would deadlock
+            // against the still-held fence (same ordering as
+            // `release_claim_and_retry_queue`).
+            if released {
+                retry_merge_queue_after_claim_release(deps, row).await;
             }
             return Err(AppError::new(
                 "pull.merge_failed",
@@ -481,7 +495,11 @@ async fn live_source_head(
             None => return Ok(None),
         }
     };
-    Ok(crate::pull::resolve_ref_sha_at(
+    // Exact branch resolution only: the loose resolver's `/`-suffixed and
+    // raw-oid fallbacks could bless `feature/topic`'s tip as the live head
+    // of a deleted `topic` ref. A missing ref is `None` — unknown, so the
+    // caller refuses to publish rather than merge a stale head.
+    Ok(crate::pull::resolve_branch_sha_at(
         deps.git.as_ref(),
         &deps.repos_dir,
         &owner,
@@ -698,18 +716,23 @@ pub async fn recover_pending_publication(
         }
         return Ok(None);
     };
-    let already_published = merge_sha == publication.base_sha && base_tip == publication.base_sha
-        || (merge_sha != publication.base_sha
-            && deps
-                .git
-                .is_ancestor(&path, &merge_sha, &base_tip)
-                .await
-                .map_err(|error| {
-                    AppError::new(
-                        "pull.merge_failed",
-                        format!("publication check failed: {error}"),
-                    )
-                })?);
+    // A no-op candidate (`merge_sha == base_sha`) has no commit to find on
+    // the base — SHA equality cannot prove it passed the publish gate, so
+    // it is never "already published" here. It re-enters the gate checks
+    // below and republishes (a no-op push is harmless) before finalizing.
+    // Distinct candidates still recover by ancestry: a saved merge that is
+    // already an ancestor of the base tip landed.
+    let already_published = merge_sha != publication.base_sha
+        && deps
+            .git
+            .is_ancestor(&path, &merge_sha, &base_tip)
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("publication check failed: {error}"),
+                )
+            })?;
     if !already_published {
         if base_tip != publication.base_sha {
             let released = deps

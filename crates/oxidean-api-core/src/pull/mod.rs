@@ -296,10 +296,12 @@ fn pick_exact_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str) -> Option
 }
 
 /// Exact branch-tip resolution for head synchronization: only the literal
-/// `refs/heads/<refname>` (or a `refs/`-qualified refname) counts — no
-/// `/`-suffixed branch, tag, or raw-oid fallback. `None` means the branch
-/// is absent or the ref listing failed; callers must treat that as
-/// "unknown" rather than substituting a stale event sha.
+/// `refs/heads/<refname>` counts — a `refs/heads/`-qualified input is used
+/// as-is, so a branch literally named `refs/topic` resolves to
+/// `refs/heads/refs/topic`. No `/`-suffixed branch, tag, or raw-oid
+/// fallback. `None` means the branch is absent or the ref listing failed;
+/// callers must treat that as "unknown" rather than substituting a stale
+/// event sha.
 pub async fn resolve_branch_sha_at(
     git: &dyn GitBackend,
     repos_dir: &Path,
@@ -309,7 +311,7 @@ pub async fn resolve_branch_sha_at(
 ) -> Option<String> {
     let path = bare_repo_path(repos_dir, owner, repo_name).ok()?;
     let refs = git.list_refs(&path).await.ok()?;
-    let want = if refname.starts_with("refs/") {
+    let want = if refname.starts_with("refs/heads/") {
         refname.to_string()
     } else {
         format!("refs/heads/{refname}")
@@ -547,7 +549,7 @@ pub async fn synchronize_pull_after_head_move(
     // Resolve the exact source branch for the head write. A missing or
     // unreadable ref is "unknown", not the event's sha — a delayed sync
     // must never write a stale push sha over a newer synchronized head.
-    let (auto_merge_disarmed, latest_head_sha) = retry_merge_gate_write(|| async {
+    let (auto_merge_disarmed, latest_head_sha, head_committed) = retry_merge_gate_write(|| async {
         let Some(resolved) =
             resolve_branch_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
         else {
@@ -556,10 +558,15 @@ pub async fn synchronize_pull_after_head_move(
                 .await?
                 .map(|current| current.head_sha)
                 .unwrap_or_else(|| pull.head_sha.clone());
-            return Ok((false, stored));
+            return Ok((false, stored, false));
         };
-        let disarmed = db.update_pull_head_sha(&pull.id, &resolved).await?;
-        Ok((disarmed, resolved))
+        match db.update_pull_head_sha(&pull.id, &resolved).await? {
+            oxidean_db::PullHeadUpdate::Committed { disarmed } => Ok((disarmed, resolved, true)),
+            // The stored head already equals the live tip (a delayed
+            // callback for an older push) — this callback did not
+            // advance the head, so head-move effects must not run.
+            oxidean_db::PullHeadUpdate::Unchanged => Ok((false, resolved, false)),
+        }
     })
     .await?;
     let current = db
@@ -567,6 +574,9 @@ pub async fn synchronize_pull_after_head_move(
         .await?
         .ok_or_else(|| "pull missing after head update".to_string())?;
     if current.state != "open" {
+        return Ok(current);
+    }
+    if !head_committed {
         return Ok(current);
     }
     if auto_merge_disarmed {

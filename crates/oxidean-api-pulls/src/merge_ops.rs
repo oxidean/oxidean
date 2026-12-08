@@ -58,10 +58,14 @@ fn pending_publication_matches(
         && publication.commit_message == expected_commit_message(row, req)
 }
 
-/// True only when the saved merge SHA is provably not yet on the base —
-/// i.e. recovery would have to publish it. Lookup failures return `false`
-/// so recovery keeps its existing error handling.
-async fn saved_merge_unpublished(
+/// True only when recovery would republish the saved merge — the candidate
+/// is unpublished AND the base still sits at the publication's captured
+/// base, so it has not gone obsolete. An obsolete candidate (base advanced
+/// without it) or an already-landed one must reach recovery first: recovery
+/// retires the former and finalizes the latter regardless of this request's
+/// options. Lookup failures return `false` so recovery keeps its existing
+/// error handling.
+async fn saved_merge_needs_republish(
     ctx: &RpcCtx,
     accessible: &AccessibleRepo,
     publication: &PullMergePublicationRow,
@@ -79,8 +83,11 @@ async fn saved_merge_unpublished(
     let Ok(Some(base_tip)) = ctx.git.branch_tip(&bare, &publication.base_ref).await else {
         return false;
     };
+    if base_tip != publication.base_sha {
+        return false;
+    }
     if merge_sha == publication.base_sha {
-        return base_tip != publication.base_sha;
+        return false;
     }
     match ctx.git.is_ancestor(&bare, merge_sha, &base_tip).await {
         Ok(ancestor) => !ancestor,
@@ -352,7 +359,7 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
     {
         if publication.merge_sha.is_some()
             && !pending_publication_matches(&publication, &row, &req)
-            && saved_merge_unpublished(ctx, &accessible, &publication).await
+            && saved_merge_needs_republish(ctx, &accessible, &publication).await
         {
             return Err(AppError::new(
                 "pull.merge_in_progress",
