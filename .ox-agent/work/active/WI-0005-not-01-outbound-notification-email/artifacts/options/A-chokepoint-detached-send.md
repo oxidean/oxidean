@@ -50,7 +50,7 @@
 
 ## Kill-switch
 
-- Honor an env master switch (`OXIDEAN_NOTIFY_EMAIL_ENABLED`, default on)
+- Honor an env master switch (`OXIDEAN_NOTIFY_EMAIL_ENABLED`, default off)
   checked once at dispatch — gives self-hosters an off and gives tests a
   clean disable. Documented in CONFIGURATION.md alongside the other
   `OXIDEAN_*` mail vars.

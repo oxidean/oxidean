@@ -26,7 +26,7 @@ Gate: `cargo nextest run -p oxidean-db` green (user_emails filters).
 
 - `crates/oxidean-api-core/src/notify/mail.rs` (new file):
   - `env_notify_email_enabled() -> bool` — `OXIDEAN_NOTIFY_EMAIL_ENABLED`,
-    `mcp_env_truthy`-style parse, default true.
+    `mcp_env_truthy`-style parse, default false.
   - `resolve_sender(db: &Database) -> Arc<dyn EmailSender>` —
     `db.get_auth_settings()` → `email::build_email_sender_for_settings`;
     Err → `email::build_email_sender_from_env` + warn.
