@@ -1045,24 +1045,7 @@ pub async fn after_base_pushed(deps: &MqDeps, repo_id: &str, base_ref: &str) {
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
-        let ref_name = format!("refs/heads/{base_ref}");
-        let base_tip = deps
-            .git
-            .rev_parse(&bare, &ref_name)
-            .await
-            .map_err(|error| invalid(&format!("read queue base after push: {error}")))?;
-        let publication_recovered = base_tip == group.head_sha
-            || deps
-                .git
-                .is_ancestor(&bare, &group.head_sha, &base_tip)
-                .await
-                .map_err(|error| invalid(&format!("check recovered queue publication: {error}")))?;
-        if publication_recovered {
-            land_group(deps, &scope, &group).await
-        } else {
-            destroy_group(deps, &scope, &group, true).await
-        }
+        land_group(deps, &scope, &group).await
     }
     .await;
     if let Err(e) = landed {

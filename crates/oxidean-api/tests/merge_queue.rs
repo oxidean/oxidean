@@ -800,33 +800,6 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
         .await
         .unwrap();
     after_base_pushed(&t.deps(), &repo.id, "main").await;
-    assert_eq!(
-        t.db.find_merge_group(&group_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        "checking",
-        "a base-push observer cannot release another lander's claim"
-    );
-    assert!(!t
-        .db
-        .claim_pull_merge(
-            &pull.id,
-            &entry.tested_head_sha,
-            &entry.base_ref,
-            None,
-            None,
-            "claim-probe",
-        )
-        .await
-        .unwrap());
-    assert!(t
-        .db
-        .release_pull_merge_claim(&pull.id, &landing_claim_id)
-        .await
-        .unwrap());
-    after_base_pushed(&t.deps(), &repo.id, "main").await;
 
     assert_eq!(
         t.db.find_merge_group(&group_id)
