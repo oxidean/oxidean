@@ -367,12 +367,16 @@ function CommentNote(props: {
   onDiscard: ((id: string) => void) | null;
 }) @{
   const c = props.comment;
+  const hasSuggestion = commentBodySegments(c.body).some(
+    (segment) => segment.kind === "suggestion",
+  );
   const rangeLabel = commentRangeLabel(c);
   const canApplySuggestions = props.canApplySuggestions ?? props.canWrite ?? false;
   const appliable = suggestionAppliable(c, props.headSha) && canApplySuggestions;
   const anchoredBlob = useQuery({
     queryKey: ["pull-suggestion-anchor", props.owner, props.repoName, props.path, c.commit_sha],
     enabled:
+      hasSuggestion &&
       c.side === "RIGHT" &&
       c.commit_sha != null &&
       c.commit_sha !== props.displayedHeadSha &&
