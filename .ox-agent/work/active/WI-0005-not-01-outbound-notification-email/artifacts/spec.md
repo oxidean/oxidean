@@ -39,10 +39,9 @@ emailed" — with zero new user-pref surface (that is the NOT-04 tail).
    `db.get_auth_settings()` → `build_email_sender_for_settings` (fallback
    `build_email_sender_from_env` on lookup failure) — fresher than any
    in-request snapshot and identical in RPC, sweep, and scheduler contexts
-   (all have `db`). The testable seam is `dispatch(db, sender, origin,
-   actor, recipients, reason, subject)` — unit tests drive it with a
-   recording `EmailSender`.
-5. **Kill-switch** — `OXIDEAN_NOTIFY_EMAIL_ENABLED` (default on, parsed
+   (all have `db`). Tests call `deliver(...)` with a recording `EmailSender`
+   and cover the `maybe_spawn(...)` opt-in gate.
+5. **Kill-switch** — `OXIDEAN_NOTIFY_EMAIL_ENABLED` (default off, parsed
    with the `mcp_env_truthy` convention). Disabled → `maybe_spawn` returns
    before spawning — no DB work, no task. Documented in
    `docs/CONFIGURATION.md` mail section + `.env.example` comment.

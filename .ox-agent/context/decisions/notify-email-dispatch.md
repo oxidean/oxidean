@@ -33,7 +33,7 @@ Send notification email at the fan-out chokepoint, detached:
   a new batch query in `oxidean-db` (`user_emails`), not per-user lookups.
 - No user-level mail pref ships in NOT-01. Watch levels remain the only
   pref model; an env master switch (`OXIDEAN_NOTIFY_EMAIL_ENABLED`,
-  default on) is the operator kill-switch. Per-user mute/per-type mail
+  default off) is the operator kill-switch. Per-user mute/per-type mail
   prefs remain the NOT-04 tail.
 - The `notify::mail` dispatch boundary holds the send point so a durable
   queue (Option C) can replace detached sends later without touching call
