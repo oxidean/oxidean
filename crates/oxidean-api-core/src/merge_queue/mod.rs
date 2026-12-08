@@ -75,6 +75,14 @@ impl QueueScope {
             repo_id: accessible.row.id.clone(),
         }
     }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// Repo coords for db-only seams — mirrors `emit_pull_event_db`'s owner
