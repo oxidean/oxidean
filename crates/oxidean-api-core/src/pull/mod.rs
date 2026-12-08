@@ -258,6 +258,20 @@ pub async fn ensure_head_objects_in_base(
     Ok(())
 }
 
+/// Pick the oid a refname resolves to: exact `want` match first, then a
+/// `/`-suffixed branch name, then a raw oid. Exact-first keeps `topic`
+/// from being shadowed by `aaa/topic` when both exist.
+fn pick_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str, refname: &str) -> Option<&'a str> {
+    refs.iter()
+        .find(|r| r.name == want)
+        .or_else(|| {
+            refs.iter()
+                .find(|r| r.name.ends_with(&format!("/{refname}")))
+        })
+        .or_else(|| refs.iter().find(|r| r.oid == refname))
+        .map(|r| r.oid.as_str())
+}
+
 pub async fn resolve_ref_sha_at(
     git: &dyn GitBackend,
     repos_dir: &Path,
@@ -272,9 +286,7 @@ pub async fn resolve_ref_sha_at(
     } else {
         format!("refs/heads/{refname}")
     };
-    refs.iter()
-        .find(|r| r.name == want || r.name.ends_with(&format!("/{refname}")) || r.oid == refname)
-        .map(|r| r.oid.clone())
+    pick_ref_oid(&refs, &want, refname).map(str::to_string)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,9 +722,8 @@ pub async fn resolve_ref_sha(
     } else {
         format!("refs/heads/{refname}")
     };
-    refs.iter()
-        .find(|r| r.name == want || r.name.ends_with(&format!("/{refname}")) || r.oid == refname)
-        .map(|r| r.oid.clone())
+    pick_ref_oid(&refs, &want, refname)
+        .map(str::to_string)
         .or_else(|| {
             // Allow full SHA if present via show_commit later — try exact oid match length.
             if refname.len() >= 7 && refname.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1276,4 +1287,57 @@ pub async fn create(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     )
     .await;
     to_public_with_codeowners_status(ctx, &row).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_ref_oid;
+    use oxidean_git::GitRef;
+
+    fn git_ref(name: &str, oid: &str) -> GitRef {
+        GitRef {
+            name: name.to_string(),
+            oid: oid.to_string(),
+            tip_author_name: None,
+            tip_committed_at: None,
+        }
+    }
+
+    #[test]
+    fn exact_branch_wins_over_nested_suffix_match() {
+        // `aaa/topic` sorts/lists before `topic` in some ref orders — the
+        // exact `refs/heads/topic` must still win for a `topic` lookup.
+        let refs = vec![
+            git_ref("refs/heads/aaa/topic", "aaa-sha"),
+            git_ref("refs/heads/topic", "topic-sha"),
+        ];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/topic", "topic"),
+            Some("topic-sha")
+        );
+        // The nested branch still resolves through the suffix pass.
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/aaa/topic", "aaa/topic"),
+            Some("aaa-sha")
+        );
+    }
+
+    #[test]
+    fn suffix_match_resolves_nested_branch_names() {
+        let refs = vec![git_ref("refs/heads/feature/topic", "nested-sha")];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/topic", "topic"),
+            Some("nested-sha")
+        );
+    }
+
+    #[test]
+    fn oid_match_is_the_last_resort() {
+        let refs = vec![git_ref("refs/heads/other", "deadbeef")];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/deadbeef", "deadbeef"),
+            Some("deadbeef")
+        );
+        assert_eq!(pick_ref_oid(&refs, "refs/heads/missing", "missing"), None);
+    }
 }

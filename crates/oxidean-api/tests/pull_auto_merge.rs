@@ -1560,6 +1560,7 @@ async fn recovery_releases_saved_publication_when_base_branch_was_deleted() {
             commit_title: None,
             commit_message: None,
             delete_branch: false,
+            auto_merge: false,
             actor: &actor,
         },
     );
@@ -1674,6 +1675,7 @@ async fn recovery_rechecks_policy_and_fences_a_resumed_saved_publisher() {
             commit_title: None,
             commit_message: None,
             delete_branch: false,
+            auto_merge: false,
             actor: &actor,
         },
     );

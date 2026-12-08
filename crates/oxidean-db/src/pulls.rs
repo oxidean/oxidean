@@ -1747,16 +1747,18 @@ pub async fn update_base_sha_if_ref(
     }))
 }
 
+/// `draft = None` preserves the stored value — callers that never saw the
+/// draft field must not write back a stale snapshot.
 pub async fn update_fields(
     pool: &DbPool,
     id: &str,
     title: &str,
     body: &str,
-    draft: bool,
+    draft: Option<bool>,
     base_ref: &str,
     base_sha: &str,
 ) -> Result<bool, String> {
-    let draft_i: i64 = if draft { 1 } else { 0 };
+    let draft_i: Option<i64> = draft.map(|d| if d { 1 } else { 0 });
     match pool {
         DbPool::Sqlite(p) => {
             let mut tx = p
@@ -1776,7 +1778,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND state <> 'merged' AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = COALESCE(?3, draft), base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
@@ -1802,7 +1804,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND state <> 'merged' AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = COALESCE($3, draft), base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
@@ -1828,7 +1830,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state <> 'merged' AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = COALESCE(?, draft), base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(retargeted).bind(retargeted).bind(retargeted).bind(retargeted).bind(id)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
@@ -1899,9 +1901,9 @@ pub async fn claim_pull_merge_with_publication(
             sqlx::query(
                 "INSERT INTO pull_merge_publications (
                     claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
             .bind(&publication.claim_id)
             .bind(&publication.pull_id)
@@ -1914,6 +1916,7 @@ pub async fn claim_pull_merge_with_publication(
             .bind(&publication.actor_login)
             .bind(&publication.commit_message)
             .bind(publication.delete_branch)
+            .bind(publication.auto_merge)
             .bind(&publication.merge_sha)
             .bind(&publication.merged_at)
             .bind(&publication.last_activity_at)
@@ -1971,9 +1974,9 @@ pub async fn claim_pull_merge_with_publication(
             sqlx::query(
                 "INSERT INTO pull_merge_publications (
                     claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             )
             .bind(&publication.claim_id)
             .bind(&publication.pull_id)
@@ -1986,6 +1989,7 @@ pub async fn claim_pull_merge_with_publication(
             .bind(&publication.actor_login)
             .bind(&publication.commit_message)
             .bind(publication.delete_branch)
+            .bind(publication.auto_merge)
             .bind(&publication.merge_sha)
             .bind(&publication.merged_at)
             .bind(&publication.last_activity_at)
@@ -2045,9 +2049,9 @@ pub async fn claim_pull_merge_with_publication(
             sqlx::query(
                 "INSERT INTO pull_merge_publications (
                     claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&publication.claim_id)
             .bind(&publication.pull_id)
@@ -2060,6 +2064,7 @@ pub async fn claim_pull_merge_with_publication(
             .bind(&publication.actor_login)
             .bind(&publication.commit_message)
             .bind(publication.delete_branch)
+            .bind(publication.auto_merge)
             .bind(&publication.merge_sha)
             .bind(&publication.merged_at)
             .bind(&publication.last_activity_at)

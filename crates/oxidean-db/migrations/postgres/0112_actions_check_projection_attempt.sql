@@ -95,3 +95,48 @@ WHERE suites.id = ranked.id
 CREATE UNIQUE INDEX uq_check_suites_actions_run
   ON check_suites(run_id)
   WHERE run_id IS NOT NULL;
+-- The backfill above can leave a run-bound suite in_progress/queued while
+-- every surviving check run is already terminal, and no further job event
+-- will fire to roll it up. Recompute those suites from their runs using the
+-- same rollup rules as `recompute_check_suite`; already-consistent suites
+-- keep their result.
+UPDATE check_suites AS suites
+SET status = rolled.up_status,
+    conclusion = rolled.up_conclusion,
+    updated_at = now()
+FROM (
+  SELECT s.id,
+         CASE
+           WHEN agg.run_count = 0 THEN 'queued'
+           WHEN agg.incomplete = 0 THEN 'completed'
+           WHEN agg.running > 0 THEN 'in_progress'
+           ELSE 'queued'
+         END AS up_status,
+         CASE
+           WHEN agg.run_count > 0 AND agg.incomplete = 0 THEN
+             CASE
+               WHEN agg.failures > 0 THEN 'failure'
+               WHEN agg.cancelled > 0 THEN 'cancelled'
+               ELSE 'success'
+             END
+           ELSE NULL
+         END AS up_conclusion
+  FROM check_suites s
+  LEFT JOIN (
+    SELECT check_suite_id,
+           COUNT(*) AS run_count,
+           SUM(CASE WHEN status <> 'completed' THEN 1 ELSE 0 END) AS incomplete,
+           SUM(CASE WHEN status IN ('in_progress', 'waiting', 'pending') THEN 1 ELSE 0 END) AS running,
+           SUM(CASE WHEN status = 'completed'
+                     AND conclusion IN ('failure', 'timed_out', 'startup_failure', 'action_required')
+                    THEN 1 ELSE 0 END) AS failures,
+           SUM(CASE WHEN status = 'completed'
+                     AND conclusion IN ('cancelled', 'stale')
+                    THEN 1 ELSE 0 END) AS cancelled
+    FROM check_runs
+    GROUP BY check_suite_id
+  ) agg ON agg.check_suite_id = s.id
+  WHERE s.run_id IS NOT NULL
+) rolled
+WHERE suites.id = rolled.id
+  AND (suites.status, suites.conclusion) IS DISTINCT FROM (rolled.up_status, rolled.up_conclusion);

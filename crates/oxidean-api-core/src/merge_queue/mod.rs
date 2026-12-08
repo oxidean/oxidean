@@ -694,6 +694,18 @@ async fn land_group_with_mode(
 ) -> Result<(), AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let base_ref = format!("refs/heads/{}", group.base_ref);
+    let publication_lock = deps
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
+    let current_group = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
+    if current_group.is_none_or(|current| current.state != "checking") {
+        return Ok(());
+    }
+    // Membership is read under the publication fence: group formation holds
+    // the same lock across insert + entry attach, so a snapshot taken before
+    // it could be empty or partial.
     let entries = deps
         .db
         .list_merge_queue_entries_for_group(&group.id)
@@ -702,13 +714,20 @@ async fn land_group_with_mode(
     if entries.is_empty() {
         return Err(invalid("merge queue group has no entries"));
     }
-    let publication_lock = deps
-        .git
-        .lock_merge_publications(&bare)
-        .await
-        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
-    let current_group = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
-    if current_group.is_none_or(|current| current.state != "checking") {
+    // A member dequeued after formation stays attached to the group, but the
+    // published chain still contains its commits — claiming only the queued
+    // survivors would wedge the group (the claim count never matches) or
+    // publish a head the train no longer contains. Tear down and re-form
+    // without it instead. When another claim still fences the group the
+    // destroy refuses; the claim-release retry re-enters here.
+    if entries.iter().any(|entry| entry.state != "queued") {
+        let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+        drop(publication_lock);
+        if destroyed {
+            if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                tracing::warn!(error = %error.message, "merge queue re-form after member dequeue failed");
+            }
+        }
         return Ok(());
     }
     let base_tip = deps
@@ -726,6 +745,30 @@ async fn land_group_with_mode(
             .await
             .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?
     };
+    // Re-read the suite summary under the fence: a rerun that reset the
+    // group's jobs after `after_suite_completed`'s read superseded the green
+    // result, and the group must not publish that head.
+    if mode == LandingMode::PublishAfterChecks && !already_published {
+        match deps
+            .db
+            .summarize_check_suites(&scope.repo_id, &group.head_sha)
+            .await
+        {
+            Ok((total, incomplete, unsuccessful)) => {
+                if total == 0 || incomplete > 0 || unsuccessful > 0 {
+                    let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+                    drop(publication_lock);
+                    if destroyed {
+                        if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                            tracing::warn!(error = %error.message, "merge queue re-form after superseded checks failed");
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(db_err(error)),
+        }
+    }
     let landing_claim_id = landing_claim_id(&group.id);
     if !already_published && entries.iter().any(|entry| entry.tested_head_sha.is_empty()) {
         let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;

@@ -71,10 +71,13 @@ re-evaluates armed pulls, and head movement **disarms** them.
 ## Stale queue-claim recovery
 
 There is no TTL takeover. An operator must stop every Oxidean API instance
-before clearing a claim, so no publisher can still hold that token. First
-inspect the `checking` group, its queued entries, and the base ref. Use these
-queries to get the expected base/head SHAs and confirm each member still has
-its group's claim:
+and wait for all of them to exit *before* the ref and claim reads below — a
+live lander could otherwise publish the group head and fail finalization
+between those reads and the claim update, and the procedure would then clear
+claims for a group that already landed. Only then inspect the `checking`
+group, its queued entries, and the base ref. Use these queries to get the
+expected base/head SHAs and confirm each member still has its group's
+claim:
 
 ```sql
 SELECT id, repo_id, base_ref, base_sha, head_sha
@@ -97,16 +100,22 @@ successfully. Query them with this authenticated RPC, replacing the
 placeholders:
 
 ```json
-{"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>"}}
+{"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>","limit":100}}
 ```
+
+`check.suites.list` defaults to 30 suites and caps `limit` at 100 with no
+cursor, so it cannot prove completeness beyond 100 suites — if the group
+head could carry more, treat the listing as inconclusive and investigate
+before replaying.
 
 Treat the group as published when the live base tip equals `head_sha` or
 `head_sha` is an ancestor of that tip. Check ancestry with
-`git merge-base --is-ancestor '<GROUP_HEAD_SHA>' '<BASE_TIP>'`. If Git cannot
+`git --git-dir='<BARE_REPO_PATH>' merge-base --is-ancestor '<GROUP_HEAD_SHA>' '<BASE_TIP>'`.
+If Git cannot
 determine ancestry, stop and retain the claims. A published group must not have
 its claims cleared: a completed-success suite event or a later base-push event
-re-enters landing and recovers finalization. Otherwise, stop every API instance
-before clearing stale claims. Confirm all group members show the same
+re-enters landing and recovers finalization. Otherwise, with every API
+instance stopped, confirm all group members show the same
 `merge_claim_id` in the query above, and use that exact value below. If the
 member claims differ, stop and investigate instead of clearing them.
 

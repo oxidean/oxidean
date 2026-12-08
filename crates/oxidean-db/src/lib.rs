@@ -1867,7 +1867,7 @@ impl Database {
         id: &str,
         title: &str,
         body: &str,
-        draft: bool,
+        draft: Option<bool>,
         base_ref: &str,
         base_sha: &str,
     ) -> Result<bool, String> {

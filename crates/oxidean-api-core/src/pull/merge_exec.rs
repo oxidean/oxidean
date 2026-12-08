@@ -36,6 +36,10 @@ pub struct PendingPublicationOptions<'a> {
     pub commit_title: Option<&'a str>,
     pub commit_message: Option<&'a str>,
     pub delete_branch: bool,
+    /// Claim origin: `true` for an auto-merge arm claim, `false` for a
+    /// manual `pull.merge`. Recovery applies the saved arm's method/actor
+    /// checks only to auto-merge publications.
+    pub auto_merge: bool,
     pub actor: &'a MergeActor<'a>,
 }
 
@@ -51,6 +55,7 @@ pub fn pending_publication(
         commit_title,
         commit_message,
         delete_branch,
+        auto_merge,
         actor,
     } = options;
     let merged_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -77,6 +82,7 @@ pub fn pending_publication(
         actor_login: actor.login.to_string(),
         commit_message: message,
         delete_branch,
+        auto_merge,
         merge_sha: None,
         merged_at: merged_at.clone(),
         last_activity_at: merged_at,
@@ -127,6 +133,7 @@ pub async fn execute(
             commit_title: options.commit_title,
             commit_message: options.commit_message,
             delete_branch: options.delete_branch,
+            auto_merge: options.expected_auto_merge_method.is_some(),
             actor,
         },
     );
@@ -709,10 +716,15 @@ async fn recovery_gate_passes(
         || pull.draft
         || pull.head_sha != publication.head_sha
         || pull.base_ref != publication.base_ref
-        || pull.auto_merge_method.as_deref().is_some_and(|armed| {
-            armed != publication.merge_method
-                || pull.auto_merge_set_by.as_deref() != Some(publication.merged_by.as_str())
-        })
+        // The saved arm's method/actor match applies only to publications
+        // claimed through auto-merge — a manual merge may legitimately use
+        // a different method/actor while someone else's arm is set.
+        || (publication.auto_merge
+            && pull.auto_merge_method.as_deref().is_some_and(|armed| {
+                armed != publication.merge_method
+                    || pull.auto_merge_set_by.as_deref()
+                        != Some(publication.merged_by.as_str())
+            }))
     {
         return Ok(false);
     }

@@ -240,6 +240,7 @@ pub async fn maybe_fire_pull(
             commit_title: row.auto_merge_commit_title.as_deref(),
             commit_message: row.auto_merge_commit_message.as_deref(),
             delete_branch: false,
+            auto_merge: true,
             actor: &actor,
         },
     );
@@ -258,13 +259,20 @@ pub async fn maybe_fire_pull(
     if !claimed {
         return Ok(());
     }
-    if !deps
+    match deps
         .db
         .touch_pull_merge_publication(&row.id, &claim_id)
         .await
-        .map_err(db_err)?
     {
-        return Ok(());
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(error) => {
+            // The claim committed but never prepared — release it so the
+            // pull does not stay claimed until the stale window, then let
+            // the queued merge retry.
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
+            return Err(db_err(error));
+        }
     }
 
     let current = match deps.db.find_pull_by_id(&row.id).await {
@@ -343,13 +351,17 @@ pub async fn maybe_fire_pull(
             return Ok(());
         }
     };
-    if !deps
+    match deps
         .db
         .touch_pull_merge_publication(&row.id, &claim_id)
         .await
-        .map_err(db_err)?
     {
-        return Ok(());
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(error) => {
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
+            return Err(db_err(error));
+        }
     }
 
     merge_exec::execute(

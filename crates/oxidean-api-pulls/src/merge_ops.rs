@@ -350,6 +350,7 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
             commit_title: req.commit_title.as_deref(),
             commit_message: req.commit_message.as_deref(),
             delete_branch: req.delete_branch.unwrap_or(false),
+            auto_merge: false,
             actor: &merge_actor,
         },
     );

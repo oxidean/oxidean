@@ -14,6 +14,10 @@ pub struct PullMergePublicationRow {
     pub actor_login: String,
     pub commit_message: String,
     pub delete_branch: bool,
+    /// Whether the claim came from an auto-merge arm (`true`) or a manual
+    /// `pull.merge` (`false`) — recovery applies the saved arm's method and
+    /// actor checks only to auto-merge publications.
+    pub auto_merge: bool,
     pub merge_sha: Option<String>,
     pub merged_at: String,
     pub last_activity_at: String,
@@ -106,6 +110,10 @@ macro_rules! map_publication {
                     .map(|value| value != 0)
             })
             .map_err(|e| format!("pull merge publication row: {e}"))?;
+        let auto_merge = row
+            .try_get::<bool, _>("auto_merge")
+            .or_else(|_| row.try_get::<i64, _>("auto_merge").map(|value| value != 0))
+            .map_err(|e| format!("pull merge publication row: {e}"))?;
         Ok(PullMergePublicationRow {
             claim_id: row
                 .try_get("claim_id")
@@ -138,6 +146,7 @@ macro_rules! map_publication {
                 .try_get("commit_message")
                 .map_err(|e| format!("pull merge publication row: {e}"))?,
             delete_branch,
+            auto_merge,
             merge_sha: row
                 .try_get("merge_sha")
                 .map_err(|e| format!("pull merge publication row: {e}"))?,
@@ -155,7 +164,7 @@ pub async fn find(pool: &DbPool, pull_id: &str) -> Result<Option<PullMergePublic
     match pool {
         DbPool::Sqlite(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE pull_id = ?1",
         )
@@ -167,7 +176,7 @@ pub async fn find(pool: &DbPool, pull_id: &str) -> Result<Option<PullMergePublic
         .transpose(),
         DbPool::Postgres(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE pull_id = $1",
         )
@@ -179,7 +188,7 @@ pub async fn find(pool: &DbPool, pull_id: &str) -> Result<Option<PullMergePublic
         .transpose(),
         DbPool::MySql(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE pull_id = ?",
         )
@@ -200,7 +209,7 @@ pub async fn list_stale(
     match pool {
         DbPool::Sqlite(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE last_activity_at < ?1
              ORDER BY last_activity_at LIMIT ?2",
@@ -215,7 +224,7 @@ pub async fn list_stale(
         .collect(),
         DbPool::Postgres(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE last_activity_at < $1
              ORDER BY last_activity_at LIMIT $2",
@@ -230,7 +239,7 @@ pub async fn list_stale(
         .collect(),
         DbPool::MySql(p) => sqlx::query(
             "SELECT claim_id, pull_id, repository_id, base_ref, base_sha, head_sha,
-                    merge_method, merged_by, actor_login, commit_message, delete_branch,
+                    merge_method, merged_by, actor_login, commit_message, delete_branch, auto_merge,
                     merge_sha, merged_at, last_activity_at
              FROM pull_merge_publications WHERE last_activity_at < ?
              ORDER BY last_activity_at LIMIT ?",

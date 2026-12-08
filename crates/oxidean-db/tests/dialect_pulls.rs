@@ -1409,7 +1409,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             &pull.id,
             &pull.title,
             &pull.body,
-            pull.draft,
+            Some(pull.draft),
             "release",
             &pull.base_sha,
         )
@@ -1426,7 +1426,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &pull.id,
         &pull.title,
         &pull.body,
-        pull.draft,
+        Some(pull.draft),
         &pull.base_ref,
         &pull.base_sha,
     )
@@ -1501,7 +1501,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             &pull.id,
             &pull.title,
             &pull.body,
-            pull.draft,
+            Some(pull.draft),
             &pull.base_ref,
             &pull.base_sha,
         )
@@ -1793,7 +1793,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &second_pull.id,
         &second_pull.title,
         &second_pull.body,
-        true,
+        Some(true),
         &second_pull.base_ref,
         &second_pull.base_sha,
     )
@@ -1815,7 +1815,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &second_pull.id,
         &second_pull.title,
         &second_pull.body,
-        false,
+        Some(false),
         &second_pull.base_ref,
         &second_pull.base_sha,
     )
@@ -2031,6 +2031,7 @@ async fn pull_merge_publication_journal_is_recoverable() {
         actor_login: author.username.clone(),
         commit_message: "Recoverable merge".into(),
         delete_branch: false,
+        auto_merge: false,
         merge_sha: None,
         merged_at: "2026-01-01T00:00:00Z".into(),
         last_activity_at: "2026-01-01T00:00:00Z".into(),

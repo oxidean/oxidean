@@ -10,6 +10,7 @@ CREATE TABLE pull_merge_publications (
     actor_login VARCHAR(255) NOT NULL,
     commit_message TEXT NOT NULL,
     delete_branch BOOLEAN NOT NULL,
+    auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
     merge_sha CHAR(40),
     merged_at VARCHAR(40) NOT NULL,
     last_activity_at VARCHAR(40) NOT NULL,
