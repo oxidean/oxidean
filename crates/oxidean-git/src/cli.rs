@@ -2161,7 +2161,7 @@ impl GitBackend for CliGitBackend {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let refspec = format!("{sha}:refs/heads/{branch}");
-        let expected_tip_lease = expected_tip_lease(&branch, base_sha.as_deref());
+        let expected_tip_lease = expected_tip_lease(branch, base_sha.as_deref());
         let mut push_args = vec!["-C", work_str, "push"];
         if let Some(lease) = expected_tip_lease.as_deref() {
             push_args.push(lease);
