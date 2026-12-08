@@ -905,15 +905,14 @@ async fn notify_workflow_job_inner(
     .await;
     if defer_projection {
         let db = db.clone();
-        let action = action.to_owned();
         tokio::spawn(async move {
-            project_check_run_for_job(&db, &job, &run, &action).await;
+            project_check_run_for_job(&db, &job, &run).await;
         });
     } else {
         // Every workflow_job transition mirrors onto the Checks projection —
         // GitHub shows one check run per job. Webhooks only: Actions' own
         // checks never re-trigger `on: check_run/check_suite` workflows.
-        project_check_run_for_job(db, &job, &run, action).await;
+        project_check_run_for_job(db, &job, &run).await;
     }
 }
 
@@ -934,10 +933,10 @@ fn job_check_conclusion(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Map a `workflow_job` action onto `check_run.status`.
-fn workflow_action_check_status(action: &str) -> &'static str {
-    match action {
-        "completed" => "completed",
+fn job_check_status(status: &str) -> &'static str {
+    match status {
+        "success" | "failure" | "cancelled" | "skipped" | "timed_out" | "neutral"
+        | "action_required" | "startup_failure" | "stale" => "completed",
         "in_progress" => "in_progress",
         "waiting" => "waiting",
         _ => "queued",
@@ -953,11 +952,10 @@ async fn project_check_run_for_job(
     db: &Database,
     job: &oxidean_db::actions::ActionJobRow,
     run: &oxidean_db::actions::ActionRunRow,
-    action: &str,
 ) {
     let env_name = std::env::var("OXIDEAN_ENV").unwrap_or_else(|_| "development".into());
-    let check_status = workflow_action_check_status(action);
-    let conclusion = if action == "completed" {
+    let check_status = job_check_status(&job.status);
+    let conclusion = if check_status == "completed" {
         job_check_conclusion(&job.status)
     } else {
         None

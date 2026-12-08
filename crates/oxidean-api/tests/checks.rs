@@ -742,8 +742,10 @@ jobs:
         .await
         .expect("requeue run");
     oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "queued").await;
+    oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "completed").await;
     let reset = db.find_check_run_by_job(job_id).await.unwrap().unwrap();
     assert_eq!(reset.status, "queued");
+    assert_eq!(reset.conclusion, None);
     assert_eq!(reset.conclusion, None);
     assert_eq!(reset.actions_attempt, 2);
 
