@@ -9,8 +9,10 @@ use oxidean_db::BranchProtectionRuleRow;
 use uuid::Uuid;
 
 use oxidean_api_core::auth::gate::require_verified;
-use oxidean_api_core::repo::resolve_repo_for_admin;
+use oxidean_api_core::git::bare_repo_path;
+use oxidean_api_core::repo::{resolve_repo_for_admin, AccessibleRepo};
 use oxidean_api_core::rpc::RpcCtx;
+use oxidean_git::backend::MergePublicationLock;
 
 fn db_err(e: String) -> AppError {
     if e == "database not configured" {
@@ -118,6 +120,39 @@ pub async fn list(
     })
 }
 
+/// Serialize a protection write with in-flight merge publications. A
+/// publisher re-reads the effective rule under `lock_merge_publications`
+/// immediately before pushing, so a rule change must not commit inside that
+/// window — holding the same flock across the DB write makes the re-read
+/// authoritative. `None` when the bare repo is not on disk (no publication
+/// can run against it anyway). The guard must be dropped before calling
+/// `auto_merge::maybe_fire_for_repo`, which acquires the same lock.
+async fn protection_write_lock(
+    ctx: &RpcCtx,
+    accessible: &AccessibleRepo,
+) -> Result<Option<Box<dyn MergePublicationLock>>, AppError> {
+    let Ok(bare) = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    ) else {
+        return Ok(None);
+    };
+    if !bare.is_dir() {
+        return Ok(None);
+    }
+    ctx.git
+        .lock_merge_publications(&bare)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            AppError::new(
+                "repo.internal",
+                format!("merge publication fence failed: {error}"),
+            )
+        })
+}
+
 /// `repo.branchProtection.create` — Admin.
 pub async fn create(
     ctx: &RpcCtx,
@@ -134,30 +169,32 @@ pub async fn create(
     let contexts = contexts_json(&req.required_status_contexts)?;
     let accessible = resolve_repo_for_admin(ctx, &req.owner, &req.name).await?;
     let id = Uuid::new_v4().to_string();
-    let row = ctx
-        .db
-        .insert_branch_protection_rule(
-            &id,
-            &accessible.row.id,
-            req.pattern.trim(),
-            req.require_reviews,
-            count,
-            req.dismiss_stale_reviews,
-            req.require_conversation_resolution,
-            req.require_last_push_approval,
-            &contexts,
-            req.strict_status_checks,
-            req.allow_force_pushes,
-            req.allow_deletions,
-            req.enforce_admins,
-            req.required_linear_history,
-            req.lock_branch,
-            req.require_signed_commits,
-            req.required_merge_queue,
-            req.require_code_owner_reviews,
-        )
-        .await
-        .map_err(db_err)?;
+    let row = {
+        let _publication_lock = protection_write_lock(ctx, &accessible).await?;
+        ctx.db
+            .insert_branch_protection_rule(
+                &id,
+                &accessible.row.id,
+                req.pattern.trim(),
+                req.require_reviews,
+                count,
+                req.dismiss_stale_reviews,
+                req.require_conversation_resolution,
+                req.require_last_push_approval,
+                &contexts,
+                req.strict_status_checks,
+                req.allow_force_pushes,
+                req.allow_deletions,
+                req.enforce_admins,
+                req.required_linear_history,
+                req.lock_branch,
+                req.require_signed_commits,
+                req.required_merge_queue,
+                req.require_code_owner_reviews,
+            )
+            .await
+            .map_err(db_err)?
+    };
     notify_actions_rule(ctx, &accessible, "created", &rule_payload(&row)).await;
     oxidean_api_core::auto_merge::maybe_fire_for_repo(
         &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
@@ -182,30 +219,32 @@ pub async fn update(
     let count = validate_review_count(req.require_reviews, req.required_approving_review_count)?;
     let contexts = contexts_json(&req.required_status_contexts)?;
     let accessible = resolve_repo_for_admin(ctx, &req.owner, &req.name).await?;
-    let row = ctx
-        .db
-        .update_branch_protection_rule(
-            &accessible.row.id,
-            &req.id,
-            req.pattern.trim(),
-            req.require_reviews,
-            count,
-            req.dismiss_stale_reviews,
-            req.require_conversation_resolution,
-            req.require_last_push_approval,
-            &contexts,
-            req.strict_status_checks,
-            req.allow_force_pushes,
-            req.allow_deletions,
-            req.enforce_admins,
-            req.required_linear_history,
-            req.lock_branch,
-            req.require_signed_commits,
-            req.required_merge_queue,
-            req.require_code_owner_reviews,
-        )
-        .await
-        .map_err(db_err)?;
+    let row = {
+        let _publication_lock = protection_write_lock(ctx, &accessible).await?;
+        ctx.db
+            .update_branch_protection_rule(
+                &accessible.row.id,
+                &req.id,
+                req.pattern.trim(),
+                req.require_reviews,
+                count,
+                req.dismiss_stale_reviews,
+                req.require_conversation_resolution,
+                req.require_last_push_approval,
+                &contexts,
+                req.strict_status_checks,
+                req.allow_force_pushes,
+                req.allow_deletions,
+                req.enforce_admins,
+                req.required_linear_history,
+                req.lock_branch,
+                req.require_signed_commits,
+                req.required_merge_queue,
+                req.require_code_owner_reviews,
+            )
+            .await
+            .map_err(db_err)?
+    };
     notify_actions_rule(ctx, &accessible, "edited", &rule_payload(&row)).await;
     oxidean_api_core::auto_merge::maybe_fire_for_repo(
         &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
@@ -224,10 +263,13 @@ pub async fn delete(ctx: &RpcCtx, input: serde_json::Value) -> Result<serde_json
         )
     })?;
     let accessible = resolve_repo_for_admin(ctx, &req.owner, &req.name).await?;
-    ctx.db
-        .delete_branch_protection_rule(&accessible.row.id, &req.id)
-        .await
-        .map_err(db_err)?;
+    {
+        let _publication_lock = protection_write_lock(ctx, &accessible).await?;
+        ctx.db
+            .delete_branch_protection_rule(&accessible.row.id, &req.id)
+            .await
+            .map_err(db_err)?;
+    }
     oxidean_api_core::auto_merge::maybe_fire_for_repo(
         &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
         &accessible.row.id,

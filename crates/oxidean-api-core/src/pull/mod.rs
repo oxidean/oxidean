@@ -358,7 +358,7 @@ pub async fn synchronize_after_push(
         };
         for pull in open.into_iter().filter(|p| p.head_repo_id == repository_id) {
             if let Some(sha) =
-                resolve_ref_sha_at(&git, repos_dir, owner, repo_name, &pull.head_ref).await
+                resolve_branch_sha_at(&git, repos_dir, owner, repo_name, &pull.head_ref).await
             {
                 if sha != pull.head_sha {
                     branch_after.push((pull.head_ref.clone(), sha));
@@ -507,7 +507,7 @@ pub async fn synchronize_pull_after_head_move(
     let base_refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         let observed_base_sha =
-            resolve_ref_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
+            resolve_branch_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
                 .await
                 .unwrap_or_else(|| base_sha.clone());
         if observed_base_sha == base_sha {

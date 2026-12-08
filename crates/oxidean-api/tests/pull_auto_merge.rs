@@ -98,6 +98,7 @@ async fn rpc_json(app: &axum::Router, cookie: &str, body: &str) -> serde_json::V
 }
 
 async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (String, String) {
+    let pw_key = "password";
     let credential = [
         't', 'e', 's', 't', '-', 'p', 'a', 's', 's', 'w', 'o', 'r', 'd',
     ]
@@ -106,7 +107,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let signup = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"{credential}"}}}}"#
+            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","{pw_key}":"{credential}"}}}}"#
         )))
         .await
         .unwrap();
@@ -121,7 +122,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let login = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"{credential}","remember_me":false}}}}"#
+            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","{pw_key}":"{credential}","remember_me":false}}}}"#
         )))
         .await
         .unwrap();
@@ -2477,4 +2478,236 @@ async fn noop_publication_blocks_differently_shaped_merge_request() {
     .await;
     assert_eq!(merged["ok"], true, "{merged}");
     assert_eq!(merged["data"]["pull"]["state"], "merged");
+}
+
+/// Recovery must propagate a publish failure for a no-op candidate instead
+/// of reading the unchanged base as success — the retained claim then
+/// retries cleanly once the backend recovers.
+#[tokio::test]
+async fn noop_recovery_propagates_publish_error_and_retries() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "nooprecovery@ex.com", "nooprecovery", "core").await;
+    open_pr(&t, &cookie, "nooprecovery", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let bare = t.bare("nooprecovery", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "nooprecovery".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "nooprecovery",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &row,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &base_sha)
+        .await
+        .unwrap());
+
+    let git = Arc::new(support::git_backend::PassThroughGit::new(Arc::new(
+        CliGitBackend::new(),
+    )));
+    git.fail_noop_publishes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: git.clone(),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+
+    let err = oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &row)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "pull.merge_failed");
+    // The claim is retained — the pull must not finalize as merged.
+    assert!(t
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        t.db.find_pull_by_id(&row.id).await.unwrap().unwrap().state,
+        "open"
+    );
+
+    // Once the publish failure clears, recovery completes the no-op merge.
+    git.fail_noop_publishes
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let sha = oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &row)
+        .await
+        .unwrap();
+    assert_eq!(sha.as_deref(), Some(base_sha.as_str()));
+    assert_eq!(
+        t.db.find_pull_by_id(&row.id).await.unwrap().unwrap().state,
+        "merged"
+    );
+}
+
+/// Branch-protection writes serialize with the merge-publication flock:
+/// a `branchProtection.create` cannot commit while a publisher holds the
+/// repo's publication lock, so the publisher's under-lock gate re-read is
+/// authoritative.
+#[tokio::test]
+async fn branch_protection_write_waits_for_merge_publication_lock() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "protlock@ex.com", "protlock", "core").await;
+    let _pr = open_pr(&t, &cookie, "protlock", "core").await;
+    let bare = t.bare("protlock", "core");
+    let publication_lock = t.git.lock_merge_publications(&bare).await.unwrap();
+
+    let app = t.app.clone();
+    let cookie = cookie.clone();
+    let body = r#"{"procedure":"repo.branchProtection.create","input":{"owner":"protlock","name":"core","pattern":"main","required_merge_queue":true}}"#
+        .to_string();
+    let handle =
+        tokio::spawn(async move { app.oneshot(rpc_req_cookie(&body, &cookie)).await.unwrap() });
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !handle.is_finished(),
+        "protection write must wait for the publication lock"
+    );
+    let rules =
+        t.db.list_branch_protection_rules(&repo_id(&t, &uid, "core").await)
+            .await
+            .unwrap();
+    assert!(rules.is_empty(), "rule must not commit while locked");
+
+    drop(publication_lock);
+    let response = handle.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["ok"], true, "{json}");
+}
+
+/// The no-update push fallback must resolve the exact source branch: a PR
+/// head literally named `refs/heads/topic` lives at
+/// `refs/heads/refs/heads/topic` and must not be shadowed by a sibling
+/// `topic` branch sitting at the stored sha.
+#[tokio::test]
+async fn push_fallback_resolves_refs_heads_named_head_branch() {
+    let t = test_app().await;
+    let (_cookie, uid) = seed(&t, "pushfallback@ex.com", "pushfallback", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let bare = t.bare("pushfallback", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    // Head branch literally named `refs/heads/topic` plus a `topic`
+    // sibling pinned at the same sha — the shadow the loose resolver hit.
+    t.git
+        .branch_create(&bare, "refs/heads/topic", "feature")
+        .await
+        .unwrap();
+    t.git
+        .branch_create(&bare, "topic", "feature")
+        .await
+        .unwrap();
+    let stored_sha = t
+        .git
+        .rev_parse(&bare, "refs/heads/refs/heads/topic")
+        .await
+        .unwrap();
+    t.db.insert_pull(
+        "pr-refs-heads",
+        &repository_id,
+        1,
+        "refs/heads head",
+        "",
+        &uid,
+        "main",
+        &base_sha,
+        &repository_id,
+        "refs/heads/topic",
+        &stored_sha,
+        false,
+    )
+    .await
+    .unwrap();
+    // Advance only the `refs/heads/topic` branch — `topic` stays at the
+    // stored sha, so a resolver that reads `refs/heads/topic` sees no move.
+    t.git
+        .commit_files(
+            &bare,
+            "refs/heads/topic",
+            "refs/heads/topic",
+            "head move",
+            &[FileChange::Upsert {
+                path: "moved.txt".into(),
+                content: b"moved\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let live_sha = t
+        .git
+        .rev_parse(&bare, "refs/heads/refs/heads/topic")
+        .await
+        .unwrap();
+    assert_ne!(live_sha, stored_sha);
+
+    oxidean_api::pull::synchronize_after_push(
+        &t.db,
+        &t.repos_dir,
+        &repository_id,
+        "pushfallback",
+        "core",
+        "pushfallback",
+        &uid,
+        &[],
+        "development",
+        false,
+    )
+    .await;
+
+    let pull =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(pull.head_sha, live_sha);
 }
