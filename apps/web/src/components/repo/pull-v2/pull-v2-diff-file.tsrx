@@ -7,7 +7,9 @@ import {
   MessageSquare,
   MessageSquarePlus,
 } from "@octanejs/lucide";
+import { useQuery } from "@octanejs/tanstack-query";
 import { useEffect, useId, useMemo, useRef, useState } from "octane";
+import { apiClient } from "@/lib/api-client";
 import { MarkdownBody } from "@/components/repo/markdown-body";
 import { DiffLargeGate } from "@/components/repo/diff-file-header";
 import {
@@ -339,6 +341,7 @@ function CommentNote(props: {
   comment: PullCommentPublic;
   owner: string;
   repoName: string;
+  path: string;
   canInteract: boolean;
   canWrite: boolean;
   canApplySuggestions: boolean;
@@ -357,22 +360,59 @@ function CommentNote(props: {
 }) @{
   const c = props.comment;
   const rangeLabel = commentRangeLabel(c);
-  const appliable = suggestionAppliable(c, props.headSha) && props.canApplySuggestions;
+  const canApplySuggestions = props.canApplySuggestions ?? props.canWrite ?? false;
+  const appliable = suggestionAppliable(c, props.headSha) && canApplySuggestions;
+  const anchoredBlob = useQuery({
+    queryKey: ["pull-suggestion-anchor", props.owner, props.repoName, props.path, c.commit_sha],
+    enabled:
+      c.side === "RIGHT" &&
+      c.commit_sha != null &&
+      c.commit_sha !== props.headSha &&
+      c.line != null,
+    queryFn: async () => {
+      const response = await apiClient.repo.blob({
+        owner: props.owner,
+        name: props.repoName,
+        ref: c.commit_sha!,
+        path: props.path,
+      });
+      return response.ok &&
+        !response.data.is_binary &&
+        !response.data.truncated &&
+        response.data.encoding === "utf-8"
+        ? (response.data.content ?? null)
+        : null;
+    },
+  });
   // The suggested-diff `-` rows: the comment's anchored RIGHT lines as they
   // appear in this diff. `null` when the rendered hunks no longer cover the
   // anchor (outdated comment, scoped view) — the `+` half still renders.
   const removed = useMemo(() => {
-    if (c.side !== "RIGHT" || c.line == null) return null;
+    if (c.side !== "RIGHT" || c.line == null || !c.commit_sha) {
+      return null;
+    }
+    const fromDisplayedDiff = c.commit_sha === props.headSha;
+    const anchoredLines = fromDisplayedDiff ? null : (anchoredBlob.data?.split(/\r?\n/) ?? null);
+    if (!fromDisplayedDiff && !anchoredLines) return null;
     const start = c.start_line ?? c.line;
     const end = c.line;
     const out: string[] = [];
     for (let n = start; n <= end; n++) {
-      const t = props.rightLines.get(n);
+      const t = fromDisplayedDiff ? props.rightLines.get(n) : anchoredLines?.[n - 1];
       if (t == null) return null;
       out.push(t);
     }
     return out;
-  }, [c.id, c.side, c.line, c.start_line, props.rightLines]);
+  }, [
+    c.id,
+    c.side,
+    c.line,
+    c.start_line,
+    c.commit_sha,
+    props.headSha,
+    props.rightLines,
+    anchoredBlob.data,
+  ]);
   const parts = commentBodySegments(c.body).map((seg, i) => ({
     k: `seg-${i}`,
     md: seg.kind === "md" ? seg.text : null,
@@ -459,6 +499,7 @@ function CommentNote(props: {
 function RowNotes(props: {
   owner: string;
   repoName: string;
+  path: string;
   draft: DraftTarget | null;
   draftBody: string;
   draftBusy: boolean;
@@ -506,6 +547,7 @@ function RowNotes(props: {
           comment={c}
           owner={props.owner}
           repoName={props.repoName}
+          path={props.path}
           canInteract={props.canInteract}
           canWrite={props.canWrite}
           canApplySuggestions={props.canApplySuggestions}
@@ -900,6 +942,7 @@ export function PullV2DiffFile(props: {
         <RowNotes
           owner={props.owner}
           repoName={props.repoName}
+          path={props.file.path}
           draft={props.draft?.row === null ? props.draft : null}
           draftBody={props.draftBody}
           draftBusy={props.draftBusy}
@@ -1048,6 +1091,7 @@ export function PullV2DiffFile(props: {
                     <RowNotes
                       owner={props.owner}
                       repoName={props.repoName}
+                      path={props.file.path}
                       draft={props.draft?.row === line.index ? props.draft : null}
                       draftBody={props.draftBody}
                       draftBusy={props.draftBusy}
@@ -1196,6 +1240,7 @@ export function PullV2DiffFile(props: {
                     <RowNotes
                       owner={props.owner}
                       repoName={props.repoName}
+                      path={props.file.path}
                       draft={props.draft?.row === line.index ? props.draft : null}
                       draftBody={props.draftBody}
                       draftBusy={props.draftBusy}

@@ -57,6 +57,18 @@ describe("commentBodySegments", () => {
     expect(segs).toEqual([{ kind: "suggestion", text: "foo\n bar", index: 0 }]);
   });
 
+  it("preserves trailing blank replacement lines while keeping an empty block as delete", () => {
+    expect(commentBodySegments("```suggestion\n\n```")).toEqual([
+      { kind: "suggestion", text: "", index: 0 },
+    ]);
+    expect(commentBodySegments("```suggestion\nfirst\n\n```")).toEqual([
+      { kind: "suggestion", text: "first\n\n", index: 0 },
+    ]);
+    expect(commentBodySegments("```suggestion\n```")).toEqual([
+      { kind: "suggestion", text: "", index: 0 },
+    ]);
+  });
+
   it("does not treat a fence indented over three spaces as a closer", () => {
     expect(commentBodySegments("```suggestion\nx\n    ```")).toEqual([
       { kind: "suggestion", text: "x\n    ```", index: 0 },

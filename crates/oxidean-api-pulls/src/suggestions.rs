@@ -160,16 +160,15 @@ pub fn suggestion_blocks(body: &str) -> Vec<SuggestionBlock> {
         }
         // Collect the suggestion body until its closer.
         i += 1;
-        let mut buf = String::new();
+        let mut content_lines = Vec::new();
         while i < lines.len() && !is_fence_close(lines[i], fence_ch, fence_len) {
-            let content = strip_indent(lines[i], indent);
-            buf.push_str(content);
-            buf.push('\n');
+            content_lines.push(strip_indent(lines[i], indent));
             i += 1;
         }
         i += 1; // consume the closer (or EOF)
-        if buf.ends_with('\n') {
-            buf.pop();
+        let mut buf = content_lines.join("\n");
+        if content_lines.len() > 1 && content_lines.last().is_some_and(|line| line.is_empty()) {
+            buf.push('\n');
         }
         out.push(SuggestionBlock { body: buf });
     }
@@ -486,6 +485,14 @@ async fn current_pull_diff(
     Ok(diff)
 }
 
+fn validate_anchor_eof(content: &str, end_line: i64) -> Result<(), AppError> {
+    let line_count = content.split_inclusive('\n').count();
+    if end_line < 1 || end_line as usize > line_count {
+        return Err(suggestion_out_of_range());
+    }
+    Ok(())
+}
+
 fn validate_diff_anchor(
     diff: &DiffResult,
     suggestion: &ResolvedSuggestion,
@@ -599,22 +606,19 @@ async fn commit_to_head(
         &ctx.env_name,
     )
     .await;
-    oxidean_api_core::pull::sync_open_pulls_for_head_branch(
+    oxidean_api_core::pull::synchronize_after_push(
         &ctx.db,
         &ctx.repos_dir,
-        ctx.git.as_ref(),
         &parts.head_repo.id,
         &parts.head_slug,
         &parts.head_repo.name,
-        &pull.head_ref,
-        &result.sha,
         &user.username,
         &user.id,
+        &updates,
         &ctx.env_name,
         oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx),
     )
-    .await
-    .map_err(db_err)?;
+    .await;
     // GITHUB_TOKEN parity — job-token commits never start `push` runs.
     if !oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx) {
         oxidean_api_core::actions::notify_push_actions(
@@ -746,9 +750,10 @@ pub async fn apply(
         .map_err(db_err)?
         .ok_or_else(|| AppError::new("pull.comment_not_found", "Comment not found"))?;
     let suggestion = resolve_suggestion(&row, &pull, index as usize, &parts.head_tip)?;
+    let content = head_file_text(ctx, &parts, &suggestion.path).await?;
+    validate_anchor_eof(&content, suggestion.end_line)?;
     let diff = current_pull_diff(ctx, &pull, &parts).await?;
     validate_diff_anchor(&diff, &suggestion)?;
-    let content = head_file_text(ctx, &parts, &suggestion.path).await?;
     let new_content = splice_lines(
         &content,
         suggestion.start_line,
@@ -831,9 +836,6 @@ pub async fn apply_batch(
             .push(suggestion);
     }
     let diff = current_pull_diff(ctx, &pull, &parts).await?;
-    for suggestion in by_path.values().flatten() {
-        validate_diff_anchor(&diff, suggestion)?;
-    }
     let mut changes = Vec::with_capacity(by_path.len());
     let mut applied = 0;
     for (path, group) in &by_path {
@@ -849,6 +851,10 @@ pub async fn apply_batch(
             }
         }
         let content = head_file_text(ctx, &parts, path).await?;
+        for suggestion in &group {
+            validate_anchor_eof(&content, suggestion.end_line)?;
+            validate_diff_anchor(&diff, suggestion)?;
+        }
         let line_ending = dominant_line_ending(&content);
         let mut next = content.clone();
         for s in group.iter().rev() {
@@ -962,6 +968,15 @@ mod tests {
     }
 
     #[test]
+    fn blank_replacement_lines_are_preserved() {
+        assert_eq!(suggestion_blocks("```suggestion\n\n```")[0].body, "");
+        assert_eq!(
+            suggestion_blocks("```suggestion\nfirst\n\n```")[0].body,
+            "first\n\n"
+        );
+    }
+
+    #[test]
     fn multiple_blocks_and_tilde_fences() {
         let body =
             "a\n```suggestion\none\n```\nb\n~~~suggestion\ntwo\n~~~\n```rust\nnot a suggestion\n```\n";
@@ -1050,6 +1065,11 @@ mod tests {
     fn splice_replaces_single_line() {
         let out = splice_lines("a\nb\nc\n", 2, 2, "B").unwrap();
         assert_eq!(out, "a\nB\nc\n");
+    }
+
+    #[test]
+    fn splice_preserves_blank_replacement_lines() {
+        assert_eq!(splice_lines("a\nb\nc\n", 2, 2, "\n").unwrap(), "a\n\nc\n");
     }
 
     #[test]

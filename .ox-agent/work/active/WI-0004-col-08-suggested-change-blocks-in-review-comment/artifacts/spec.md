@@ -164,7 +164,8 @@ AC-6 Applying commits as the applier (signed web-flow commit) with
 AC-7 `apply_batch` over 2+ comments in the same file yields ONE commit
     with both replacements; overlapping ranges reject; comments in
     different files batch in the same commit.
-AC-8 Multi-fence comment: `suggestion_index` selects; missing index →
+AC-8 Multi-fence comment: an omitted `suggestion_index` selects fence zero;
+    an explicit index selects that fence; an unavailable selected fence →
     `pull.suggestion_not_found`.
 AC-9 Out-of-range anchor (`line` > EOF) → `pull.suggestion_out_of_range`;
     outdated comments reject with `pull.suggestion_invalid` rather than

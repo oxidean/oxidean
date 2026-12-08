@@ -488,6 +488,10 @@ async fn run_git_stdout_env_bounded(
 /// a non-FF rejection is a tip race → `Conflict(conflict_msg)` (fixed text —
 /// subprocess stderr never reaches the caller); a `hooks/update` decline is
 /// a protection denial → `Denied`; anything else stays opaque `Process`.
+fn expected_tip_lease(branch: &str, expected_base_sha: Option<&str>) -> Option<String> {
+    expected_base_sha.map(|expected| format!("--force-with-lease=refs/heads/{branch}:{expected}"))
+}
+
 fn classify_push_error(err: GitError, conflict_msg: &'static str) -> GitError {
     match err {
         GitError::Process(msg) => {
@@ -2157,7 +2161,13 @@ impl GitBackend for CliGitBackend {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let refspec = format!("{sha}:refs/heads/{branch}");
-        match run_git_with_env(&["-C", work_str, "push", bare_str, &refspec], &hook_pairs)
+        let expected_tip_lease = expected_tip_lease(&branch, base_sha.as_deref());
+        let mut push_args = vec!["-C", work_str, "push"];
+        if let Some(lease) = expected_tip_lease.as_deref() {
+            push_args.push(lease);
+        }
+        push_args.extend([bare_str, &refspec]);
+        match run_git_with_env(&push_args, &hook_pairs)
             .await
             .map_err(|e| {
                 classify_push_error(e, "branch tip moved while committing — retry the change")
@@ -4847,6 +4857,15 @@ mod tests {
             "error: cannot run ssh: No such file or directory\nfatal: unable to fork"
         ));
         assert!(!looks_like_missing_ssh("Permission denied (publickey)."));
+    }
+
+    #[test]
+    fn expected_tip_lease_is_only_set_for_an_existing_head() {
+        assert_eq!(
+            expected_tip_lease("feature", Some("abc123")),
+            Some("--force-with-lease=refs/heads/feature:abc123".into())
+        );
+        assert_eq!(expected_tip_lease("feature", None), None);
     }
 
     #[tokio::test]

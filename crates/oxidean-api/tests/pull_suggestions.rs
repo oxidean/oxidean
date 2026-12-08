@@ -874,7 +874,7 @@ async fn apply_rejects_invalid_targets() {
     )
     .await;
     assert_eq!(r["ok"], false, "beyond EOF — {r}");
-    assert_eq!(r["error"]["code"], "pull.suggestion_invalid");
+    assert_eq!(r["error"]["code"], "pull.suggestion_out_of_range");
 
     // Closed PR.
     let close = rpc_json(
@@ -955,6 +955,16 @@ async fn apply_batch_commits_once_across_ranges() {
         "THREE",
     )
     .await;
+    let before = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.get","input":{{"owner":"ownfive","name":"suggfive","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(before["ok"], true, "before batch — {before}");
+    let before_head = before["data"]["head_sha"].as_str().unwrap();
     let apply = rpc_json(
         &app,
         &cookie,
@@ -991,6 +1001,7 @@ async fn apply_batch_commits_once_across_ranges() {
         commit["data"]["subject"],
         "Apply suggestions from code review"
     );
+    assert_eq!(commit["data"]["parents"], serde_json::json!([before_head]));
 
     // Overlapping ranges reject the whole batch.
     let o1 = plant_suggestion(
@@ -1239,6 +1250,16 @@ async fn apply_multi_fence_selects_index() {
         false,
     )
     .await;
+    let missing = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"ownsix","name":"suggsix","number":{number},"comment_id":"{cid}","suggestion_index":2}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(missing["ok"], false, "missing selected fence — {missing}");
+    assert_eq!(missing["error"]["code"], "pull.suggestion_not_found");
     let apply = rpc_json(
         &app,
         &cookie,

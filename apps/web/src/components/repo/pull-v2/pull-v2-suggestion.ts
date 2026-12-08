@@ -52,7 +52,7 @@ function stripIndent(line: string, indent: number): string {
  */
 export function commentBodySegments(body: string): SuggestionSegment[] {
   const lines = body.split(/\r?\n/);
-  if (/(?:\r\n?|\n)$/.test(body)) lines.pop();
+  if (/\r?\n$/.test(body)) lines.pop();
   const out: SuggestionSegment[] = [];
   let mdStart = 0;
   let index = 0;
@@ -92,7 +92,12 @@ export function commentBodySegments(body: string): SuggestionSegment[] {
     }
     if (i < lines.length) i++; // consume the closer; EOF already ends the body
     pushMd(openerIndex);
-    out.push({ kind: "suggestion", text: buf.join("\n"), index: index++ });
+    const text = buf.join("\n");
+    out.push({
+      kind: "suggestion",
+      text: buf.length > 1 && buf[buf.length - 1] === "" ? `${text}\n` : text,
+      index: index++,
+    });
     mdStart = i;
   }
   pushMd(lines.length);
