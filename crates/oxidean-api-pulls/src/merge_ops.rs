@@ -369,10 +369,47 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
             && !pending_publication_matches(&publication, &row, &req)
             && saved_merge_needs_republish(ctx, &accessible, &publication).await
         {
-            return Err(AppError::new(
-                "pull.merge_in_progress",
-                "a different merge is already prepared for this pull request; retry the original merge request or wait for it to resolve",
-            ));
+            // A differently shaped request must not be attributed the saved
+            // merge's options — but refusing before recovery can wedge the
+            // pull when the saved gate has since failed: only a retry with
+            // the exact saved options ever reaches recovery. Run a
+            // retire-only recovery first: it releases the claim when the
+            // gate failed or the candidate went obsolete, but never
+            // publishes — a still-valid saved merge stays for its rightful
+            // caller.
+            if let Some(sha) =
+                oxidean_api_core::pull::merge_exec::recover_pending_publication_retire_only(
+                    &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+                    &recovery_scope,
+                    &row,
+                )
+                .await?
+            {
+                let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+                let pull = to_public(ctx, &updated).await?;
+                return Ok(MergePullResponse {
+                    pull,
+                    merge_commit_sha: sha,
+                });
+            }
+            // Recovery declined. If the claim was retired the pull can take
+            // a fresh merge; a surviving pending publication still blocks
+            // differently shaped requests.
+            if ctx
+                .db
+                .find_pull_merge_publication(&row.id)
+                .await
+                .map_err(db_err)?
+                .is_some_and(|current| {
+                    current.merge_sha.is_some()
+                        && !pending_publication_matches(&current, &row, &req)
+                })
+            {
+                return Err(AppError::new(
+                    "pull.merge_in_progress",
+                    "a different merge is already prepared for this pull request; retry the original merge request or wait for it to resolve",
+                ));
+            }
         }
     }
     if let Some(sha) = oxidean_api_core::pull::merge_exec::recover_pending_publication(

@@ -473,6 +473,72 @@ pub async fn sync_open_pulls_for_head_branch(
     Ok(())
 }
 
+/// Detached retry for a head-move synchronize whose gate write timed out
+/// behind a live merge publication. Re-runs the full synchronize once the
+/// claim clears; bounded by the stale-claim horizon so a dead claim cannot
+/// retry forever. Uses a fresh `CliGitBackend` — production callers all run
+/// on the CLI backend, and this path only fires after a real 300s timeout.
+#[allow(clippy::too_many_arguments)]
+fn schedule_head_move_synchronize_retry(
+    db: Database,
+    repos_dir: std::path::PathBuf,
+    pull: PullRow,
+    base_owner: String,
+    base_name: String,
+    head_owner: String,
+    head_name: String,
+    new_head_sha: String,
+    actor_login: String,
+    actor_id: String,
+    env_name: String,
+    job_token_actor: bool,
+) {
+    tokio::spawn(async move {
+        // Stale merge claims are discarded after 15 minutes without
+        // activity; give live publications a margin past that horizon.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Ok(Some(current)) = db.find_pull_by_id(&pull.id).await else {
+                return;
+            };
+            if current.state != "open" {
+                return;
+            }
+            let git = CliGitBackend::new();
+            match synchronize_pull_after_head_move(
+                &db,
+                &repos_dir,
+                &git,
+                &current,
+                &base_owner,
+                &base_name,
+                &head_owner,
+                &head_name,
+                &new_head_sha,
+                &actor_login,
+                &actor_id,
+                &env_name,
+                job_token_actor,
+            )
+            .await
+            {
+                Ok(_) => return,
+                Err(error)
+                    if error == PULL_MERGE_IN_PROGRESS
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(pull = %pull.id, error = %error, "head-move synchronize retry failed");
+                    return;
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 /// After a pull's head moved to `new_head_sha` — either via a same-repo push
 /// (`sync_open_pulls_for_branch`) or via `pull.updateBranch` / `repo.syncFork`
@@ -546,7 +612,7 @@ pub async fn synchronize_pull_after_head_move(
     // Resolve the exact source branch for the head write. A missing or
     // unreadable ref is "unknown", not the event's sha — a delayed sync
     // must never write a stale push sha over a newer synchronized head.
-    let (auto_merge_disarmed, latest_head_sha, head_committed) = retry_merge_gate_write(|| async {
+    let gate_write = retry_merge_gate_write(|| async {
         let Some(resolved) =
             resolve_branch_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
         else {
@@ -565,7 +631,34 @@ pub async fn synchronize_pull_after_head_move(
             oxidean_db::PullHeadUpdate::Unchanged => Ok((false, resolved, false)),
         }
     })
-    .await?;
+    .await;
+    let (auto_merge_disarmed, latest_head_sha, head_committed) = match gate_write {
+        Ok(written) => written,
+        Err(error) if error == PULL_MERGE_IN_PROGRESS => {
+            // A live merge publication can hold the claim far longer than
+            // the gate-write budget (large repos, no overall publish
+            // timeout). Failing here would leave `head_sha` stale until
+            // the next push — schedule a detached retry that re-runs the
+            // synchronize once the claim clears instead of blocking this
+            // post-push hook any longer.
+            schedule_head_move_synchronize_retry(
+                db.clone(),
+                repos_dir.to_path_buf(),
+                pull.clone(),
+                base_owner.to_string(),
+                base_name.to_string(),
+                head_owner.to_string(),
+                head_name.to_string(),
+                new_head_sha.to_string(),
+                actor_login.to_string(),
+                actor_id.to_string(),
+                env_name.to_string(),
+                job_token_actor,
+            );
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let current = db
         .find_pull_by_id(&pull.id)
         .await?

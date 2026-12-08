@@ -633,6 +633,27 @@ pub async fn recover_pending_publication(
     scope: &QueueScope,
     row: &PullRow,
 ) -> Result<Option<String>, AppError> {
+    recover_pending_publication_mode(deps, scope, row, true).await
+}
+
+/// Retire-only recovery for callers that must not publish the saved merge
+/// (e.g. a differently shaped `pull.merge` request): releases claims whose
+/// gate failed or went obsolete, but leaves a still-valid claim untouched
+/// and reports `None`.
+pub async fn recover_pending_publication_retire_only(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+) -> Result<Option<String>, AppError> {
+    recover_pending_publication_mode(deps, scope, row, false).await
+}
+
+async fn recover_pending_publication_mode(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+    allow_publish: bool,
+) -> Result<Option<String>, AppError> {
     let Some(initial_publication) = deps
         .db
         .find_pull_merge_publication(&row.id)
@@ -854,6 +875,11 @@ pub async fn recover_pending_publication(
                     .discard_prepared_merge(&path, &publication.claim_id)
                     .await;
             }
+            return Ok(None);
+        }
+        if !allow_publish {
+            // Retire-only pass: every gate check passed, so the claim is
+            // still valid — leave it for its rightful caller.
             return Ok(None);
         }
         if let Err(error) = deps
