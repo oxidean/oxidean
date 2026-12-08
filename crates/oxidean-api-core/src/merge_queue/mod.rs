@@ -681,18 +681,7 @@ pub async fn land_group(
                 None
             };
             if let Some(reason) = reason {
-                if dequeue_observed_group_member(
-                    deps,
-                    scope,
-                    &pull,
-                    entry,
-                    group,
-                    reason,
-                    "oxidean[bot]",
-                    "",
-                )
-                .await?
-                {
+                if dequeue_observed_group_member(deps, scope, &pull, entry, group, reason).await? {
                     if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
                         tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
                     }
@@ -1224,8 +1213,6 @@ async fn dequeue_observed_group_member(
     entry: &oxidean_db::MergeQueueEntryRow,
     group: &MergeGroupRow,
     reason: &str,
-    sender_login: &str,
-    sender_id: &str,
 ) -> Result<bool, AppError> {
     let Some(updated) = deps
         .db
@@ -1244,8 +1231,8 @@ async fn dequeue_observed_group_member(
         pull,
         "dequeued",
         Some(reason),
-        sender_login,
-        sender_id,
+        "oxidean[bot]",
+        "",
     )
     .await;
     if let Some(current_group_id) = updated.group_id.as_deref() {
