@@ -95,12 +95,37 @@ export function commentBodySegments(body: string): SuggestionSegment[] {
     const text = buf.join("\n");
     out.push({
       kind: "suggestion",
-      text: buf.length > 1 && buf[buf.length - 1] === "" ? `${text}\n` : text,
+      text: buf.length > 0 && buf[buf.length - 1] === "" ? `${text}\n` : text,
       index: index++,
     });
     mdStart = i;
   }
   pushMd(lines.length);
+  return out;
+}
+
+export function suggestionRemovedLines(input: {
+  side: string | null;
+  line: number | null;
+  startLine: number | null;
+  commentSha: string | null;
+  displayedHeadSha?: string | null;
+  displayedLines: ReadonlyMap<number, string>;
+  anchoredContent?: string | null;
+}): string[] | null {
+  const { side, line, startLine, commentSha, displayedHeadSha, displayedLines } = input;
+  if (side !== "RIGHT" || line == null || !commentSha) return null;
+  const fromDisplayedDiff = commentSha === displayedHeadSha;
+  const anchoredLines = fromDisplayedDiff ? null : (input.anchoredContent?.split(/\r?\n/) ?? null);
+  if (!fromDisplayedDiff && !anchoredLines) return null;
+  const start = startLine ?? line;
+  if (start < 1 || line < start) return null;
+  const out: string[] = [];
+  for (let n = start; n <= line; n++) {
+    const text = fromDisplayedDiff ? displayedLines.get(n) : anchoredLines?.[n - 1];
+    if (text == null) return null;
+    out.push(text);
+  }
   return out;
 }
 

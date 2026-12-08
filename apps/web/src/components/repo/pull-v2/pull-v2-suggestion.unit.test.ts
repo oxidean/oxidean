@@ -3,6 +3,7 @@ import {
   commentBodySegments,
   suggestionAppliable,
   suggestionBlockCount,
+  suggestionRemovedLines,
 } from "./pull-v2-suggestion";
 
 const base = {
@@ -59,7 +60,7 @@ describe("commentBodySegments", () => {
 
   it("preserves trailing blank replacement lines while keeping an empty block as delete", () => {
     expect(commentBodySegments("```suggestion\n\n```")).toEqual([
-      { kind: "suggestion", text: "", index: 0 },
+      { kind: "suggestion", text: "\n", index: 0 },
     ]);
     expect(commentBodySegments("```suggestion\nfirst\n\n```")).toEqual([
       { kind: "suggestion", text: "first\n\n", index: 0 },
@@ -136,6 +137,36 @@ describe("commentBodySegments", () => {
       { kind: "md", text: "first paragraph\nsecond paragraph" },
       { kind: "suggestion", text: "replacement", index: 0 },
     ]);
+  });
+});
+
+describe("suggestionRemovedLines", () => {
+  it("uses anchored content when a scoped diff displays another revision", () => {
+    expect(
+      suggestionRemovedLines({
+        side: "RIGHT",
+        line: 2,
+        startLine: null,
+        commentSha: "current-head",
+        displayedHeadSha: "scoped-head",
+        displayedLines: new Map([[2, "different scoped line"]]),
+        anchoredContent: "first line\ncomment anchor\nthird line\n",
+      }),
+    ).toEqual(["comment anchor"]);
+  });
+
+  it("uses displayed rows when their head matches the comment anchor", () => {
+    expect(
+      suggestionRemovedLines({
+        side: "RIGHT",
+        line: 2,
+        startLine: null,
+        commentSha: "matching-head",
+        displayedHeadSha: "matching-head",
+        displayedLines: new Map([[2, "displayed anchor"]]),
+        anchoredContent: "first line\nother line\n",
+      }),
+    ).toEqual(["displayed anchor"]);
   });
 });
 

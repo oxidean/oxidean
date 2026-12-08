@@ -250,6 +250,11 @@ async fn plant_suggestion(
     start_line: Option<i64>,
     suggestion: &str,
 ) -> String {
+    let body = if suggestion.is_empty() {
+        "Please fix:\n```suggestion\n```\n".to_string()
+    } else {
+        format!("Please fix:\n```suggestion\n{suggestion}\n```\n")
+    };
     plant_comment_body(
         app,
         cookie,
@@ -260,7 +265,7 @@ async fn plant_suggestion(
         "RIGHT",
         line,
         start_line,
-        &format!("Please fix:\n```suggestion\n{suggestion}\n```\n"),
+        &body,
         false,
     )
     .await
@@ -701,6 +706,43 @@ async fn apply_range_and_empty_suggestion() {
         "PR line one\nnew A\nnew B\nline five\n"
     );
 
+    let blank = plant_comment_body(
+        &app,
+        &cookie,
+        "owntwo",
+        "suggtwo",
+        number,
+        "docs/guide.md",
+        "RIGHT",
+        2,
+        None,
+        "```suggestion\n\n```\n",
+        false,
+    )
+    .await;
+    let apply_blank = rpc_json(
+        &app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"owntwo","name":"suggtwo","number":{number},"comment_id":"{blank}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(apply_blank["ok"], true, "blank-line apply — {apply_blank}");
+    let blank_blob = blob_content(
+        &app,
+        &cookie,
+        "owntwo",
+        "suggtwo",
+        "feature",
+        "docs/guide.md",
+    )
+    .await;
+    assert_eq!(
+        blank_blob["data"]["content"],
+        "PR line one\n\nnew B\nline five\n"
+    );
+
     // Empty suggestion deletes the range. Comment anchored on the *original*
     // line numbering is not what a fresh author sees — re-anchor at current
     // content: file is now 4 lines; delete lines 3..4 via a range comment.
@@ -723,7 +765,7 @@ async fn apply_range_and_empty_suggestion() {
         "docs/guide.md",
     )
     .await;
-    assert_eq!(blob2["data"]["content"], "PR line one\nnew A\n");
+    assert_eq!(blob2["data"]["content"], "PR line one\n\n");
 }
 
 #[tokio::test]

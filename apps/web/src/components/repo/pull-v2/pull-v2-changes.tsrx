@@ -49,6 +49,8 @@ import { suggestionAppliable } from "./pull-v2-suggestion";
 type PullV2ChangesProps = {
   owner: string;
   repoName: string;
+  headOwner?: string;
+  headRepoName?: string;
   number: number;
   canInteract: boolean;
   /** Write+ capability — pending drafts + review submit are Write-gated. */
@@ -1070,6 +1072,8 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
                     <PullV2DiffFile
                       owner={props.owner}
                       repoName={props.repoName}
+                      headOwner={props.headOwner}
+                      headRepoName={props.headRepoName}
                       file={f}
                       view={view}
                       wrap={wrap}
@@ -1105,6 +1109,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
                       onDiscardPending={(id) => void discardPending(id)}
                       canApplySuggestions={canApplySuggestions}
                       headSha={props.headSha}
+                      displayedHeadSha={anchorSha}
                       suggestionBatch={currentBatchIds}
                       applyBusy={applyBusy}
                       applyError={applyError}

@@ -36,7 +36,11 @@ import {
   fileStatusMeta,
   type DraftTarget,
 } from "./pull-v2-diff-utils";
-import { commentBodySegments, suggestionAppliable } from "./pull-v2-suggestion";
+import {
+  commentBodySegments,
+  suggestionAppliable,
+  suggestionRemovedLines,
+} from "./pull-v2-suggestion";
 
 type KeyedRow = HighlightedDiffLine & {
   index: number;
@@ -341,11 +345,14 @@ function CommentNote(props: {
   comment: PullCommentPublic;
   owner: string;
   repoName: string;
+  headOwner?: string;
+  headRepoName?: string;
   path: string;
   canInteract: boolean;
   canWrite: boolean;
   canApplySuggestions: boolean;
   headSha?: string;
+  displayedHeadSha?: string;
   /** newNo → head-side line text, for the `-` half of the suggested diff. */
   rightLines: Map<number, string>;
   inBatch: boolean;
@@ -367,12 +374,12 @@ function CommentNote(props: {
     enabled:
       c.side === "RIGHT" &&
       c.commit_sha != null &&
-      c.commit_sha !== props.headSha &&
+      c.commit_sha !== props.displayedHeadSha &&
       c.line != null,
     queryFn: async () => {
       const response = await apiClient.repo.blob({
-        owner: props.owner,
-        name: props.repoName,
+        owner: props.headOwner ?? props.owner,
+        name: props.headRepoName ?? props.repoName,
         ref: c.commit_sha!,
         path: props.path,
       });
@@ -384,35 +391,27 @@ function CommentNote(props: {
         : null;
     },
   });
-  // The suggested-diff `-` rows: the comment's anchored RIGHT lines as they
-  // appear in this diff. `null` when the rendered hunks no longer cover the
-  // anchor (outdated comment, scoped view) — the `+` half still renders.
-  const removed = useMemo(() => {
-    if (c.side !== "RIGHT" || c.line == null || !c.commit_sha) {
-      return null;
-    }
-    const fromDisplayedDiff = c.commit_sha === props.headSha;
-    const anchoredLines = fromDisplayedDiff ? null : (anchoredBlob.data?.split(/\r?\n/) ?? null);
-    if (!fromDisplayedDiff && !anchoredLines) return null;
-    const start = c.start_line ?? c.line;
-    const end = c.line;
-    const out: string[] = [];
-    for (let n = start; n <= end; n++) {
-      const t = fromDisplayedDiff ? props.rightLines.get(n) : anchoredLines?.[n - 1];
-      if (t == null) return null;
-      out.push(t);
-    }
-    return out;
-  }, [
-    c.id,
-    c.side,
-    c.line,
-    c.start_line,
-    c.commit_sha,
-    props.headSha,
-    props.rightLines,
-    anchoredBlob.data,
-  ]);
+  const removed = useMemo(
+    () =>
+      suggestionRemovedLines({
+        side: c.side,
+        line: c.line,
+        startLine: c.start_line,
+        commentSha: c.commit_sha,
+        displayedHeadSha: props.displayedHeadSha,
+        displayedLines: props.rightLines,
+        anchoredContent: anchoredBlob.data,
+      }),
+    [
+      c.side,
+      c.line,
+      c.start_line,
+      c.commit_sha,
+      props.displayedHeadSha,
+      props.rightLines,
+      anchoredBlob.data,
+    ],
+  );
   const parts = commentBodySegments(c.body).map((seg, i) => ({
     k: `seg-${i}`,
     md: seg.kind === "md" ? seg.text : null,
@@ -499,6 +498,8 @@ function CommentNote(props: {
 function RowNotes(props: {
   owner: string;
   repoName: string;
+  headOwner?: string;
+  headRepoName?: string;
   path: string;
   draft: DraftTarget | null;
   draftBody: string;
@@ -510,6 +511,7 @@ function RowNotes(props: {
   canWrite: boolean;
   canApplySuggestions: boolean;
   headSha?: string;
+  displayedHeadSha?: string;
   minimizeComments: boolean;
   rightLines: Map<number, string>;
   suggestionBatch: string[];
@@ -547,11 +549,14 @@ function RowNotes(props: {
           comment={c}
           owner={props.owner}
           repoName={props.repoName}
+          headOwner={props.headOwner}
+          headRepoName={props.headRepoName}
           path={props.path}
           canInteract={props.canInteract}
           canWrite={props.canWrite}
           canApplySuggestions={props.canApplySuggestions}
           headSha={props.headSha}
+          displayedHeadSha={props.displayedHeadSha}
           rightLines={props.rightLines}
           inBatch={props.suggestionBatch.includes(c.id)}
           applyBusy={props.applyBusy}
@@ -576,6 +581,8 @@ function RowNotes(props: {
 export function PullV2DiffFile(props: {
   owner: string;
   repoName: string;
+  headOwner?: string;
+  headRepoName?: string;
   file: PullDiffFile;
   view: "unified" | "split";
   wrap: boolean;
@@ -589,6 +596,7 @@ export function PullV2DiffFile(props: {
   canWrite?: boolean;
   canApplySuggestions?: boolean;
   headSha?: string;
+  displayedHeadSha?: string;
   minimizeComments: boolean;
   /** Server-side pending drafts anchored to this file. */
   pending: PullCommentPublic[];
@@ -942,6 +950,8 @@ export function PullV2DiffFile(props: {
         <RowNotes
           owner={props.owner}
           repoName={props.repoName}
+          headOwner={props.headOwner}
+          headRepoName={props.headRepoName}
           path={props.file.path}
           draft={props.draft?.row === null ? props.draft : null}
           draftBody={props.draftBody}
@@ -954,6 +964,7 @@ export function PullV2DiffFile(props: {
           rightLines={rightLines}
           canApplySuggestions={props.canApplySuggestions ?? false}
           headSha={props.headSha}
+          displayedHeadSha={props.displayedHeadSha}
           suggestionBatch={props.suggestionBatch ?? []}
           applyBusy={props.applyBusy ?? false}
           applyError={props.applyError ?? null}
@@ -1091,6 +1102,8 @@ export function PullV2DiffFile(props: {
                     <RowNotes
                       owner={props.owner}
                       repoName={props.repoName}
+                      headOwner={props.headOwner}
+                      headRepoName={props.headRepoName}
                       path={props.file.path}
                       draft={props.draft?.row === line.index ? props.draft : null}
                       draftBody={props.draftBody}
@@ -1103,6 +1116,7 @@ export function PullV2DiffFile(props: {
                       rightLines={rightLines}
                       canApplySuggestions={props.canApplySuggestions ?? false}
                       headSha={props.headSha}
+                      displayedHeadSha={props.displayedHeadSha}
                       suggestionBatch={props.suggestionBatch ?? []}
                       applyBusy={props.applyBusy ?? false}
                       applyError={props.applyError ?? null}
@@ -1240,6 +1254,8 @@ export function PullV2DiffFile(props: {
                     <RowNotes
                       owner={props.owner}
                       repoName={props.repoName}
+                      headOwner={props.headOwner}
+                      headRepoName={props.headRepoName}
                       path={props.file.path}
                       draft={props.draft?.row === line.index ? props.draft : null}
                       draftBody={props.draftBody}
@@ -1252,6 +1268,7 @@ export function PullV2DiffFile(props: {
                       rightLines={rightLines}
                       canApplySuggestions={props.canApplySuggestions ?? false}
                       headSha={props.headSha}
+                      displayedHeadSha={props.displayedHeadSha}
                       suggestionBatch={props.suggestionBatch ?? []}
                       applyBusy={props.applyBusy ?? false}
                       applyError={props.applyError ?? null}

@@ -167,7 +167,7 @@ pub fn suggestion_blocks(body: &str) -> Vec<SuggestionBlock> {
         }
         i += 1; // consume the closer (or EOF)
         let mut buf = content_lines.join("\n");
-        if content_lines.len() > 1 && content_lines.last().is_some_and(|line| line.is_empty()) {
+        if content_lines.last().is_some_and(|line| line.is_empty()) {
             buf.push('\n');
         }
         out.push(SuggestionBlock { body: buf });
@@ -969,7 +969,7 @@ mod tests {
 
     #[test]
     fn blank_replacement_lines_are_preserved() {
-        assert_eq!(suggestion_blocks("```suggestion\n\n```")[0].body, "");
+        assert_eq!(suggestion_blocks("```suggestion\n\n```")[0].body, "\n");
         assert_eq!(
             suggestion_blocks("```suggestion\nfirst\n\n```")[0].body,
             "first\n\n"
