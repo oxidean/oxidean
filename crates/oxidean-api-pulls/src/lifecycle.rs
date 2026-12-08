@@ -483,6 +483,12 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         .map_err(db_err)?;
     }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
+    if updated.state == "merged" {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "merged pull requests cannot be updated",
+        ));
+    }
     let head_changed = head_changed && updated.state == "open" && updated.head_sha == new_head_sha;
     let base_changed = updated.base_ref != row.base_ref || updated.base_sha != row.base_sha;
     if head_changed {

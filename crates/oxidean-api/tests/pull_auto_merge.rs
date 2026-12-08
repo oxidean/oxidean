@@ -1392,6 +1392,102 @@ async fn merge_gate_write_retries_after_claim_release() {
 }
 
 #[tokio::test]
+async fn pull_update_rejects_an_active_merge_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "am-update-retry@ex.com", "amupdateretry", "core").await;
+    let pr = open_pr(&t, &cookie, "amupdateretry", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    let claim_id = "update-in-flight-claim";
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            claim_id,
+        )
+        .await
+        .unwrap());
+
+    let response = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.update","input":{{"owner":"amupdateretry","name":"core","number":{number},"title":"updated during merge"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(
+        response["error"]["code"], "pull.merge_in_progress",
+        "{response}"
+    );
+    assert_eq!(
+        t.db.find_pull_by_id(&pull.id).await.unwrap().unwrap().title,
+        pull.title
+    );
+    t.db.release_pull_merge_claim(&pull.id, claim_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pull_close_reports_an_active_merge_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "am-close-retry@ex.com", "amcloseretry", "core").await;
+    let pr = open_pr(&t, &cookie, "amcloseretry", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    let claim_id = "close-in-flight-claim";
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            claim_id,
+        )
+        .await
+        .unwrap());
+
+    let response = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.close","input":{{"owner":"amcloseretry","name":"core","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(
+        response["error"]["code"], "pull.merge_in_progress",
+        "{response}"
+    );
+    assert_eq!(
+        t.db.find_pull_by_id(&pull.id).await.unwrap().unwrap().state,
+        "open"
+    );
+    t.db.release_pull_merge_claim(&pull.id, claim_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn manual_merge_reports_an_active_merge_claim() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "am-claim@ex.com", "amclaim", "core").await;

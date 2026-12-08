@@ -1061,7 +1061,12 @@ pub async fn close_and_clear_auto_merge(
 ) -> Result<bool, String> {
     let affected = match pool {
         DbPool::Sqlite(p) => {
-            sqlx::query(
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin close pull failed: {e}"))?;
+            lock_pull_merge_gate_sqlite(&mut tx, id).await?;
+            let affected = sqlx::query(
                 "UPDATE pull_requests SET state = 'closed', closed_at = ?2, closed_by = ?3,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
@@ -1071,13 +1076,22 @@ pub async fn close_and_clear_auto_merge(
             .bind(id)
             .bind(closed_at)
             .bind(closed_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("close pull failed: {e}"))?
-            .rows_affected()
+            .rows_affected();
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit close pull failed: {e}"))?;
+            affected
         }
         DbPool::Postgres(p) => {
-            sqlx::query(
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin close pull failed: {e}"))?;
+            lock_pull_merge_gate_postgres(&mut tx, id).await?;
+            let affected = sqlx::query(
                 "UPDATE pull_requests SET state = 'closed', closed_at = $2::timestamptz, closed_by = $3,
                  auto_merge_method = NULL, auto_merge_set_by = NULL,
                  auto_merge_commit_title = NULL, auto_merge_commit_message = NULL,
@@ -1086,13 +1100,22 @@ pub async fn close_and_clear_auto_merge(
             .bind(id)
             .bind(closed_at)
             .bind(closed_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("close pull failed: {e}"))?
-            .rows_affected()
+            .rows_affected();
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit close pull failed: {e}"))?;
+            affected
         }
         DbPool::MySql(p) => {
-            sqlx::query(
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin close pull failed: {e}"))?;
+            lock_pull_merge_gate_mysql(&mut tx, id).await?;
+            let affected = sqlx::query(
                 "UPDATE pull_requests SET state = 'closed',
                  closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'),
                  closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL,
@@ -1102,10 +1125,14 @@ pub async fn close_and_clear_auto_merge(
             .bind(closed_at)
             .bind(closed_by)
             .bind(id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("close pull failed: {e}"))?
-            .rows_affected()
+            .rows_affected();
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit close pull failed: {e}"))?;
+            affected
         }
     };
     Ok(affected > 0)
@@ -1689,7 +1716,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = ?3, base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
@@ -1715,7 +1742,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = $3, base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
@@ -1741,7 +1768,7 @@ pub async fn update_fields(
                 .is_some_and(|(current_base, _)| current_base != base_ref);
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND merge_claim_id IS NULL")
+            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = ?, base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state <> 'merged' AND merge_claim_id IS NULL")
                 .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(retargeted).bind(retargeted).bind(retargeted).bind(retargeted).bind(id)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()

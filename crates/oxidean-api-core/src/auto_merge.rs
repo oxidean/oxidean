@@ -307,7 +307,18 @@ pub async fn maybe_fire_pull(
     .await;
     let expected_base_sha = match preflight {
         Ok(Some(expected_base_sha)) => expected_base_sha,
-        Ok(None) | Err(_) => {
+        Ok(None) => {
+            if let Err(error) = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await
+            {
+                tracing::error!(pull = %row.id, error = %error, "failed to release skipped auto-merge claim");
+            }
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(pull = %row.id, error = %error.message, "auto-merge preflight failed");
             if let Err(error) = deps
                 .db
                 .discard_pull_merge_publication_and_release(&row.id, &claim_id)

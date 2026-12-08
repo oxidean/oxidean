@@ -700,10 +700,12 @@ async fn mark_pull_merged_only_records_the_first_merge() {
         )
         .await
         .expect("reject competing claim"));
-    assert!(!db
-        .close_pull_and_clear_auto_merge(&pull.id, "2026-12-07T00:00:00Z", &author.id,)
-        .await
-        .expect("close loses to merge claim"));
+    assert_eq!(
+        db.close_pull_and_clear_auto_merge(&pull.id, "2026-12-07T00:00:00Z", &author.id,)
+            .await
+            .unwrap_err(),
+        oxidean_db::PULL_MERGE_IN_PROGRESS
+    );
     assert!(db
         .update_pull_head_sha(&pull.id, "racing-head")
         .await
