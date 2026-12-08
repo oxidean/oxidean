@@ -100,12 +100,15 @@ placeholders:
 {"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>"}}
 ```
 
-If the base already contains the group's head, do not clear claims: a
-completed-success suite event or a later base-push event re-enters landing and
-recovers finalization. Otherwise, stop every API instance before clearing stale
-claims. Confirm all group members show the same `merge_claim_id` in the query
-above, and use that exact value below. If the member claims differ, stop and
-investigate instead of clearing them.
+Treat the group as published when the live base tip equals `head_sha` or
+`head_sha` is an ancestor of that tip. Check ancestry with
+`git merge-base --is-ancestor '<GROUP_HEAD_SHA>' '<BASE_TIP>'`. If Git cannot
+determine ancestry, stop and retain the claims. A published group must not have
+its claims cleared: a completed-success suite event or a later base-push event
+re-enters landing and recovers finalization. Otherwise, stop every API instance
+before clearing stale claims. Confirm all group members show the same
+`merge_claim_id` in the query above, and use that exact value below. If the
+member claims differ, stop and investigate instead of clearing them.
 
 For any SQL dialect, the operation is:
 
@@ -129,8 +132,9 @@ RPC as a repository writer to replay group resolution. Use the group's exact
 
 Send that JSON to `/api/rpc` with the normal `Oxidean-RPC-Version: 1` header
 and an authenticated session. If the base is still the group's `base_sha`,
-the landing retries its Git CAS. If the base already equals `head_sha`, the
-retry only finalizes the database rows. If the base has moved elsewhere, the
-stale group is destroyed and the queued entries are re-formed against the new
-tip. Do not submit the recovery check if any original suite failed or remains
-in progress; repair or rerun those checks first.
+the landing retries its Git CAS. If the group's `head_sha` is the live base tip
+or an ancestor of it, the retry only finalizes the database rows. If the base
+has moved elsewhere and does not contain the group's `head_sha`, the stale
+group is destroyed and the queued entries are re-formed against the new tip.
+Do not submit the recovery check if any original suite failed or remains in
+progress; repair or rerun those checks first.

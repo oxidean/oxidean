@@ -8,6 +8,19 @@ use std::path::Path;
 
 use super::db_err;
 
+fn check_run_state_for_gate(run: &oxidean_db::checks::CheckRunGateRow) -> String {
+    if run
+        .current_attempt
+        .is_some_and(|attempt| attempt != run.actions_attempt)
+    {
+        "pending".into()
+    } else if run.status == "completed" {
+        run.conclusion.clone().unwrap_or_else(|| "failure".into())
+    } else {
+        "pending".into()
+    }
+}
+
 async fn git_is_ancestor(
     bare: &std::path::Path,
     maybe_ancestor: &str,
@@ -107,20 +120,16 @@ pub async fn evaluate_merge_gate(
     // `pending`. Check runs win over same-named commit statuses —
     // they're the newer context writer.
     if let Ok(check_runs) = db
-        .list_check_runs_for_sha(&accessible.row.id, &row.head_sha, None, None, None, 500)
+        .list_check_run_gate_rows(&accessible.row.id, &row.head_sha, 500)
         .await
     {
         let mut latest_by_name: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         for r in &check_runs {
             // Rows come newest-first; first write per name wins.
-            latest_by_name.entry(r.name.clone()).or_insert_with(|| {
-                if r.status == "completed" {
-                    r.conclusion.clone().unwrap_or_else(|| "failure".into())
-                } else {
-                    "pending".into()
-                }
-            });
+            latest_by_name
+                .entry(r.name.clone())
+                .or_insert_with(|| check_run_state_for_gate(r));
         }
         for (name, state) in latest_by_name {
             status_by_context.insert(name, state);
@@ -175,7 +184,7 @@ pub async fn evaluate_merge_gate(
 
 #[cfg(test)]
 mod tests {
-    use super::approving_reviewer_ids;
+    use super::{approving_reviewer_ids, check_run_state_for_gate};
     use oxidean_db::PullReviewRow;
 
     fn review(
@@ -225,5 +234,17 @@ mod tests {
         dismissed.dismissed_at = Some("2026-11-23T11:01:00Z".into());
 
         assert!(approving_reviewer_ids(&[dismissed], "head", false).is_empty());
+    }
+
+    #[test]
+    fn superseded_actions_attempt_is_pending_for_merge_gate() {
+        let run = oxidean_db::checks::CheckRunGateRow {
+            name: "build".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            actions_attempt: 1,
+            current_attempt: Some(2),
+        };
+        assert_eq!(check_run_state_for_gate(&run), "pending");
     }
 }

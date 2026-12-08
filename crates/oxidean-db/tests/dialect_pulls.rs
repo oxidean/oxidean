@@ -1372,13 +1372,14 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             &check.id,
             &oxidean_db::checks::CheckRunPatch {
                 status: Some("in_progress"),
+                conclusion: Some(None),
                 ..Default::default()
             },
         )
         .await
         .expect("apply stale check-run update");
-    assert_eq!(stale_update.row.status, "completed");
-    assert_eq!(stale_update.row.conclusion.as_deref(), Some("success"));
+    assert_eq!(stale_update.row.status, "in_progress");
+    assert_eq!(stale_update.row.conclusion, None);
     assert_eq!(stale_update.previous_status, "completed");
     assert!(db
         .set_pull_auto_merge(
@@ -1674,9 +1675,8 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             .await
             .expect("read check run")
             .expect("check exists")
-            .conclusion
-            .as_deref(),
-        Some("success")
+            .conclusion,
+        None
     );
 
     let before_group = db

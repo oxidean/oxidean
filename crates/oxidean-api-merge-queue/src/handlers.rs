@@ -150,6 +150,21 @@ pub async fn enqueue(
     let accessible = resolve_capability(ctx, &req.owner, &req.name, Capability::Write).await?;
     oxidean_api_core::repo::units::require_unit_enabled(ctx, RepoUnit::Pulls, &accessible.row.id)
         .await?;
+    let bare = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    )?;
+    let publication_lock = ctx
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "merge_queue.internal",
+                format!("merge queue publication fence failed: {error}"),
+            )
+        })?;
     let pull = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if pull.state != "open" {
         return Err(conflict(
@@ -174,11 +189,6 @@ pub async fn enqueue(
     {
         return Err(conflict("pull request is already queued"));
     }
-    let bare = bare_repo_path(
-        &ctx.repos_dir,
-        &accessible.owner_username,
-        &accessible.row.name,
-    )?;
     oxidean_api_core::pull::ensure_head_objects_in_base(
         &ctx.db,
         ctx.git.as_ref(),
@@ -247,6 +257,7 @@ pub async fn enqueue(
                 db_err(e)
             }
         })?;
+    drop(publication_lock);
 
     let deps = MqDeps::from_ctx(ctx);
     let group = form_group(

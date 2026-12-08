@@ -433,6 +433,26 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         None => row.body.clone(),
     };
     let draft = req.draft.unwrap_or(row.draft);
+    let draft_publication_lock = if draft != row.draft {
+        let bare = oxidean_api_core::git::bare_repo_path(
+            &ctx.repos_dir,
+            &accessible.owner_username,
+            &accessible.row.name,
+        )?;
+        Some(
+            ctx.git
+                .lock_merge_publications(&bare)
+                .await
+                .map_err(|error| {
+                    AppError::new(
+                        "pull.update_failed",
+                        format!("merge queue publication fence failed: {error}"),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let draft_queue_entry_id = if draft && !row.draft {
         ctx.db
             .find_queued_entry_for_pull(&row.id)
@@ -475,12 +495,34 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         .update_pull_fields(&row.id, &title, &body, draft, &base_ref, &base_sha)
         .await
         .map_err(db_err)?;
+    drop(draft_publication_lock);
+    let fallback_head_sha = new_head_sha.clone();
+    let mut synchronized_head_sha = fallback_head_sha.clone();
     if head_changed {
-        auto_merge_disarmed |= oxidean_api_core::pull::retry_merge_gate_write(|| {
-            ctx.db.update_pull_head_sha(&row.id, &new_head_sha)
-        })
-        .await
-        .map_err(db_err)?;
+        let (head_auto_merge_disarmed, latest_head_sha) =
+            oxidean_api_core::pull::retry_merge_gate_write(|| async {
+                let synchronized_head_sha = if row.head_repo_id == row.repo_id {
+                    resolve_ref_sha(
+                        ctx,
+                        &accessible.owner_username,
+                        &accessible.row.name,
+                        &row.head_ref,
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                } else {
+                    fallback_head_sha.clone()
+                };
+                let disarmed = ctx
+                    .db
+                    .update_pull_head_sha(&row.id, &synchronized_head_sha)
+                    .await?;
+                Ok((disarmed, synchronized_head_sha))
+            })
+            .await
+            .map_err(db_err)?;
+        auto_merge_disarmed |= head_auto_merge_disarmed;
+        synchronized_head_sha = latest_head_sha;
     }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if updated.state == "merged" {
@@ -489,7 +531,8 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             "merged pull requests cannot be updated",
         ));
     }
-    let head_changed = head_changed && updated.state == "open" && updated.head_sha == new_head_sha;
+    let head_changed =
+        head_changed && updated.state == "open" && updated.head_sha == synchronized_head_sha;
     let base_changed = updated.base_ref != row.base_ref || updated.base_sha != row.base_sha;
     if head_changed {
         // API-06: refresh refs/pull/{N}/head (same-repo refresh — object present).
@@ -500,7 +543,11 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         ) {
             if let Err(e) = ctx
                 .git
-                .update_ref(&bare, &refs::head_ref_name(row.number), &new_head_sha)
+                .update_ref(
+                    &bare,
+                    &refs::head_ref_name(row.number),
+                    &synchronized_head_sha,
+                )
                 .await
             {
                 tracing::warn!(error = %e, pull = %row.id, "pull refs: head ref write failed");
@@ -528,7 +575,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         )
         .await;
     }
-    if draft && !row.draft {
+    if updated.draft && !row.draft {
         let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
         let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
         if let Some(entry_id) = draft_queue_entry_id.as_deref() {

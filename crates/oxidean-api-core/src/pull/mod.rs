@@ -433,9 +433,11 @@ pub async fn synchronize_pull_after_head_move(
     // GITHUB_TOKEN parity — token-caused head moves never start runs.
     job_token_actor: bool,
 ) -> Result<PullRow, String> {
+    let mut pull = pull.clone();
     if pull.head_sha == new_head_sha {
-        return Ok(pull.clone());
+        return Ok(pull);
     }
+    let mut latest_head_sha = new_head_sha.to_owned();
     let mut base_sha = pull.base_sha.clone();
     let base_refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
@@ -459,8 +461,18 @@ pub async fn synchronize_pull_after_head_move(
         let Some(current) = db.find_pull_by_id(&pull.id).await? else {
             return Err("pull missing while refreshing base SHA".into());
         };
-        if current.state != "open" || current.base_ref != pull.base_ref {
+        if current.state != "open" {
             return Ok(current);
+        }
+        if current.base_ref != pull.base_ref {
+            pull = current;
+            base_sha = pull.base_sha.clone();
+            if let Some(live_head) =
+                resolve_ref_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
+            {
+                latest_head_sha = live_head;
+            }
+            continue;
         }
         if current.base_sha == observed_base_sha {
             base_sha = observed_base_sha;
@@ -471,8 +483,16 @@ pub async fn synchronize_pull_after_head_move(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let auto_merge_disarmed =
-        retry_merge_gate_write(|| db.update_pull_head_sha(&pull.id, new_head_sha)).await?;
+    let fallback_head_sha = latest_head_sha;
+    let (auto_merge_disarmed, latest_head_sha) = retry_merge_gate_write(|| async {
+        let latest_head_sha =
+            resolve_ref_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref)
+                .await
+                .unwrap_or_else(|| fallback_head_sha.clone());
+        let disarmed = db.update_pull_head_sha(&pull.id, &latest_head_sha).await?;
+        Ok((disarmed, latest_head_sha))
+    })
+    .await?;
     let current = db
         .find_pull_by_id(&pull.id)
         .await?
@@ -508,7 +528,7 @@ pub async fn synchronize_pull_after_head_move(
     // in the PR's *base* repo — for fork heads `sync_head_ref` fetches the
     // object in first (the head tip may belong to a fork bare).
     let mut pull_for_ref = pull.clone();
-    pull_for_ref.head_sha = new_head_sha.to_string();
+    pull_for_ref.head_sha = latest_head_sha.clone();
     pull_for_ref.base_sha = base_sha.clone();
     refs::sync_head_ref(git, repos_dir, db, base_owner, base_name, &pull_for_ref).await;
     if let Ok(Some(repository)) = db.find_repository_by_id(&pull.repo_id).await {
@@ -535,7 +555,9 @@ pub async fn synchronize_pull_after_head_move(
     if eff.dismiss_stale_reviews {
         if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
             for r in reviews {
-                if r.state == "approved" && r.commit_sha.as_deref() != Some(new_head_sha) {
+                if r.state == "approved"
+                    && r.commit_sha.as_deref() != Some(latest_head_sha.as_str())
+                {
                     let _ = db
                         .dismiss_pull_review(
                             &r.id,

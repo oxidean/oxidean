@@ -25,6 +25,7 @@ use http_body_util::BodyExt;
 use oxidean_api::email::{EmailSender, LogSink};
 use oxidean_api::merge_queue::{after_base_pushed, after_suite_completed, MqDeps};
 use oxidean_api::{build_cors, router_with_state, AppState};
+use oxidean_api_core::merge_queue::{repo_coords, resolve_group_after_base_push};
 use oxidean_db::Database;
 use oxidean_git::{CliGitBackend, FileChange, GitBackend};
 use tower::ServiceExt;
@@ -365,6 +366,70 @@ async fn stale_base_push_callback_does_not_land_an_untested_group() {
 }
 
 #[tokio::test]
+async fn stale_base_push_observation_cannot_publish_after_base_rewinds() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(
+        &t,
+        "q-base-rewind-race@ex.com",
+        "base-rewind-race",
+        "base-rewind-race",
+    )
+    .await;
+    let number = open_pr(&t, &cookie, "base-rewind-race", "base-rewind-race").await;
+    require_queue(&t, &cookie, "base-rewind-race", "base-rewind-race").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"base-rewind-race","name":"base-rewind-race","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"].as_str().unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "base-rewind-race")
+            .await
+            .unwrap()
+            .unwrap();
+    let group = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    let bare = t.bare("base-rewind-race", "base-rewind-race");
+    t.git
+        .commit_files(
+            &bare,
+            "main",
+            "main",
+            "temporary base movement",
+            &[FileChange::Upsert {
+                path: "temporary.txt".into(),
+                content: b"temporary\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let observed_tip = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+    assert_ne!(observed_tip, group.base_sha);
+    t.git
+        .update_ref(&bare, "refs/heads/main", &group.base_sha)
+        .await
+        .unwrap();
+
+    let scope = repo_coords(&t.db, &repo.id).await.unwrap();
+    resolve_group_after_base_push(&t.deps(), &scope, &group)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        t.git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+        group.base_sha
+    );
+}
+
+#[tokio::test]
 async fn merge_queue_reforms_legacy_groups_without_dequeuing_entries() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "qlegacy@ex.com", "qlegacy", "legacy").await;
@@ -574,6 +639,114 @@ async fn merge_queue_required_enqueues_and_lands() {
             .unwrap()
             .unwrap();
     assert_eq!(entry.state, "merged");
+}
+
+/// A manual merge rejected by `required_merge_queue` releases its claim and
+/// re-resolves the checking group without waiting for another event.
+#[tokio::test]
+async fn merge_queue_manual_merge_rejection_retries_group_resolution() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "qretry@ex.com", "qretry", "train").await;
+    let n = open_pr(&t, &cookie, "qretry", "train").await;
+    require_queue(&t, &cookie, "qretry", "train").await;
+
+    let enq = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"qretry","name":"train","number":{n}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enq["ok"], true, "{enq}");
+    let head_sha = enq["data"]["group"]["head_sha"].as_str().unwrap();
+
+    // The suite completed while a manual merge held the claim — its callback
+    // lost the conflict, so no `after_suite_completed` ran for it.
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "train")
+            .await
+            .unwrap()
+            .unwrap();
+    suite(&t.db, &repo.id, head_sha, "completed", Some("success")).await;
+
+    let merge = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.merge","input":{{"owner":"qretry","name":"train","number":{n},"method":"merge"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(merge["ok"], false, "{merge}");
+    assert_eq!(
+        merge["error"]["code"], "pull.merge_queue_required",
+        "{merge}"
+    );
+
+    // The released claim re-resolved the group: base fast-forwards, PR merges.
+    let base_sha = t
+        .git
+        .rev_parse(&t.bare("qretry", "train"), "refs/heads/main")
+        .await
+        .unwrap();
+    assert_eq!(base_sha, head_sha, "base must fast-forward to group head");
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, n)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(pull.state, "merged");
+}
+
+/// The claim-release retry must not destroy a checking group that has not
+/// received any check suite yet.
+#[tokio::test]
+async fn merge_queue_manual_merge_rejection_keeps_suite_less_group() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "qempty@ex.com", "qempty", "train").await;
+    let n = open_pr(&t, &cookie, "qempty", "train").await;
+    require_queue(&t, &cookie, "qempty", "train").await;
+
+    let enq = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"qempty","name":"train","number":{n}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enq["ok"], true, "{enq}");
+    let group_id = enq["data"]["group"]["id"].as_str().unwrap();
+
+    // No check suites exist for the group head when the merge is rejected.
+    let merge = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"pull.merge","input":{{"owner":"qempty","name":"train","number":{n},"method":"merge"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(merge["ok"], false, "{merge}");
+    assert_eq!(
+        merge["error"]["code"], "pull.merge_queue_required",
+        "{merge}"
+    );
+
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "train")
+            .await
+            .unwrap()
+            .unwrap();
+    let group = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    assert_eq!(group.state, "checking", "suite-less group must survive");
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, n)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(pull.state, "open");
 }
 
 /// A non-success suite conclusion destroys the group and dequeues its

@@ -2,14 +2,25 @@
 -- attempt resets the existing projection; delayed events from an older
 -- attempt must not overwrite it.
 ALTER TABLE check_runs
-  ADD COLUMN actions_attempt INT NOT NULL DEFAULT 1;
+  ADD COLUMN actions_attempt BIGINT NOT NULL DEFAULT 1;
 
-UPDATE check_runs
-SET actions_attempt = COALESCE(
-  (SELECT attempt FROM action_jobs WHERE action_jobs.id = check_runs.job_id),
-  1
-)
-WHERE job_id IS NOT NULL;
+UPDATE check_runs runs
+JOIN action_jobs jobs ON jobs.id = runs.job_id
+SET runs.actions_attempt = jobs.attempt,
+    runs.status = CASE
+      WHEN jobs.status IN ('success', 'failure', 'cancelled', 'skipped', 'timed_out',
+                           'neutral', 'action_required', 'startup_failure', 'stale')
+        THEN 'completed'
+      ELSE jobs.status
+    END,
+    runs.conclusion = CASE
+      WHEN jobs.status IN ('success', 'failure', 'cancelled', 'skipped', 'timed_out',
+                           'neutral', 'action_required', 'startup_failure', 'stale')
+        THEN jobs.status
+      ELSE NULL
+    END,
+    runs.started_at = jobs.started_at,
+    runs.completed_at = jobs.finished_at;
 
 -- Older concurrent projections may have produced duplicate rows. Preserve
 -- their annotations on the latest row, then enforce the one-row-per-job

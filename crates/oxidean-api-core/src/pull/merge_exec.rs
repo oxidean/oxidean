@@ -158,42 +158,98 @@ pub async fn execute(
         .filter(|publication| publication.claim_id == claim_id)
         .ok_or_else(|| AppError::new("pull.invalid_state", "merge publication claim is missing"))?;
     let result = execute_claimed(deps, scope, row, options, &claim_id, publication).await;
+    let mut released_claim = false;
     if result.is_err() {
-        match deps.db.find_pull_merge_publication(&row.id).await {
-            Ok(Some(publication)) if publication.claim_id == claim_id => {
-                if let Some(sha) = publication.merge_sha.as_deref() {
-                    tracing::error!(pull = %row.id, claim = %claim_id, merge_sha = %sha, "merge publication needs recovery; retaining claim");
-                } else {
-                    let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name);
-                    if let Ok(path) = path {
-                        if let Err(error) = deps.git.discard_prepared_merge(&path, &claim_id).await
-                        {
-                            tracing::warn!(pull = %row.id, error = %error, "failed to discard unprepared merge ref");
+        match bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name) {
+            Ok(path) => match deps.git.lock_merge_publications(&path).await {
+                Ok(_publication_lock) => match deps.db.find_pull_merge_publication(&row.id).await {
+                    Ok(Some(publication)) if publication.claim_id == claim_id => {
+                        if let Some(sha) = publication.merge_sha.as_deref() {
+                            tracing::error!(pull = %row.id, claim = %claim_id, merge_sha = %sha, "merge publication needs recovery; retaining claim");
+                        } else {
+                            match deps
+                                .db
+                                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                                .await
+                            {
+                                Ok(released) => {
+                                    released_claim = released;
+                                    if released {
+                                        if let Err(error) =
+                                            deps.git.discard_prepared_merge(&path, &claim_id).await
+                                        {
+                                            tracing::warn!(pull = %row.id, error = %error, "failed to discard unprepared merge ref");
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::error!(pull = %row.id, error = %error, "failed to release unprepared merge claim")
+                                }
+                            }
                         }
                     }
-                    if let Err(error) = deps
-                        .db
-                        .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                        .await
-                    {
-                        tracing::error!(pull = %row.id, error = %error, "failed to release unprepared merge claim");
+                    Ok(Some(_)) => {
+                        tracing::error!(pull = %row.id, claim = %claim_id, "merge publication belongs to a different claim; retaining claim")
                     }
+                    Ok(None) => match deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
+                        Ok(released) => {
+                            released_claim = released;
+                            if released {
+                                if let Err(error) =
+                                    deps.git.discard_prepared_merge(&path, &claim_id).await
+                                {
+                                    tracing::warn!(pull = %row.id, error = %error, "failed to discard unprepared merge ref");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(pull = %row.id, error = %error, "failed to release pull merge claim")
+                        }
+                    },
+                    Err(error) => {
+                        tracing::error!(pull = %row.id, error = %error, "failed to inspect merge publication; retaining claim")
+                    }
+                },
+                Err(error) => {
+                    tracing::error!(pull = %row.id, error = %error, "merge publication fence failed; retaining claim")
                 }
-            }
-            Ok(Some(_)) => {
-                tracing::error!(pull = %row.id, claim = %claim_id, "merge publication belongs to a different claim; retaining claim")
-            }
-            Ok(None) => {
-                if let Err(error) = deps.db.release_pull_merge_claim(&row.id, &claim_id).await {
-                    tracing::error!(pull = %row.id, error = %error, "failed to release pull merge claim");
-                }
-            }
+            },
             Err(error) => {
-                tracing::error!(pull = %row.id, error = %error, "failed to inspect merge publication; retaining claim")
+                tracing::error!(pull = %row.id, error = %error.message, "merge publication path failed; retaining claim")
             }
         }
     }
+    if released_claim {
+        retry_merge_queue_after_claim_release(deps, row).await;
+    }
     result
+}
+
+pub async fn retry_merge_queue_after_claim_release(deps: &MqDeps, row: &PullRow) {
+    let Ok(Some(entry)) = deps.db.find_queued_entry_for_pull(&row.id).await else {
+        return;
+    };
+    let Some(group_id) = entry.group_id.as_deref() else {
+        return;
+    };
+    let Ok(Some(group)) = deps.db.find_merge_group(group_id).await else {
+        return;
+    };
+    if group.state != "checking" {
+        return;
+    }
+    // `after_suite_completed` destroys a group whose summary is empty, so a
+    // group that has not received any suite yet must not be re-resolved here.
+    let has_suites = deps
+        .db
+        .summarize_check_suites(&row.repo_id, &group.head_sha)
+        .await
+        .map(|(total, _, _)| total > 0)
+        .unwrap_or(false);
+    if !has_suites {
+        return;
+    }
+    crate::merge_queue::after_suite_completed(deps, &row.repo_id, &group.head_sha, "success").await;
 }
 
 async fn execute_claimed(
@@ -398,7 +454,7 @@ pub async fn recover_pending_publication(
     scope: &QueueScope,
     row: &PullRow,
 ) -> Result<Option<String>, AppError> {
-    let Some(publication) = deps
+    let Some(initial_publication) = deps
         .db
         .find_pull_merge_publication(&row.id)
         .await
@@ -407,6 +463,27 @@ pub async fn recover_pending_publication(
         return Ok(None);
     };
     let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let _publication_lock = deps
+        .git
+        .lock_merge_publications(&path)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("merge publication fence failed: {error}"),
+            )
+        })?;
+    let Some(publication) = deps
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    if publication.claim_id != initial_publication.claim_id {
+        return Ok(None);
+    }
     let Some(merge_sha) = publication.merge_sha.clone() else {
         let cutoff = chrono::Utc::now() - chrono::Duration::minutes(15);
         let last_activity = chrono::DateTime::parse_from_rfc3339(&publication.last_activity_at)
@@ -437,16 +514,6 @@ pub async fn recover_pending_publication(
         }
         return Ok(None);
     };
-    let _publication_lock = deps
-        .git
-        .lock_merge_publications(&path)
-        .await
-        .map_err(|error| {
-            AppError::new(
-                "pull.merge_failed",
-                format!("merge publication fence failed: {error}"),
-            )
-        })?;
     // Re-read after taking the same lock used by the publisher. If a prior
     // recovery released this claim while we waited, the old saved SHA is no
     // longer authorized to touch the base ref.
@@ -496,14 +563,17 @@ pub async fn recover_pending_publication(
         // A missing branch is a recoverable terminal condition, unlike an
         // inability to inspect the repository: clear the abandoned claim so
         // subsequent pull edits and merges are not blocked.
-        let _ = deps
-            .git
-            .discard_prepared_merge(&path, &publication.claim_id)
-            .await;
-        deps.db
+        let released = deps
+            .db
             .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
             .await
             .map_err(db_err)?;
+        if released {
+            let _ = deps
+                .git
+                .discard_prepared_merge(&path, &publication.claim_id)
+                .await;
+        }
         return Ok(None);
     };
     let already_published = merge_sha == publication.base_sha && base_tip == publication.base_sha
@@ -520,36 +590,37 @@ pub async fn recover_pending_publication(
                 })?);
     if !already_published {
         if base_tip != publication.base_sha {
-            let _ = deps
-                .git
-                .discard_prepared_merge(&path, &publication.claim_id)
-                .await;
-            deps.db
+            let released = deps
+                .db
                 .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
                 .await
                 .map_err(db_err)?;
+            if released {
+                let _ = deps
+                    .git
+                    .discard_prepared_merge(&path, &publication.claim_id)
+                    .await;
+            }
             return Ok(None);
         }
-        let settings = deps
-            .db
-            .get_repo_merge_settings(&publication.repository_id)
-            .await
-            .map_err(db_err)?;
         let method = MergeMethod::parse(&publication.merge_method).map_err(|error| {
             AppError::new(
                 "pull.merge_failed",
                 format!("invalid saved merge method: {error}"),
             )
         })?;
-        if !method_enabled(&settings, method) {
-            let _ = deps
-                .git
-                .discard_prepared_merge(&path, &publication.claim_id)
-                .await;
-            deps.db
+        if !recovery_gate_passes(deps, &current, &publication, method, &base_tip).await? {
+            let released = deps
+                .db
                 .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
                 .await
                 .map_err(db_err)?;
+            if released {
+                let _ = deps
+                    .git
+                    .discard_prepared_merge(&path, &publication.claim_id)
+                    .await;
+            }
             return Ok(None);
         }
         if !publication_claim_matches(deps, &row.id, &publication.claim_id, &merge_sha).await? {
@@ -579,17 +650,20 @@ pub async fn recover_pending_publication(
                     )
                 })? {
                 None => {
-                    let _ = deps
-                        .git
-                        .discard_prepared_merge(&path, &publication.claim_id)
-                        .await;
-                    deps.db
+                    let released = deps
+                        .db
                         .discard_pull_merge_publication_and_release(
                             &row.id,
                             &publication.claim_id,
                         )
                         .await
                         .map_err(db_err)?;
+                    if released {
+                        let _ = deps
+                            .git
+                            .discard_prepared_merge(&path, &publication.claim_id)
+                            .await;
+                    }
                     return Ok(None);
                 }
                 Some(actual_base) => {
@@ -622,6 +696,91 @@ pub async fn recover_pending_publication(
     finalize_publication(deps, scope, row, &publication)
         .await
         .map(Some)
+}
+
+async fn recovery_gate_passes(
+    deps: &MqDeps,
+    pull: &PullRow,
+    publication: &PullMergePublicationRow,
+    method: MergeMethod,
+    base_tip: &str,
+) -> Result<bool, AppError> {
+    if pull.state != "open"
+        || pull.draft
+        || pull.head_sha != publication.head_sha
+        || pull.base_ref != publication.base_ref
+        || pull.auto_merge_method.as_deref().is_some_and(|armed| {
+            armed != publication.merge_method
+                || pull.auto_merge_set_by.as_deref() != Some(publication.merged_by.as_str())
+        })
+    {
+        return Ok(false);
+    }
+    let repository = deps
+        .db
+        .find_repository_by_id(&pull.repo_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::new("repo.not_found", "repository not found"))?;
+    if repository.archived {
+        return Ok(false);
+    }
+    let owner_ref = crate::repo::owner_ref_for_repo(&deps.db, &repository)
+        .await
+        .map_err(|error| AppError::new("repo.internal", error))?
+        .ok_or_else(|| AppError::new("repo.internal", "repository owner missing"))?;
+    let capability = crate::repo::effective_capability(
+        &deps.db,
+        Some(&publication.merged_by),
+        &repository,
+        &owner_ref,
+    )
+    .await
+    .map_err(|error| AppError::new("repo.internal", error))?;
+    if !crate::repo::meets(capability, crate::repo::Capability::Write) {
+        return Ok(false);
+    }
+    let accessible = crate::repo::AccessibleRepo {
+        row: repository,
+        owner_username: owner_ref.slug().to_string(),
+        capability,
+    };
+    let settings = deps
+        .db
+        .get_repo_merge_settings(&accessible.row.id)
+        .await
+        .map_err(db_err)?;
+    if !method_enabled(&settings, method) {
+        return Ok(false);
+    }
+    let protection =
+        crate::protection::effective_for_branch(&deps.db, &accessible.row.id, &pull.base_ref)
+            .await?;
+    if protection.required_merge_queue {
+        return Ok(false);
+    }
+    match crate::pull::merge_ops::evaluate_merge_gate(
+        &deps.db,
+        deps.git.as_ref(),
+        &deps.repos_dir,
+        &accessible,
+        &protection,
+        pull,
+        Some(method.as_str().to_owned()),
+    )
+    .await
+    {
+        Ok(expected_base) => Ok(expected_base == base_tip && expected_base == publication.base_sha),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "pull.merge_blocked" | "pull.merge_disabled" | "pull.merge_queue_required"
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn prepare_with_lease(

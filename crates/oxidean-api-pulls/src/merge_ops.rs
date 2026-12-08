@@ -427,10 +427,18 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
     let expected_base_sha = match gate_result {
         Ok(sha) => sha,
         Err(error) => {
-            let _ = ctx
+            let released = ctx
                 .db
                 .discard_pull_merge_publication_and_release(&row.id, &claim_id)
+                .await
+                .unwrap_or(false);
+            if released {
+                oxidean_api_core::pull::merge_exec::retry_merge_queue_after_claim_release(
+                    &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+                    &row,
+                )
                 .await;
+            }
             return Err(error);
         }
     };

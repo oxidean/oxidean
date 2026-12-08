@@ -5685,6 +5685,15 @@ impl Database {
         .await
     }
 
+    pub async fn list_check_run_gate_rows(
+        &self,
+        repository_id: &str,
+        head_sha: &str,
+        limit: i64,
+    ) -> Result<Vec<checks::CheckRunGateRow>, String> {
+        checks::list_check_run_gate_rows(self.require_pool()?, repository_id, head_sha, limit).await
+    }
+
     pub async fn update_check_run(
         &self,
         id: &str,

@@ -4283,7 +4283,7 @@ impl GitBackend for CliGitBackend {
                 "-C",
                 repo_s,
                 "for-each-ref",
-                "--format=%(objectname)",
+                "--format=%(refname)%00%(objectname)",
                 &reference,
             ])
             .stdin(Stdio::null())
@@ -4298,8 +4298,11 @@ impl GitBackend for CliGitBackend {
                 "git for-each-ref failed: {stderr}"
             )));
         }
-        let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((!tip.is_empty()).then_some(tip))
+        let rows = String::from_utf8_lossy(&output.stdout);
+        Ok(rows.lines().find_map(|row| {
+            let (refname, object) = row.split_once('\0')?;
+            (refname == reference && !object.is_empty()).then(|| object.to_owned())
+        }))
     }
 
     async fn update_ref(&self, repo: &Path, refname: &str, sha: &str) -> Result<(), GitError> {
@@ -6175,6 +6178,11 @@ mod tests {
 
         assert!(git.branch_tip(&bare, "main").await.unwrap().is_some());
         assert_eq!(git.branch_tip(&bare, "deleted").await.unwrap(), None);
+        let main_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        git.update_ref(&bare, "refs/heads/release/v1", &main_tip)
+            .await
+            .unwrap();
+        assert_eq!(git.branch_tip(&bare, "release").await.unwrap(), None);
         assert!(git
             .branch_tip(&tmp.path().join("missing.git"), "main")
             .await
@@ -6647,6 +6655,10 @@ mod tests {
             .expect("publish rebase history with unchanged tree");
 
         assert_ne!(result, base);
+        assert_eq!(
+            git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+            result
+        );
         assert_eq!(
             git.rev_parse(&bare, &format!("{result}^{{tree}}"))
                 .await

@@ -20,6 +20,43 @@ use crate::repo::{effective_capability, owner_ref_for_repo, AccessibleRepo};
 use oxidean_core::{AppError, MergeMethod};
 use oxidean_db::PullRow;
 
+async fn release_claim_and_retry_queue(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    row: &PullRow,
+    claim_id: &str,
+) {
+    let path = match crate::git::bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::error!(pull = %row.id, error = %error.message, "merge publication path failed; retaining claim");
+            return;
+        }
+    };
+    let publication_lock = match deps.git.lock_merge_publications(&path).await {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::error!(pull = %row.id, error = %error, "merge publication fence failed; retaining claim");
+            return;
+        }
+    };
+    let released = match deps
+        .db
+        .discard_pull_merge_publication_and_release(&row.id, claim_id)
+        .await
+    {
+        Ok(released) => released,
+        Err(error) => {
+            tracing::error!(pull = %row.id, error = %error, "failed to release auto-merge claim");
+            false
+        }
+    };
+    drop(publication_lock);
+    if released {
+        merge_exec::retry_merge_queue_after_claim_release(deps, row).await;
+    }
+}
+
 pub fn source_head_sha(event: &str, event_payload_json: Option<&str>, fallback: &str) -> String {
     if event == "pull_request" {
         if let Some(head_sha) = event_payload_json
@@ -233,17 +270,11 @@ pub async fn maybe_fire_pull(
     let current = match deps.db.find_pull_by_id(&row.id).await {
         Ok(Some(current)) => current,
         Ok(None) => {
-            let _ = deps
-                .db
-                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                .await;
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
             return Err(AppError::new("pull.not_found", "pull request not found"));
         }
         Err(error) => {
-            let _ = deps
-                .db
-                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                .await;
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
             return Err(db_err(error));
         }
     };
@@ -254,30 +285,25 @@ pub async fn maybe_fire_pull(
         || current.auto_merge_method.as_deref() != Some(method.as_str())
         || current.auto_merge_set_by.as_deref() != Some(set_by)
     {
-        let _ = deps
-            .db
-            .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-            .await;
+        release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
         return Ok(());
     }
     let current_capability =
         match effective_capability(&deps.db, Some(set_by), &accessible.row, &owner_ref).await {
             Ok(capability) => capability,
             Err(error) => {
-                let _ = deps
-                    .db
-                    .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                    .await;
+                release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
                 return Err(AppError::new("repo.internal", error));
             }
         };
     if !crate::repo::meets(current_capability, crate::repo::Capability::Write) {
-        let _ = deps
-            .db
-            .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-            .await;
+        release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
         return Ok(());
     }
+    let accessible = AccessibleRepo {
+        capability: current_capability,
+        ..accessible
+    };
 
     let preflight: Result<Option<String>, AppError> = async {
         let final_settings = deps
@@ -308,24 +334,12 @@ pub async fn maybe_fire_pull(
     let expected_base_sha = match preflight {
         Ok(Some(expected_base_sha)) => expected_base_sha,
         Ok(None) => {
-            if let Err(error) = deps
-                .db
-                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                .await
-            {
-                tracing::error!(pull = %row.id, error = %error, "failed to release skipped auto-merge claim");
-            }
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
             return Ok(());
         }
         Err(error) => {
             tracing::warn!(pull = %row.id, error = %error.message, "auto-merge preflight failed");
-            if let Err(error) = deps
-                .db
-                .discard_pull_merge_publication_and_release(&row.id, &claim_id)
-                .await
-            {
-                tracing::error!(pull = %row.id, error = %error, "failed to release skipped auto-merge claim");
-            }
+            release_claim_and_retry_queue(deps, scope, &row, &claim_id).await;
             return Ok(());
         }
     };

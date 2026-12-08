@@ -741,6 +741,12 @@ jobs:
     db.requeue_action_run(&run_id, false, None, false)
         .await
         .expect("requeue run");
+    let superseded = db
+        .list_check_run_gate_rows(&repo.id, "deadbeef", 500)
+        .await
+        .expect("read check attempt for merge gate");
+    assert_eq!(superseded[0].actions_attempt, 1);
+    assert_eq!(superseded[0].current_attempt, Some(2));
     oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "queued").await;
     oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "completed").await;
     let reset = db.find_check_run_by_job(job_id).await.unwrap().unwrap();

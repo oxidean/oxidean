@@ -279,6 +279,12 @@ async fn form_group_once(
     base_ref: &str,
     actor: Option<&UserRow>,
 ) -> Result<FormGroupAttempt, AppError> {
+    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let _publication_lock = deps
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     if deps
         .db
         .find_checking_merge_group(&scope.repo_id, base_ref)
@@ -299,7 +305,6 @@ async fn form_group_once(
     if pending.is_empty() {
         return Ok(FormGroupAttempt::Done(None));
     }
-    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let base_sha = deps
         .git
         .rev_parse(&bare, &format!("refs/heads/{base_ref}"))
@@ -409,20 +414,21 @@ async fn form_group_once(
         {
             Ok(attached) => attached,
             Err(error) => {
-                if let Err(cleanup) = destroy_group_contents(deps, scope, &group, true).await {
+                if let Err(cleanup) = destroy_group_contents_locked(deps, scope, &group, true).await
+                {
                     tracing::error!(group = %group.id, error = %cleanup.message, "merge queue group cleanup failed");
                 }
                 return Err(db_err(error));
             }
         };
         if !attached {
-            destroy_group_contents(deps, scope, &group, true).await?;
+            destroy_group_contents_locked(deps, scope, &group, true).await?;
             return Ok(FormGroupAttempt::Retry);
         }
         pull_numbers.push(pull.number);
     }
     if let Err(error) = deps.git.update_ref(&bare, &head_ref, &chain_tip).await {
-        destroy_group_contents(deps, scope, &group, true).await?;
+        destroy_group_contents_locked(deps, scope, &group, true).await?;
         return Err(invalid(&format!("publish queue head failed: {error}")));
     }
 
@@ -517,6 +523,12 @@ pub async fn remove_entry(
     sender_login: &str,
     sender_id: &str,
 ) -> Result<MergeQueueEntryRow, AppError> {
+    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let publication_lock = deps
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     let entry = deps
         .db
         .set_merge_queue_entry_state(&entry.id, "dequeued", reason)
@@ -538,12 +550,19 @@ pub async fn remove_entry(
         )
         .await;
     }
+    let mut reform_base = None;
     if let Some(gid) = entry.group_id.as_deref() {
         if let Some(group) = deps.db.find_merge_group(gid).await.map_err(db_err)? {
-            if group.state == "checking" {
-                destroy_group(deps, scope, &group, true).await?;
+            if group.state == "checking"
+                && destroy_group_contents_locked(deps, scope, &group, true).await?
+            {
+                reform_base = Some(group.base_ref);
             }
         }
+    }
+    drop(publication_lock);
+    if let Some(base_ref) = reform_base {
+        form_group(deps, scope, &base_ref, None).await?;
     }
     Ok(entry)
 }
@@ -566,6 +585,21 @@ pub async fn destroy_group(
 }
 
 async fn destroy_group_contents(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    group: &MergeGroupRow,
+    keep_entries: bool,
+) -> Result<bool, AppError> {
+    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let _publication_lock = deps
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
+    destroy_group_contents_locked(deps, scope, group, keep_entries).await
+}
+
+async fn destroy_group_contents_locked(
     deps: &MqDeps,
     scope: &QueueScope,
     group: &MergeGroupRow,
@@ -614,26 +648,44 @@ async fn destroy_group_contents(
     Ok(true)
 }
 
-/// Land a verified group: claim every member together, publish the tested
-/// ref by Git CAS, then atomically finalize all database rows. Stable claim IDs
-/// and recognizing an already-published base make a failed DB finalization
-/// safe to retry after process restart.
 fn landing_claim_id(group_id: &str) -> String {
     group_id.to_owned()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LandingMode {
+    PublishAfterChecks,
+    RecoverPublishedOnly,
+}
+
+/// Land a verified group: claim every member together, publish the tested
+/// ref by Git CAS, then atomically finalize all database rows. Stable claim IDs
+/// and recognizing an already-published base make a failed DB finalization
+/// safe to retry after process restart.
 pub async fn land_group(
     deps: &MqDeps,
     scope: &QueueScope,
     group: &MergeGroupRow,
 ) -> Result<(), AppError> {
+    land_group_with_mode(deps, scope, group, LandingMode::PublishAfterChecks).await
+}
+
+pub async fn resolve_group_after_base_push(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    group: &MergeGroupRow,
+) -> Result<(), AppError> {
+    land_group_with_mode(deps, scope, group, LandingMode::RecoverPublishedOnly).await
+}
+
+async fn land_group_with_mode(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    group: &MergeGroupRow,
+    mode: LandingMode,
+) -> Result<(), AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
     let base_ref = format!("refs/heads/{}", group.base_ref);
-    let mut base_tip = deps
-        .git
-        .rev_parse(&bare, &base_ref)
-        .await
-        .map_err(|error| invalid(&format!("read queue base before landing: {error}")))?;
     let entries = deps
         .db
         .list_merge_queue_entries_for_group(&group.id)
@@ -642,7 +694,21 @@ pub async fn land_group(
     if entries.is_empty() {
         return Err(invalid("merge queue group has no entries"));
     }
-    let mut already_published = if base_tip == group.head_sha {
+    let publication_lock = deps
+        .git
+        .lock_merge_publications(&bare)
+        .await
+        .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
+    let current_group = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
+    if current_group.is_none_or(|current| current.state != "checking") {
+        return Ok(());
+    }
+    let base_tip = deps
+        .git
+        .rev_parse(&bare, &base_ref)
+        .await
+        .map_err(|error| invalid(&format!("read queue base before landing: {error}")))?;
+    let already_published = if base_tip == group.head_sha {
         true
     } else if base_tip == group.base_sha {
         false
@@ -652,62 +718,47 @@ pub async fn land_group(
             .await
             .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?
     };
+    let landing_claim_id = landing_claim_id(&group.id);
     if !already_published && entries.iter().any(|entry| entry.tested_head_sha.is_empty()) {
-        if destroy_group_contents(deps, scope, group, true).await? {
+        let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+        drop(publication_lock);
+        if destroyed {
             if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
                 tracing::warn!(error = %error.message, "merge queue re-form after missing tested head failed");
             }
         }
         return Ok(());
     }
-    let landing_claim_id = landing_claim_id(&group.id);
     if base_tip != group.base_sha && !already_published {
-        if destroy_group_contents(deps, scope, group, true).await? {
+        for entry in &entries {
+            deps.db
+                .release_pull_merge_claim(&entry.pull_id, &landing_claim_id)
+                .await
+                .map_err(db_err)?;
+        }
+        let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+        drop(publication_lock);
+        if destroyed {
             if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
                 tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
             }
-            return Ok(());
         }
-        let current = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
-        if current.is_none_or(|current| current.state != "checking") {
-            return Ok(());
-        }
-        base_tip = deps
-            .git
-            .rev_parse(&bare, &base_ref)
-            .await
-            .map_err(|error| {
-                invalid(&format!("resolve live queue base after movement: {error}"))
-            })?;
-        already_published = base_tip == group.head_sha
-            || (base_tip != group.base_sha
-                && deps
-                    .git
-                    .is_ancestor(&bare, &group.head_sha, &base_tip)
-                    .await
-                    .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?);
-        if base_tip != group.base_sha && !already_published {
-            for entry in &entries {
-                deps.db
-                    .release_pull_merge_claim(&entry.pull_id, &landing_claim_id)
-                    .await
-                    .map_err(db_err)?;
-            }
-            if !destroy_group_contents(deps, scope, group, true).await? {
-                return Ok(());
-            }
-            if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
-                tracing::warn!(error = %error.message, "merge queue re-form after base movement failed");
-            }
-            return Ok(());
-        }
+        return Ok(());
+    }
+    if mode == LandingMode::RecoverPublishedOnly && !already_published {
+        return Ok(());
     }
     let mut members = Vec::with_capacity(entries.len());
     let mut claim_requests = Vec::with_capacity(entries.len());
     let mut finalizations = Vec::with_capacity(entries.len());
     for entry in &entries {
         let Some(pull) = load_pull_for_entry(&deps.db, entry).await else {
-            return destroy_group(deps, scope, group, true).await;
+            let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+            drop(publication_lock);
+            if destroyed {
+                form_group(deps, scope, &group.base_ref, None).await?;
+            }
+            return Ok(());
         };
         if !already_published {
             let reason = if pull.draft {
@@ -723,8 +774,12 @@ pub async fn land_group(
             };
             if let Some(reason) = reason {
                 if dequeue_observed_group_member(deps, scope, &pull, entry, group, reason).await? {
-                    if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
-                        tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
+                    let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+                    drop(publication_lock);
+                    if destroyed {
+                        if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                            tracing::warn!(error = %error.message, "merge queue re-form after member change failed");
+                        }
                     }
                 }
                 return Ok(());
@@ -809,9 +864,12 @@ pub async fn land_group(
                         .await
                         .map_err(db_err)?;
                 }
-                destroy_group(deps, scope, group, true).await?;
-                if let Err(reform_error) = form_group(deps, scope, &group.base_ref, None).await {
-                    tracing::warn!(error = %reform_error.message, "merge queue re-form after failed publication failed");
+                let destroyed = destroy_group_contents_locked(deps, scope, group, true).await?;
+                drop(publication_lock);
+                if destroyed {
+                    if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                        tracing::warn!(error = %error.message, "merge queue re-form after failed publication failed");
+                    }
                 }
                 return Ok(());
             }
@@ -835,6 +893,7 @@ pub async fn land_group(
             "published queue group could not be finalized; retry the completed check suite",
         ));
     }
+    drop(publication_lock);
 
     for (entry, pull) in &members {
         let merge_sha = finalizations
@@ -938,18 +997,18 @@ pub async fn land_group(
     )];
     let synchronize_updates = if already_published {
         match deps.git.rev_parse(&bare, &base_ref).await {
-            Ok(live_tip) => vec![(group.base_sha.clone(), live_tip, ref_name)],
+            Ok(live_tip) => Some(vec![(group.base_sha.clone(), live_tip, ref_name)]),
             Err(error) => {
                 tracing::warn!(
                     error = %error,
                     group_id = %group.id,
-                    "resolve live queue base for recovery failed; continuing with published updates"
+                    "resolve live queue base for recovery failed; skipping live pull synchronization"
                 );
-                updates.clone()
+                None
             }
         }
     } else {
-        updates.clone()
+        Some(updates.clone())
     };
     crate::webhook::dispatch::notify_ref_events(
         &deps.db,
@@ -965,33 +1024,35 @@ pub async fn land_group(
         false,
     )
     .await;
-    crate::pull::synchronize_after_push(
-        &deps.db,
-        &deps.repos_dir,
-        &scope.repo_id,
-        &scope.owner,
-        &scope.name,
-        &pusher_login,
-        &pusher_id,
-        &synchronize_updates,
-        &deps.env_name,
-        false,
-    )
-    .await;
-    crate::pages::rebuild_after_push(
-        &deps.db,
-        deps.git.as_ref(),
-        &deps.repos_dir,
-        &deps.pages_dir,
-        &deps.env_name,
-        &scope.repo_id,
-        &scope.owner,
-        &pusher_id,
-        &synchronize_updates,
-        false,
-        deps.actions_enabled,
-    )
-    .await;
+    if let Some(synchronize_updates) = synchronize_updates.as_deref() {
+        crate::pull::synchronize_after_push(
+            &deps.db,
+            &deps.repos_dir,
+            &scope.repo_id,
+            &scope.owner,
+            &scope.name,
+            &pusher_login,
+            &pusher_id,
+            synchronize_updates,
+            &deps.env_name,
+            false,
+        )
+        .await;
+        crate::pages::rebuild_after_push(
+            &deps.db,
+            deps.git.as_ref(),
+            &deps.repos_dir,
+            &deps.pages_dir,
+            &deps.env_name,
+            &scope.repo_id,
+            &scope.owner,
+            &pusher_id,
+            synchronize_updates,
+            false,
+            deps.actions_enabled,
+        )
+        .await;
+    }
     crate::actions::notify_push_actions(
         &deps.db,
         deps.git.clone(),
@@ -1087,16 +1148,7 @@ pub async fn after_base_pushed(deps: &MqDeps, repo_id: &str, base_ref: &str) {
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
-        let live_tip = deps
-            .git
-            .rev_parse(&bare, &format!("refs/heads/{base_ref}"))
-            .await
-            .map_err(|error| invalid(&format!("resolve queue base after push: {error}")))?;
-        if live_tip == group.base_sha && group.head_sha != live_tip {
-            return Ok(());
-        }
-        land_group(deps, &scope, &group).await
+        resolve_group_after_base_push(deps, &scope, &group).await
     }
     .await;
     if let Err(e) = landed {
@@ -1143,6 +1195,21 @@ pub async fn dequeue_entry_for_draft_transition(
 ) {
     let reason = "draft";
     let result: Result<(), AppError> = async {
+        let Some(scope) = repo_coords(&deps.db, repo_id).await else {
+            return Ok(());
+        };
+        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        let publication_lock = deps
+            .git
+            .lock_merge_publications(&bare)
+            .await
+            .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
+        let Some(current_pull) = deps.db.find_pull_by_id(&pull.id).await.map_err(db_err)? else {
+            return Ok(());
+        };
+        if current_pull.state != "open" || !current_pull.draft {
+            return Ok(());
+        }
         let Some(entry) = deps
             .db
             .find_merge_queue_entry(entry_id)
@@ -1154,9 +1221,6 @@ pub async fn dequeue_entry_for_draft_transition(
         if entry.pull_id != pull.id || entry.state != "queued" {
             return Ok(());
         }
-        let Some(scope) = repo_coords(&deps.db, repo_id).await else {
-            return Ok(());
-        };
         let Some(updated) = deps
             .db
             .dequeue_merge_queue_entry_for_draft_transition(entry_id, &pull.id, reason)
@@ -1178,12 +1242,19 @@ pub async fn dequeue_entry_for_draft_transition(
             sender_id,
         )
         .await;
+        let mut reform_base = None;
         if let Some(group_id) = updated.group_id.as_deref() {
             if let Some(group) = deps.db.find_merge_group(group_id).await.map_err(db_err)? {
-                if group.state == "checking" {
-                    destroy_group(deps, &scope, &group, true).await?;
+                if group.state == "checking"
+                    && destroy_group_contents_locked(deps, &scope, &group, true).await?
+                {
+                    reform_base = Some(group.base_ref);
                 }
             }
+        }
+        drop(publication_lock);
+        if let Some(base_ref) = reform_base {
+            form_group(deps, &scope, &base_ref, None).await?;
         }
         Ok(())
     }
@@ -1210,15 +1281,21 @@ pub async fn dequeue_entry_for_pull(
     sender_id: &str,
 ) {
     let result: Result<(), AppError> = async {
+        let Some(scope) = repo_coords(&deps.db, repo_id).await else {
+            return Ok(());
+        };
+        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        let publication_lock = deps
+            .git
+            .lock_merge_publications(&bare)
+            .await
+            .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
         let Some(entry) = deps
             .db
             .find_queued_entry_for_pull(&pull.id)
             .await
             .map_err(db_err)?
         else {
-            return Ok(());
-        };
-        let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
         let Some(updated) = deps
@@ -1244,12 +1321,19 @@ pub async fn dequeue_entry_for_pull(
             sender_id,
         )
         .await;
+        let mut reform_base = None;
         if let Some(gid) = updated.group_id.as_deref() {
             if let Some(group) = deps.db.find_merge_group(gid).await.map_err(db_err)? {
-                if group.state == "checking" {
-                    destroy_group(deps, &scope, &group, true).await?;
+                if group.state == "checking"
+                    && destroy_group_contents_locked(deps, &scope, &group, true).await?
+                {
+                    reform_base = Some(group.base_ref);
                 }
             }
+        }
+        drop(publication_lock);
+        if let Some(base_ref) = reform_base {
+            form_group(deps, &scope, &base_ref, None).await?;
         }
         Ok(())
     }
@@ -1293,18 +1377,6 @@ async fn dequeue_observed_group_member(
         "",
     )
     .await;
-    if let Some(current_group_id) = updated.group_id.as_deref() {
-        if let Some(current_group) = deps
-            .db
-            .find_merge_group(current_group_id)
-            .await
-            .map_err(db_err)?
-        {
-            if current_group.state == "checking" {
-                destroy_group(deps, scope, &current_group, true).await?;
-            }
-        }
-    }
     Ok(true)
 }
 

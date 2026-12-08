@@ -1710,7 +1710,7 @@ pub async fn destroy_merge_group_if_unclaimed(
                     .map_err(|e| format!("rollback group destroy: {e}"))?;
                 return Ok(false);
             }
-            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = $1 AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = $1 AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
             if claimed != 0 {
                 tx.rollback()
                     .await
@@ -1741,7 +1741,7 @@ pub async fn destroy_merge_group_if_unclaimed(
                     .map_err(|e| format!("rollback group destroy: {e}"))?;
                 return Ok(false);
             }
-            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
             if claimed != 0 {
                 tx.rollback()
                     .await
@@ -1766,7 +1766,7 @@ pub async fn destroy_merge_group_if_unclaimed(
                     .map_err(|e| format!("rollback group destroy: {e}"))?;
                 return Ok(false);
             }
-            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
             if claimed != 0 {
                 tx.rollback()
                     .await

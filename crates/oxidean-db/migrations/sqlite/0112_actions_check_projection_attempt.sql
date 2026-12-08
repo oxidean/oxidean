@@ -5,11 +5,25 @@ ALTER TABLE check_runs
   ADD COLUMN actions_attempt INTEGER NOT NULL DEFAULT 1;
 
 UPDATE check_runs
-SET actions_attempt = COALESCE(
-  (SELECT attempt FROM action_jobs WHERE action_jobs.id = check_runs.job_id),
-  1
-)
-WHERE job_id IS NOT NULL;
+SET actions_attempt = (SELECT attempt FROM action_jobs WHERE action_jobs.id = check_runs.job_id),
+    status = CASE
+      WHEN (SELECT status FROM action_jobs WHERE action_jobs.id = check_runs.job_id)
+        IN ('success', 'failure', 'cancelled', 'skipped', 'timed_out',
+            'neutral', 'action_required', 'startup_failure', 'stale')
+        THEN 'completed'
+      ELSE (SELECT status FROM action_jobs WHERE action_jobs.id = check_runs.job_id)
+    END,
+    conclusion = CASE
+      WHEN (SELECT status FROM action_jobs WHERE action_jobs.id = check_runs.job_id)
+        IN ('success', 'failure', 'cancelled', 'skipped', 'timed_out',
+            'neutral', 'action_required', 'startup_failure', 'stale')
+        THEN (SELECT status FROM action_jobs WHERE action_jobs.id = check_runs.job_id)
+      ELSE NULL
+    END,
+    started_at = (SELECT started_at FROM action_jobs WHERE action_jobs.id = check_runs.job_id),
+    completed_at = (SELECT finished_at FROM action_jobs WHERE action_jobs.id = check_runs.job_id)
+WHERE job_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM action_jobs WHERE action_jobs.id = check_runs.job_id);
 
 -- Older concurrent projections may have produced duplicate rows. Preserve
 -- their annotations on the latest row, then enforce the one-row-per-job
