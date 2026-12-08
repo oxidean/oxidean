@@ -1041,7 +1041,7 @@ async fn auto_merge_fires_on_review_approval() {
     let rule = rpc_json(
         &t.app,
         &owner_cookie,
-        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"am4","name":"core","pattern":"main","require_reviews":true,"required_approving_review_count":1,"enforce_admins":true}}"#,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"am4","name":"core","pattern":"main","require_reviews":true,"required_approving_review_count":1,"enforce_admins":true,"enforce_admins":true}}"#,
     )
     .await;
     assert_eq!(rule["ok"], true, "{rule}");
@@ -2710,4 +2710,130 @@ async fn push_fallback_resolves_refs_heads_named_head_branch() {
             .unwrap()
             .unwrap();
     assert_eq!(pull.head_sha, live_sha);
+}
+
+/// A protection change between the caller's gate evaluation and the
+/// publication push must not be bypassed: the under-lock re-check
+/// re-evaluates the full gate, so a newly required review blocks the
+/// publish and the claim stays for recovery.
+#[tokio::test]
+async fn publication_rechecks_full_gate_under_lock() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "gatedrift@ex.com", "gatedrift", "core").await;
+    open_pr(&t, &cookie, "gatedrift", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let bare = t.bare("gatedrift", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "gatedrift".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &row.head_sha,
+            "Squash pull",
+            "squash",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "gatedrift",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &row,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &merge_sha)
+        .await
+        .unwrap());
+    let saved =
+        t.db.find_pull_merge_publication(&row.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+
+    // Drift: an admin requires an approval after the preflight gate ran.
+    let rule = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"gatedrift","name":"core","pattern":"main","require_reviews":true,"required_approving_review_count":1,"enforce_admins":true}}"#,
+    )
+    .await;
+    assert_eq!(rule["ok"], true, "{rule}");
+
+    let err = oxidean_api::pull::merge_exec::publish_saved_merge_if_claimed(&deps, &scope, &saved)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "pull.merge_blocked");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+    assert!(t
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Reverting the rule lets the same saved publication publish.
+    let rule_id = rule["data"]["id"].as_str().unwrap().to_string();
+    let del = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"repo.branchProtection.delete","input":{{"owner":"gatedrift","name":"core","id":"{rule_id}"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(del["ok"], true, "{del}");
+    oxidean_api::pull::merge_exec::publish_saved_merge_if_claimed(&deps, &scope, &saved)
+        .await
+        .unwrap();
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), merge_sha);
 }

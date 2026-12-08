@@ -572,6 +572,45 @@ pub async fn publish_saved_merge_if_claimed(
             "merge actor is no longer eligible",
         ));
     }
+    // The caller's gate ran before the publication lock — reviews, required
+    // contexts, and protection rules can change in between (protection
+    // writes now serialize on this same flock, so this read is
+    // authoritative). Re-evaluate the full gate under the fence, the same
+    // check recovery runs, and require the gate's base expectation to still
+    // match both the live tip and the base the merge was prepared against.
+    let pull = deps
+        .db
+        .find_pull_by_id(&publication.pull_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AppError::new("pull.not_found", "pull request not found"))?;
+    let method = MergeMethod::parse(&publication.merge_method).map_err(|error| {
+        AppError::new(
+            "pull.merge_failed",
+            format!("invalid saved merge method: {error}"),
+        )
+    })?;
+    let base_tip = deps
+        .git
+        .branch_tip(&path, &publication.base_ref)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("base branch lookup failed: {error}"),
+            )
+        })?
+        .ok_or_else(|| AppError::new("pull.merge_failed", "base branch is missing"))?;
+    let gate_base = publication_gate_base(deps, &pull, publication, method).await?;
+    if gate_base
+        .as_deref()
+        .is_none_or(|expected| expected != base_tip || expected != publication.base_sha)
+    {
+        return Err(AppError::new(
+            "pull.merge_blocked",
+            "merge requirements changed before publication",
+        ));
+    }
     deps.git
         .publish_prepared_merge_at_base(
             &path,
@@ -898,13 +937,17 @@ pub async fn recover_pending_publication(
         .map(Some)
 }
 
-async fn recovery_gate_passes(
+/// Full merge-gate re-evaluation for a saved publication, always run under
+/// the publication lock. `Ok(Some(expected_base))` means every check passed
+/// and the gate produced a base expectation; `Ok(None)` is a soft miss
+/// (state, policy, or gate failure) the caller treats as "do not publish";
+/// `Err` is infrastructure.
+async fn publication_gate_base(
     deps: &MqDeps,
     pull: &PullRow,
     publication: &PullMergePublicationRow,
     method: MergeMethod,
-    base_tip: &str,
-) -> Result<bool, AppError> {
+) -> Result<Option<String>, AppError> {
     if pull.state != "open"
         || pull.draft
         || pull.head_sha != publication.head_sha
@@ -919,7 +962,7 @@ async fn recovery_gate_passes(
                         != Some(publication.merged_by.as_str())
             }))
     {
-        return Ok(false);
+        return Ok(None);
     }
     let repository = deps
         .db
@@ -928,7 +971,7 @@ async fn recovery_gate_passes(
         .map_err(db_err)?
         .ok_or_else(|| AppError::new("repo.not_found", "repository not found"))?;
     if repository.archived {
-        return Ok(false);
+        return Ok(None);
     }
     let owner_ref = crate::repo::owner_ref_for_repo(&deps.db, &repository)
         .await
@@ -939,7 +982,7 @@ async fn recovery_gate_passes(
     // This gate only guards unpublished retries; an already-landed merge is
     // recorded regardless.
     if !merge_actor_eligible(deps, &publication.merged_by).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let capability = crate::repo::effective_capability(
         &deps.db,
@@ -950,7 +993,7 @@ async fn recovery_gate_passes(
     .await
     .map_err(|error| AppError::new("repo.internal", error))?;
     if !crate::repo::meets(capability, crate::repo::Capability::Write) {
-        return Ok(false);
+        return Ok(None);
     }
     let accessible = crate::repo::AccessibleRepo {
         row: repository,
@@ -963,13 +1006,13 @@ async fn recovery_gate_passes(
         .await
         .map_err(db_err)?;
     if !method_enabled(&settings, method) {
-        return Ok(false);
+        return Ok(None);
     }
     let protection =
         crate::protection::effective_for_branch(&deps.db, &accessible.row.id, &pull.base_ref)
             .await?;
     if protection.required_merge_queue {
-        return Ok(false);
+        return Ok(None);
     }
     match crate::pull::merge_ops::evaluate_merge_gate(
         &deps.db,
@@ -982,17 +1025,29 @@ async fn recovery_gate_passes(
     )
     .await
     {
-        Ok(expected_base) => Ok(expected_base == base_tip && expected_base == publication.base_sha),
+        Ok(expected_base) => Ok(Some(expected_base)),
         Err(error)
             if matches!(
                 error.code.as_str(),
                 "pull.merge_blocked" | "pull.merge_disabled" | "pull.merge_queue_required"
             ) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }
+}
+
+async fn recovery_gate_passes(
+    deps: &MqDeps,
+    pull: &PullRow,
+    publication: &PullMergePublicationRow,
+    method: MergeMethod,
+    base_tip: &str,
+) -> Result<bool, AppError> {
+    Ok(publication_gate_base(deps, pull, publication, method)
+        .await?
+        .is_some_and(|expected| expected == base_tip && expected == publication.base_sha))
 }
 
 async fn prepare_with_lease(
