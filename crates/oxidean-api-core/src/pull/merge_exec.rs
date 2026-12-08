@@ -385,6 +385,38 @@ async fn execute_claimed(
                 })?
         };
         if !published {
+            // Git definitively rejected the push (e.g. a receive-hook rule
+            // the application gate does not model) and the candidate never
+            // landed — release the claim so the pull is not wedged retrying
+            // the same prepared merge. The publication fence serializes
+            // this against a concurrent recovery still holding the lock;
+            // an uncertain outcome keeps the journal for retry instead.
+            match deps.git.lock_merge_publications(&path).await {
+                Ok(_publication_lock) => {
+                    match deps
+                        .db
+                        .discard_pull_merge_publication_and_release(&row.id, claim_id)
+                        .await
+                    {
+                        Ok(released) => {
+                            if released {
+                                retry_merge_queue_after_claim_release(deps, row).await;
+                                if let Err(discard_error) =
+                                    deps.git.discard_prepared_merge(&path, claim_id).await
+                                {
+                                    tracing::warn!(pull = %row.id, error = %discard_error, "failed to discard rejected merge ref");
+                                }
+                            }
+                        }
+                        Err(release_error) => {
+                            tracing::error!(pull = %row.id, error = %release_error, "failed to release rejected merge claim")
+                        }
+                    }
+                }
+                Err(lock_error) => {
+                    tracing::error!(pull = %row.id, error = %lock_error, "merge publication fence failed while releasing rejected claim")
+                }
+            }
             return Err(AppError::new(
                 "pull.merge_failed",
                 format!("merge publication failed: {error_message}"),
@@ -408,6 +440,55 @@ async fn publication_claim_matches(
         .is_some_and(|publication| {
             publication.claim_id == claim_id && publication.merge_sha.as_deref() == Some(merge_sha)
         }))
+}
+
+/// The saved merge actor must still be a verified, unbanned account before
+/// a new push runs under their identity — suspension revokes sessions but
+/// not the capability derived from the stored actor id.
+async fn merge_actor_eligible(deps: &MqDeps, user_id: &str) -> Result<bool, AppError> {
+    Ok(deps
+        .db
+        .find_user_by_id(user_id)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|user| user.email_verified_at.is_some() && user.banned_at.is_none()))
+}
+
+/// Live tip of the pull's source ref. The merge claim blocks the database
+/// head update, not a git push to the source branch — so before publishing
+/// the captured `head_sha` must still be what the source ref (the fork's
+/// ref for cross-repo pulls) resolves to. `Ok(None)` means the pull row,
+/// head repo, or ref lookup itself failed; callers treat that as unknown
+/// and refuse to publish rather than merge a stale head.
+async fn live_source_head(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    publication: &PullMergePublicationRow,
+) -> Result<Option<String>, AppError> {
+    let Some(pull) = deps
+        .db
+        .find_pull_by_id(&publication.pull_id)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let (owner, name) = if pull.head_repo_id == pull.repo_id {
+        (scope.owner.clone(), scope.name.clone())
+    } else {
+        match repo_coords(&deps.db, &pull.head_repo_id).await {
+            Some(coords) => (coords.owner, coords.name),
+            None => return Ok(None),
+        }
+    };
+    Ok(crate::pull::resolve_ref_sha_at(
+        deps.git.as_ref(),
+        &deps.repos_dir,
+        &owner,
+        &name,
+        &pull.head_ref,
+    )
+    .await)
 }
 
 /// Publish a saved merge SHA only while its durable claim is still current.
@@ -437,6 +518,40 @@ pub async fn publish_saved_merge_if_claimed(
         return Err(AppError::new(
             "pull.invalid_state",
             "merge publication claim was released before Git publication",
+        ));
+    }
+    // The claim blocks the database head update, not a git push to the
+    // source ref — revalidate the live head under the fence so a moved
+    // branch cannot publish the stale reviewed SHA. An unresolvable lookup
+    // is unknown: refuse to publish and let recovery retry.
+    let live_head = live_source_head(deps, scope, publication).await?;
+    if live_head.as_deref() != Some(publication.head_sha.as_str()) {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "pull request head changed before merge publication",
+        ));
+    }
+    // Branch protection can change between the caller's preflight and this
+    // push — re-read the effective rule so a newly-required merge queue
+    // cannot be bypassed by an in-flight publication.
+    let protection = crate::protection::effective_for_branch(
+        &deps.db,
+        &publication.repository_id,
+        &publication.base_ref,
+    )
+    .await?;
+    if protection.required_merge_queue {
+        return Err(AppError::new(
+            "pull.merge_queue_required",
+            "merge queue is required for the base branch",
+        ));
+    }
+    // Same actor eligibility as unpublished recovery — a suspension between
+    // claim and publication must not let the push run under a dead identity.
+    if !merge_actor_eligible(deps, &publication.merged_by).await? {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "merge actor is no longer eligible",
         ));
     }
     deps.git
@@ -633,6 +748,25 @@ pub async fn recover_pending_publication(
         if !publication_claim_matches(deps, &row.id, &publication.claim_id, &merge_sha).await? {
             return Ok(None);
         }
+        // Same rule as the fresh path: the source ref may have moved while
+        // the claim blocked the database head update, leaving the saved
+        // candidate stale. An unresolvable lookup is unknown — release the
+        // claim like any other gate miss rather than publish a stale head.
+        let live_head = live_source_head(deps, scope, &publication).await?;
+        if live_head.as_deref() != Some(publication.head_sha.as_str()) {
+            let released = deps
+                .db
+                .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
+                .await
+                .map_err(db_err)?;
+            if released {
+                let _ = deps
+                    .git
+                    .discard_prepared_merge(&path, &publication.claim_id)
+                    .await;
+            }
+            return Ok(None);
+        }
         if let Err(error) = deps
             .git
             .publish_prepared_merge_at_base(
@@ -741,6 +875,13 @@ async fn recovery_gate_passes(
         .await
         .map_err(|error| AppError::new("repo.internal", error))?
         .ok_or_else(|| AppError::new("repo.internal", "repository owner missing"))?;
+    // Suspending an account revokes its sessions but not the personal-owner
+    // capability `effective_capability` derives from the saved actor id.
+    // This gate only guards unpublished retries; an already-landed merge is
+    // recorded regardless.
+    if !merge_actor_eligible(deps, &publication.merged_by).await? {
+        return Ok(false);
+    }
     let capability = crate::repo::effective_capability(
         &deps.db,
         Some(&publication.merged_by),

@@ -1847,3 +1847,130 @@ async fn manual_merge_recovers_after_database_finalization_failure() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn publication_rejects_a_source_head_that_moved_after_the_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "head-race@example.com", "headrace", "core").await;
+    let _pr = open_pr(&t, &cookie, "headrace", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "headrace".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let bare = t.bare("headrace", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &pull.head_sha,
+            "Squash pull",
+            "squash",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "headrace",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &pull,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            auto_merge: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&pull.id, &claim_id, &merge_sha)
+        .await
+        .unwrap());
+    // The claim blocks the database head update, not a git push — advance
+    // the source branch after the reviewed SHA was captured.
+    t.git
+        .commit_files(
+            &bare,
+            "feature",
+            "feature",
+            "source moved",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"moved\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+
+    // The fresh publication path refuses the stale head under the fence.
+    let saved =
+        t.db.find_pull_merge_publication(&pull.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let refused =
+        oxidean_api::pull::merge_exec::publish_saved_merge_if_claimed(&deps, &scope, &saved)
+            .await
+            .unwrap_err();
+    assert_eq!(refused.code, "pull.invalid_state");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+
+    // Unpublished recovery releases the stale claim instead of republishing.
+    assert_eq!(
+        oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &pull)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(t
+        .db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+}

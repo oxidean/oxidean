@@ -802,14 +802,18 @@ pub async fn check_ref_update(
     // forge itself (git update-ref, hook-free). No push — regardless of
     // capability or protection rules — may create/update/delete it. Same for
     // refs/actions/* — the per-run sha-pin namespace the Actions engine owns
-    // (a pushed pin could resurrect forged commits for runner checkout).
+    // (a pushed pin could resurrect forged commits for runner checkout) — and
+    // refs/oxidean/* — the forge-internal tree holding prepared merge refs
+    // (auto-merge recovery journal depends on them) and mirror bookkeeping.
+    // Internal writers use local fetch/update-ref, which never runs this hook.
     if git_ref.starts_with("refs/pull/")
         || git_ref.starts_with("refs/actions/")
+        || git_ref.starts_with("refs/oxidean/")
         || git_ref.starts_with("refs/heads/gh-readonly-queue/")
     {
         return Err(AppError::new(
             "repo.pull_refs_read_only",
-            "pushes to refs/pull/*, refs/actions/*, and refs/heads/gh-readonly-queue/* are denied: system refs are read-only",
+            "pushes to refs/pull/*, refs/actions/*, refs/oxidean/*, and refs/heads/gh-readonly-queue/* are denied: system refs are read-only",
         ));
     }
     let (owner, name) = owner_name_from_git_dir(repos_dir, git_dir)

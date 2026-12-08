@@ -454,8 +454,9 @@ enum PullRefScan {
 /// The first bytes of a receive-pack request are pkt-line commands
 /// (`<old> <new> <refname>`). The gate buffers and scans them transparently:
 /// once the command list ends (flush-pkt) it stops scanning and passes the rest
-/// of the stream (pack data) straight through. When a command targets
-/// `refs/pull/` it returns EOF instead, so receive-pack aborts before git ever
+/// of the stream (pack data) straight through. When a command targets a
+/// forge-reserved namespace (`refs/pull/`, `refs/actions/`, `refs/oxidean/`)
+/// it returns EOF instead, so receive-pack aborts before git ever
 /// applies a ref update — git only writes refs after the complete command list
 /// and pack are read, so the truncation is always safe.
 ///
@@ -539,7 +540,8 @@ impl<R> PullRefGate<R> {
             if parts.len() >= 3
                 && parts[2].starts_with("refs/")
                 && (crate::pull::refs::is_pull_ref(parts[2])
-                    || parts[2].starts_with("refs/actions/"))
+                    || parts[2].starts_with("refs/actions/")
+                    || parts[2].starts_with("refs/oxidean/"))
             {
                 self.forbidden = Some(parts[2].to_string());
                 self.state = PullRefScan::Forbidden;
@@ -620,11 +622,14 @@ pub async fn write_git_stderr_deny(
 /// `allowReachableSHA1InWant` lets `git fetch origin <sha>` resolve commits
 /// reachable from any ref tip — runners need it for `refs/pull/N/merge`
 /// test-merge checkouts and `actions/checkout` `with: ref: <sha>`.
-/// `hideRefs` keeps the `refs/actions/runs/*` sha-pin namespace out of ref
-/// advertisement (clones stay clean); sha-in-want fetches still resolve.
+/// `hideRefs` keeps the `refs/actions/runs/*` sha-pin namespace and the
+/// forge-internal `refs/oxidean/*` tree (prepared merge refs, mirror
+/// bookkeeping) out of ref advertisement (clones stay clean); sha-in-want
+/// fetches still resolve. Internal access uses local fetch/update-ref,
+/// which bypasses upload-pack entirely.
 pub fn upload_pack_config_env() -> Vec<(String, String)> {
     vec![
-        ("GIT_CONFIG_COUNT".into(), "3".into()),
+        ("GIT_CONFIG_COUNT".into(), "4".into()),
         ("GIT_CONFIG_KEY_0".into(), "uploadpack.allowFilter".into()),
         ("GIT_CONFIG_VALUE_0".into(), "true".into()),
         (
@@ -634,6 +639,8 @@ pub fn upload_pack_config_env() -> Vec<(String, String)> {
         ("GIT_CONFIG_VALUE_1".into(), "true".into()),
         ("GIT_CONFIG_KEY_2".into(), "uploadpack.hideRefs".into()),
         ("GIT_CONFIG_VALUE_2".into(), "refs/actions/".into()),
+        ("GIT_CONFIG_KEY_3".into(), "uploadpack.hideRefs".into()),
+        ("GIT_CONFIG_VALUE_3".into(), "refs/oxidean/".into()),
     ]
 }
 
@@ -768,6 +775,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_ref_gate_denies_forge_internal_namespace_eof() {
+        use tokio::io::AsyncReadExt;
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        // Prepared merge refs (refs/oxidean/merge-prepared/*) back the
+        // auto-merge recovery journal — external writes must never land.
+        let stream = cmd_stream(
+            &[&format!(
+                "{sha_a} {sha_b} refs/oxidean/merge-prepared/deadbeef"
+            )],
+            b"PACKDATA",
+        );
+        let mut gate = PullRefGate::new(std::io::Cursor::new(stream));
+        let mut out = Vec::new();
+        gate.read_to_end(&mut out).await.unwrap();
+        assert_eq!(
+            gate.forbidden_ref(),
+            Some("refs/oxidean/merge-prepared/deadbeef")
+        );
+        assert!(
+            !String::from_utf8_lossy(&out).contains("refs/oxidean/"),
+            "denied ref must not be forwarded"
+        );
+    }
+
+    #[tokio::test]
     async fn pull_ref_gate_passes_benign_commands() {
         use tokio::io::AsyncReadExt;
         let sha_a = "a".repeat(40);
@@ -856,7 +889,7 @@ mod tests {
     fn upload_pack_config_env_enables_filter() {
         let vars = upload_pack_config_env();
         let map: HashMap<&str, &str> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        assert_eq!(map.get("GIT_CONFIG_COUNT").copied(), Some("3"));
+        assert_eq!(map.get("GIT_CONFIG_COUNT").copied(), Some("4"));
         assert_eq!(
             map.get("GIT_CONFIG_KEY_0").copied(),
             Some("uploadpack.allowFilter"),
@@ -877,6 +910,15 @@ mod tests {
         assert_eq!(
             map.get("GIT_CONFIG_VALUE_2").copied(),
             Some("refs/actions/")
+        );
+        assert_eq!(
+            map.get("GIT_CONFIG_KEY_3").copied(),
+            Some("uploadpack.hideRefs"),
+            "upload-pack must not advertise the forge-internal refs/oxidean/* tree"
+        );
+        assert_eq!(
+            map.get("GIT_CONFIG_VALUE_3").copied(),
+            Some("refs/oxidean/")
         );
     }
 

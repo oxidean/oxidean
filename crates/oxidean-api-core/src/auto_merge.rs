@@ -10,6 +10,8 @@
 //! when every protection is green. A merge queue-required base branch
 //! never merges here — the queue owns those merges.
 
+use std::time::Duration;
+
 use crate::actions::PullRequestAction;
 use crate::merge_queue::{repo_coords, MqDeps, QueueScope};
 use crate::protection::effective_for_branch;
@@ -20,7 +22,9 @@ use crate::repo::{effective_capability, owner_ref_for_repo, AccessibleRepo};
 use oxidean_core::{AppError, MergeMethod};
 use oxidean_db::PullRow;
 
-async fn release_claim_and_retry_queue(
+/// Release an unprepared auto-merge claim and retry the merge queue. Shared
+/// with the manual `pull.merge` heartbeat-error path in `oxidean-api-pulls`.
+pub async fn release_claim_and_retry_queue(
     deps: &MqDeps,
     scope: &QueueScope,
     row: &PullRow,
@@ -55,6 +59,45 @@ async fn release_claim_and_retry_queue(
     if released {
         merge_exec::retry_merge_queue_after_claim_release(deps, row).await;
     }
+}
+
+/// A contending evaluation lost the claim race — the recheck must not be
+/// dropped: the in-flight attempt may be merging a now-stale evaluation
+/// (e.g. a blocking branch rule was deleted mid-attempt). Re-fire once the
+/// claim is released; `maybe_fire_pull` re-reads the row, so a merged or
+/// disarmed pull turns the deferred fire into a no-op.
+fn spawn_recheck_after_claim_release(deps: &MqDeps, scope: &QueueScope, row: &PullRow) {
+    let deps = deps.clone();
+    let scope = QueueScope {
+        owner: scope.owner.clone(),
+        name: scope.name.clone(),
+        default_branch: scope.default_branch.clone(),
+        repo_id: scope.repo_id.clone(),
+        description: scope.description.clone(),
+    };
+    let row = row.clone();
+    tokio::spawn(async move {
+        // Outlive the 15-minute unprepared-claim stale window so a stuck
+        // claim is still re-evaluated (recovery discards it on the re-fire).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        loop {
+            match deps.db.find_pull_merge_publication(&row.id).await {
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(pull = %row.id, error = %error, "auto-merge recheck claim probe failed");
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if let Err(error) = maybe_fire_pull(&deps, &scope, &row).await {
+            tracing::error!(pull = %row.id, error = %error.message, "deferred auto-merge recheck failed");
+        }
+    });
 }
 
 pub fn source_head_sha(event: &str, event_payload_json: Option<&str>, fallback: &str) -> String {
@@ -257,6 +300,7 @@ pub async fn maybe_fire_pull(
         .await
         .map_err(db_err)?;
     if !claimed {
+        spawn_recheck_after_claim_release(deps, scope, &row);
         return Ok(());
     }
     match deps
@@ -314,6 +358,18 @@ pub async fn maybe_fire_pull(
     };
 
     let preflight: Result<Option<String>, AppError> = async {
+        // Archive state can flip after the initial repository read but
+        // before this final authorization — reload and refuse to start a
+        // new merge on a read-only repository. Finalizing an
+        // already-published merge is unaffected (it never reaches here).
+        let final_repo = deps
+            .db
+            .find_repository_by_id(&accessible.row.id)
+            .await
+            .map_err(db_err)?;
+        if final_repo.is_none_or(|repo| repo.archived) {
+            return Ok(None);
+        }
         let final_settings = deps
             .db
             .get_repo_merge_settings(&accessible.row.id)

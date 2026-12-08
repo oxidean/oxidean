@@ -634,15 +634,17 @@ async fn authorize_and_cgi(
         }
     }
 
-    // API-06: refs/pull/* is a synthesized read-only namespace. Reject pushes
-    // that target it at the edge (before git-receive-pack CGI) — the installed
-    // hooks/update also denies it, but only when the protection helper is
-    // wired, so this scan is the deterministic gate.
+    // API-06: refs/pull/* is a synthesized read-only namespace, and
+    // refs/oxidean/* is the forge-internal tree (prepared merge refs the
+    // auto-merge recovery journal depends on, mirror bookkeeping). Reject
+    // pushes that target either at the edge (before git-receive-pack CGI) —
+    // the installed hooks/update also denies them, but only when the
+    // protection helper is wired, so this scan is the deterministic gate.
     if receive && path_tail == "git-receive-pack" {
         let updates = crate::webhook::payloads::parse_receive_ref_updates(body);
         if let Some((_, _, bad)) = updates
             .iter()
-            .find(|(_, _, r)| crate::pull::refs::is_pull_ref(r))
+            .find(|(_, _, r)| crate::pull::refs::is_pull_ref(r) || r.starts_with("refs/oxidean/"))
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -650,7 +652,7 @@ async fn authorize_and_cgi(
                     "ok": false,
                     "error": {
                         "code": "git.pull_refs_read_only",
-                        "message": format!("pushes to {bad} are denied: refs/pull/* is a synthesized read-only namespace"),
+                        "message": format!("pushes to {bad} are denied: forge-reserved refs (refs/pull/*, refs/oxidean/*) are read-only"),
                     }
                 })),
             )

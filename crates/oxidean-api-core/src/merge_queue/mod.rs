@@ -635,21 +635,38 @@ async fn destroy_group_contents_locked(
                 .await
                 .map_err(db_err)?;
         } else {
-            deps.db
+            let updated = deps
+                .db
                 .set_merge_queue_entry_state(&entry.id, "dequeued", "failed_checks")
                 .await
                 .map_err(db_err)?;
-            if let Some(pull) = load_pull_for_entry(&deps.db, &entry).await {
-                emit_pull_queue_event(
-                    deps,
-                    scope,
-                    &pull,
-                    "dequeued",
-                    Some("failed_checks"),
-                    "oxidean[bot]",
-                    "",
-                )
-                .await;
+            match updated.as_ref().map(|e| e.state.as_str()) {
+                Some("dequeued") => {
+                    if let Some(pull) = load_pull_for_entry(&deps.db, &entry).await {
+                        emit_pull_queue_event(
+                            deps,
+                            scope,
+                            &pull,
+                            "dequeued",
+                            Some("failed_checks"),
+                            "oxidean[bot]",
+                            "",
+                        )
+                        .await;
+                    }
+                }
+                Some("queued") => {
+                    // A competing merge claim fenced this member after the
+                    // group row was destroyed — the dequeue was refused, so
+                    // no event fires. Detach it from the dead group: it
+                    // stays queued and rejoins the next train once the
+                    // claim resolves instead of wedging on `group_id`.
+                    deps.db
+                        .set_entry_group_and_chain(&entry.id, Some(&group.id), None, "", "")
+                        .await
+                        .map_err(db_err)?;
+                }
+                _ => {}
             }
         }
     }

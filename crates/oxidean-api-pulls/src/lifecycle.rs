@@ -476,7 +476,10 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     } else {
         None
     };
-    let (base_ref, base_sha) = if let Some(br) = req.base_ref.as_deref() {
+    // `None` when the request omits `base_ref` — storage then preserves the
+    // locked row's base instead of writing back this pre-lock snapshot,
+    // which could otherwise undo a concurrent retarget and its disarm.
+    let base_update = if let Some(br) = req.base_ref.as_deref() {
         let base_ref = validate_ref_name(br, "base_ref")?;
         let base_sha = resolve_ref_sha(
             ctx,
@@ -485,9 +488,9 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             &base_ref,
         )
         .await?;
-        (base_ref, base_sha)
+        Some((base_ref, base_sha))
     } else {
-        (row.base_ref.clone(), row.base_sha.clone())
+        None
     };
 
     let new_head_sha = if row.head_repo_id == row.repo_id {
@@ -506,7 +509,15 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
 
     let mut auto_merge_disarmed = ctx
         .db
-        .update_pull_fields(&row.id, &title, &body, req.draft, &base_ref, &base_sha)
+        .update_pull_fields(
+            &row.id,
+            &title,
+            &body,
+            req.draft,
+            base_update
+                .as_ref()
+                .map(|(base_ref, base_sha)| (base_ref.as_str(), base_sha.as_str())),
+        )
         .await
         .map_err(db_err)?;
     drop(draft_publication_lock);
@@ -609,7 +620,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             .await;
         }
         if let Err(error) =
-            oxidean_api_core::merge_queue::form_group(&deps, &scope, &base_ref, None).await
+            oxidean_api_core::merge_queue::form_group(&deps, &scope, &updated.base_ref, None).await
         {
             tracing::warn!(error = %error.message, pull = %updated.id, "merge queue re-form after draft change failed");
         }
@@ -631,7 +642,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     }
     // Merge queue: a head move or base retarget removes the PR from its
     // train — the queued commit/branch is stale.
-    if head_changed || base_ref != row.base_ref {
+    if head_changed || base_changed {
         let reason = if head_changed {
             "head_changed"
         } else {

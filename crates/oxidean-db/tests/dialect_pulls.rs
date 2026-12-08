@@ -1410,8 +1410,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             &pull.title,
             &pull.body,
             Some(pull.draft),
-            "release",
-            &pull.base_sha,
+            Some(("release", &pull.base_sha)),
         )
         .await
         .expect("retarget disarms auto-merge"));
@@ -1427,8 +1426,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &pull.title,
         &pull.body,
         Some(pull.draft),
-        &pull.base_ref,
-        &pull.base_sha,
+        Some((&pull.base_ref, &pull.base_sha)),
     )
     .await
     .expect("restore pull base");
@@ -1502,8 +1500,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             &pull.title,
             &pull.body,
             Some(pull.draft),
-            &pull.base_ref,
-            &pull.base_sha,
+            Some((&pull.base_ref, &pull.base_sha)),
         )
         .await
         .expect_err("pull updates must be rejected during publication"),
@@ -1794,8 +1791,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &second_pull.title,
         &second_pull.body,
         Some(true),
-        &second_pull.base_ref,
-        &second_pull.base_sha,
+        Some((&second_pull.base_ref, &second_pull.base_sha)),
     )
     .await
     .expect("mark pull draft");
@@ -1816,8 +1812,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         &second_pull.title,
         &second_pull.body,
         Some(false),
-        &second_pull.base_ref,
-        &second_pull.base_sha,
+        Some((&second_pull.base_ref, &second_pull.base_sha)),
     )
     .await
     .expect("mark pull ready");

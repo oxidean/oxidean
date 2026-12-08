@@ -81,7 +81,7 @@ CREATE UNIQUE INDEX uq_check_suites_actions_run
 -- will fire to roll it up. Recompute those suites from their runs using the
 -- same rollup rules as `recompute_check_suite`; already-consistent suites
 -- keep their result.
-UPDATE check_suites suites
+UPDATE /*+ NO_MERGE(rolled) */ check_suites suites
 JOIN (
   SELECT s.id,
          CASE

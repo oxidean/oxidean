@@ -404,8 +404,7 @@ async fn pull_create_requests_matching_codeowners_from_base_revision() {
         &stored_pull.title,
         &stored_pull.body,
         Some(stored_pull.draft),
-        &stored_pull.base_ref,
-        "missing-base-commit",
+        Some((&stored_pull.base_ref, "missing-base-commit")),
     )
     .await
     .unwrap();
@@ -445,8 +444,7 @@ async fn pull_create_requests_matching_codeowners_from_base_revision() {
         &stored_pull.title,
         &stored_pull.body,
         Some(stored_pull.draft),
-        &stored_pull.base_ref,
-        &valid_base_sha,
+        Some((&stored_pull.base_ref, &valid_base_sha)),
     )
     .await
     .unwrap();

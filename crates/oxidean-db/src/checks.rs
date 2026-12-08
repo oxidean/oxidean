@@ -1706,7 +1706,7 @@ pub async fn list_check_run_gate_rows(
                 "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt \
                  FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
                  WHERE runs.repository_id = ?1 AND runs.head_sha = ?2 \
-                 ORDER BY runs.updated_at DESC, runs.rowid DESC LIMIT ?3",
+                 ORDER BY runs.created_at DESC, runs.rowid DESC LIMIT ?3",
             )
             .bind(repository_id)
             .bind(head_sha)
@@ -1720,7 +1720,7 @@ pub async fn list_check_run_gate_rows(
                 "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt::BIGINT \
                  FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
                  WHERE runs.repository_id = $1 AND runs.head_sha = $2 \
-                 ORDER BY runs.updated_at DESC, runs.seq DESC LIMIT $3",
+                 ORDER BY runs.created_at DESC, runs.seq DESC LIMIT $3",
             )
             .bind(repository_id)
             .bind(head_sha)
@@ -1734,7 +1734,7 @@ pub async fn list_check_run_gate_rows(
                 "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt \
                  FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
                  WHERE runs.repository_id = ? AND runs.head_sha = ? \
-                 ORDER BY runs.updated_at DESC, runs.seq DESC LIMIT ?",
+                 ORDER BY runs.created_at DESC, runs.seq DESC LIMIT ?",
             )
             .bind(repository_id)
             .bind(head_sha)

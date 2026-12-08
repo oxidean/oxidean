@@ -25,6 +25,7 @@ Print sample URLs anytime with `make help`.
 - One hand-synced `.sql` set per dialect under `crates/oxidean-db/migrations/{postgres,mysql,sqlite}/`.
 - Applied by the sqlx migrator with `_sqlx_migrations` bookkeeping.
 - `OXIDEAN_AUTO_MIGRATE` defaults to `true` in Compose/dev. Set `false` for prod-like deploys and run `make db-migrate`.
+- **Projection/backfill migrations need a writer drain.** Releases that change how rows are projected or backfilled (e.g. `0112_actions_check_projection_attempt`, which adds `check_runs.actions_attempt` and recomputes job-linked projections) assume every writer understands the new columns. During a rolling deploy the outgoing replicas keep serving until the new `api` is healthy, so an old writer can still land a job completion *after* the backfill without advancing `actions_attempt`; the new merge gate then reads that projection as a stale attempt and treats the check as pending until the next job event. For releases containing such migrations, scale the old `api` replicas to zero (or otherwise stop old writers) before the new binary applies migrations, or schedule a post-deploy reconciliation pass over job-linked check projections.
 
 ## SQLite specifics
 

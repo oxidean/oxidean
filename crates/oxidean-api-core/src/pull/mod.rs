@@ -289,6 +289,34 @@ pub async fn resolve_ref_sha_at(
     pick_ref_oid(&refs, &want, refname).map(str::to_string)
 }
 
+/// Literal `want` match only — unlike [`pick_ref_oid`] there is no
+/// `/`-suffixed branch, tag, or raw-oid fallback.
+fn pick_exact_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str) -> Option<&'a str> {
+    refs.iter().find(|r| r.name == want).map(|r| r.oid.as_str())
+}
+
+/// Exact branch-tip resolution for head synchronization: only the literal
+/// `refs/heads/<refname>` (or a `refs/`-qualified refname) counts — no
+/// `/`-suffixed branch, tag, or raw-oid fallback. `None` means the branch
+/// is absent or the ref listing failed; callers must treat that as
+/// "unknown" rather than substituting a stale event sha.
+pub async fn resolve_branch_sha_at(
+    git: &dyn GitBackend,
+    repos_dir: &Path,
+    owner: &str,
+    repo_name: &str,
+    refname: &str,
+) -> Option<String> {
+    let path = bare_repo_path(repos_dir, owner, repo_name).ok()?;
+    let refs = git.list_refs(&path).await.ok()?;
+    let want = if refname.starts_with("refs/") {
+        refname.to_string()
+    } else {
+        format!("refs/heads/{refname}")
+    };
+    pick_exact_ref_oid(&refs, &want).map(str::to_string)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// After a successful push: update open same-repo PR heads, dismiss stale approvals, emit synchronize.
 pub async fn synchronize_after_push(
@@ -476,7 +504,6 @@ pub async fn synchronize_pull_after_head_move(
     if pull.head_sha == new_head_sha {
         return Ok(pull);
     }
-    let mut latest_head_sha = new_head_sha.to_owned();
     let mut base_sha = pull.base_sha.clone();
     let base_refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
@@ -506,11 +533,6 @@ pub async fn synchronize_pull_after_head_move(
         if current.base_ref != pull.base_ref {
             pull = current;
             base_sha = pull.base_sha.clone();
-            if let Some(live_head) =
-                resolve_ref_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
-            {
-                latest_head_sha = live_head;
-            }
             continue;
         }
         if current.base_sha == observed_base_sha {
@@ -522,14 +544,22 @@ pub async fn synchronize_pull_after_head_move(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let fallback_head_sha = latest_head_sha;
+    // Resolve the exact source branch for the head write. A missing or
+    // unreadable ref is "unknown", not the event's sha — a delayed sync
+    // must never write a stale push sha over a newer synchronized head.
     let (auto_merge_disarmed, latest_head_sha) = retry_merge_gate_write(|| async {
-        let latest_head_sha =
-            resolve_ref_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref)
-                .await
-                .unwrap_or_else(|| fallback_head_sha.clone());
-        let disarmed = db.update_pull_head_sha(&pull.id, &latest_head_sha).await?;
-        Ok((disarmed, latest_head_sha))
+        let Some(resolved) =
+            resolve_branch_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
+        else {
+            let stored = db
+                .find_pull_by_id(&pull.id)
+                .await?
+                .map(|current| current.head_sha)
+                .unwrap_or_else(|| pull.head_sha.clone());
+            return Ok((false, stored));
+        };
+        let disarmed = db.update_pull_head_sha(&pull.id, &resolved).await?;
+        Ok((disarmed, resolved))
     })
     .await?;
     let current = db
@@ -594,9 +624,18 @@ pub async fn synchronize_pull_after_head_move(
     if eff.dismiss_stale_reviews {
         if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
             for r in reviews {
-                if r.state == "approved"
-                    && r.commit_sha.as_deref() != Some(latest_head_sha.as_str())
-                {
+                // A newer head may have been synchronized after this
+                // callback resolved `latest_head_sha` — compare each
+                // approval against the pull's current stored head so an
+                // older callback cannot dismiss a newer head's approval.
+                let current_head = db
+                    .find_pull_by_id(&pull.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|current| current.head_sha)
+                    .unwrap_or_else(|| latest_head_sha.clone());
+                if r.state == "approved" && r.commit_sha.as_deref() != Some(current_head.as_str()) {
                     let _ = db
                         .dismiss_pull_review(
                             &r.id,
@@ -1291,7 +1330,7 @@ pub async fn create(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
 
 #[cfg(test)]
 mod tests {
-    use super::pick_ref_oid;
+    use super::{pick_exact_ref_oid, pick_ref_oid};
     use oxidean_git::GitRef;
 
     fn git_ref(name: &str, oid: &str) -> GitRef {
@@ -1339,5 +1378,21 @@ mod tests {
             Some("deadbeef")
         );
         assert_eq!(pick_ref_oid(&refs, "refs/heads/missing", "missing"), None);
+    }
+
+    #[test]
+    fn exact_ref_oid_rejects_suffix_tag_and_oid_fallbacks() {
+        // A deleted source branch must not resolve through a nested branch,
+        // a tag, or a raw oid — head sync treats `None` as "unknown".
+        let refs = vec![
+            git_ref("refs/heads/feature/topic", "nested-sha"),
+            git_ref("refs/tags/topic", "tag-sha"),
+            git_ref("refs/heads/other", "deadbeef"),
+        ];
+        assert_eq!(pick_exact_ref_oid(&refs, "refs/heads/topic"), None);
+        assert_eq!(
+            pick_exact_ref_oid(&refs, "refs/heads/feature/topic"),
+            Some("nested-sha")
+        );
     }
 }

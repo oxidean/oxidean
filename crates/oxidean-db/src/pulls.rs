@@ -1748,15 +1748,17 @@ pub async fn update_base_sha_if_ref(
 }
 
 /// `draft = None` preserves the stored value — callers that never saw the
-/// draft field must not write back a stale snapshot.
+/// draft field must not write back a stale snapshot. `base = None` likewise
+/// preserves the locked row's `base_ref`/`base_sha`: a title/body-only edit
+/// must not resurrect a base the request never saw (and must not disarm an
+/// auto-merge armed by a concurrent retarget).
 pub async fn update_fields(
     pool: &DbPool,
     id: &str,
     title: &str,
     body: &str,
     draft: Option<bool>,
-    base_ref: &str,
-    base_sha: &str,
+    base: Option<(&str, &str)>,
 ) -> Result<bool, String> {
     let draft_i: Option<i64> = draft.map(|d| if d { 1 } else { 0 });
     match pool {
@@ -1773,13 +1775,15 @@ pub async fn update_fields(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("read pull before update failed: {e}"))?;
-            let retargeted = current
-                .as_ref()
-                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let retargeted = base.is_some_and(|(base_ref, _)| {
+                current
+                    .as_ref()
+                    .is_some_and(|(current_base, _)| current_base.as_str() != base_ref)
+            });
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = COALESCE(?3, draft), base_ref = ?4, base_sha = ?5, auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND state <> 'merged' AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
+            sqlx::query("UPDATE pull_requests SET title = ?1, body = ?2, draft = COALESCE(?3, draft), base_ref = COALESCE(?4, base_ref), base_sha = COALESCE(?5, base_sha), auto_merge_method = CASE WHEN ?7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ?7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ?7 THEN NULL ELSE auto_merge_commit_message END, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?6 AND state <> 'merged' AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft_i).bind(base.map(|(r, _)| r)).bind(base.map(|(_, s)| s)).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
@@ -1799,13 +1803,15 @@ pub async fn update_fields(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("read pull before update failed: {e}"))?;
-            let retargeted = current
-                .as_ref()
-                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let retargeted = base.is_some_and(|(base_ref, _)| {
+                current
+                    .as_ref()
+                    .is_some_and(|(current_base, _)| current_base.as_str() != base_ref)
+            });
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = COALESCE($3, draft), base_ref = $4, base_sha = $5, auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND state <> 'merged' AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft).bind(base_ref).bind(base_sha).bind(id).bind(retargeted)
+            sqlx::query("UPDATE pull_requests SET title = $1, body = $2, draft = COALESCE($3, draft), base_ref = COALESCE($4, base_ref), base_sha = COALESCE($5, base_sha), auto_merge_method = CASE WHEN $7 THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN $7 THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN $7 THEN NULL ELSE auto_merge_commit_message END, updated_at = now() WHERE id = $6 AND state <> 'merged' AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft).bind(base.map(|(r, _)| r)).bind(base.map(|(_, s)| s)).bind(id).bind(retargeted)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
@@ -1825,13 +1831,15 @@ pub async fn update_fields(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("read pull before update failed: {e}"))?;
-            let retargeted = current
-                .as_ref()
-                .is_some_and(|(current_base, _)| current_base != base_ref);
+            let retargeted = base.is_some_and(|(base_ref, _)| {
+                current
+                    .as_ref()
+                    .is_some_and(|(current_base, _)| current_base.as_str() != base_ref)
+            });
             let disarmed =
                 retargeted && current.as_ref().is_some_and(|(_, method)| method.is_some());
-            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = COALESCE(?, draft), base_ref = ?, base_sha = ?, auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state <> 'merged' AND merge_claim_id IS NULL")
-                .bind(title).bind(body).bind(draft_i).bind(base_ref).bind(base_sha).bind(retargeted).bind(retargeted).bind(retargeted).bind(retargeted).bind(id)
+            sqlx::query("UPDATE pull_requests SET title = ?, body = ?, draft = COALESCE(?, draft), base_ref = COALESCE(?, base_ref), base_sha = COALESCE(?, base_sha), auto_merge_method = CASE WHEN ? THEN NULL ELSE auto_merge_method END, auto_merge_set_by = CASE WHEN ? THEN NULL ELSE auto_merge_set_by END, auto_merge_commit_title = CASE WHEN ? THEN NULL ELSE auto_merge_commit_title END, auto_merge_commit_message = CASE WHEN ? THEN NULL ELSE auto_merge_commit_message END, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state <> 'merged' AND merge_claim_id IS NULL")
+                .bind(title).bind(body).bind(draft_i).bind(base.map(|(r, _)| r)).bind(base.map(|(_, s)| s)).bind(retargeted).bind(retargeted).bind(retargeted).bind(retargeted).bind(id)
                 .execute(&mut *tx).await.map_err(|e| format!("update pull failed: {e}"))?;
             tx.commit()
                 .await
@@ -2784,6 +2792,117 @@ pub(crate) async fn lock_repo_merge_gate_sqlite(
     Ok(())
 }
 
+/// Merge-publication lease cutoff — mirrors the 15-minute window
+/// `recover_pending_publication` applies in oxidean-api-core. A claim whose
+/// publication row is older than this with no saved merge SHA belongs to a
+/// dead merge attempt and may be released by a gated write. Note this path
+/// cannot run `oxidean_git::discard_prepared_merge` (db has no git dep), so
+/// a `refs/oxidean/merge-prepared/{claim_id}` journal ref may linger until
+/// the API-layer sweeper or next recovery collects it — harmless, since the
+/// publication row that authorizes it is gone.
+fn stale_merge_claim_cutoff() -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(15))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Release `claim_id` on `pull_id` inside `tx` when its publication row is
+/// stale (`merge_sha IS NULL`, `last_activity_at` older than `cutoff`).
+/// Returns `true` when the claim was released — the caller may proceed as if
+/// no claim existed. A missing publication row or a fresh/saved one keeps
+/// the claim blocking.
+async fn release_stale_merge_claim_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pull_id: &str,
+    claim_id: &str,
+    cutoff: &str,
+) -> Result<bool, String> {
+    let deleted = sqlx::query(
+        "DELETE FROM pull_merge_publications \
+         WHERE pull_id = $1 AND claim_id = $2 AND merge_sha IS NULL AND last_activity_at < $3",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .bind(cutoff)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("delete stale pull merge publication failed: {e}"))?
+    .rows_affected();
+    if deleted == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = $1 AND merge_claim_id = $2",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("release stale pull merge claim failed: {e}"))?;
+    Ok(true)
+}
+
+async fn release_stale_merge_claim_mysql(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    pull_id: &str,
+    claim_id: &str,
+    cutoff: &str,
+) -> Result<bool, String> {
+    let deleted = sqlx::query(
+        "DELETE FROM pull_merge_publications \
+         WHERE pull_id = ? AND claim_id = ? AND merge_sha IS NULL AND last_activity_at < ?",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .bind(cutoff)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("delete stale pull merge publication failed: {e}"))?
+    .rows_affected();
+    if deleted == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = ? AND merge_claim_id = ?",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("release stale pull merge claim failed: {e}"))?;
+    Ok(true)
+}
+
+async fn release_stale_merge_claim_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    pull_id: &str,
+    claim_id: &str,
+    cutoff: &str,
+) -> Result<bool, String> {
+    let deleted = sqlx::query(
+        "DELETE FROM pull_merge_publications \
+         WHERE pull_id = ?1 AND claim_id = ?2 AND merge_sha IS NULL AND last_activity_at < ?3",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .bind(cutoff)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("delete stale pull merge publication failed: {e}"))?
+    .rows_affected();
+    if deleted == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE pull_requests SET merge_claim_id = NULL WHERE id = ?1 AND merge_claim_id = ?2",
+    )
+    .bind(pull_id)
+    .bind(claim_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("release stale pull merge claim failed: {e}"))?;
+    Ok(true)
+}
+
 pub(crate) async fn lock_pull_merge_gate_postgres(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     pull_id: &str,
@@ -2806,8 +2925,14 @@ pub(crate) async fn lock_pull_merge_gate_postgres(
     .await
     .map_err(|e| format!("lock pull merge gate failed: {e}"))?
     .flatten();
-    if claim.is_some() {
-        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    if let Some(claim_id) = claim {
+        // A stranded claim (merge attempt died before saving its merge SHA)
+        // must not block writes forever — release it once its publication
+        // lease has expired, inside this transaction.
+        let cutoff = stale_merge_claim_cutoff();
+        if !release_stale_merge_claim_postgres(tx, pull_id, &claim_id, &cutoff).await? {
+            return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+        }
     }
     Ok(())
 }
@@ -2833,8 +2958,11 @@ pub(crate) async fn lock_pull_merge_gate_mysql(
     .await
     .map_err(|e| format!("lock pull merge gate failed: {e}"))?
     .flatten();
-    if claim.is_some() {
-        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    if let Some(claim_id) = claim {
+        let cutoff = stale_merge_claim_cutoff();
+        if !release_stale_merge_claim_mysql(tx, pull_id, &claim_id, &cutoff).await? {
+            return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+        }
     }
     Ok(())
 }
@@ -2869,8 +2997,11 @@ pub(crate) async fn lock_pull_merge_gate_sqlite(
     .await
     .map_err(|e| format!("read pull merge gate failed: {e}"))?
     .flatten();
-    if claim.is_some() {
-        return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+    if let Some(claim_id) = claim {
+        let cutoff = stale_merge_claim_cutoff();
+        if !release_stale_merge_claim_sqlite(tx, pull_id, &claim_id, &cutoff).await? {
+            return Err(crate::PULL_MERGE_IN_PROGRESS.into());
+        }
     }
     Ok(())
 }
@@ -2881,8 +3012,8 @@ pub(crate) async fn lock_head_merge_gate_postgres(
     head_sha: &str,
 ) -> Result<(), String> {
     lock_repo_merge_gate_postgres(tx, repo_id).await?;
-    let claims = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT merge_claim_id FROM pull_requests \
+    let claims = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT id, merge_claim_id FROM pull_requests \
          WHERE repo_id = $1 AND state = 'open' AND head_sha = $2 FOR UPDATE",
     )
     .bind(repo_id)
@@ -2890,7 +3021,17 @@ pub(crate) async fn lock_head_merge_gate_postgres(
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
-    if claims.iter().any(Option::is_some) {
+    let cutoff = stale_merge_claim_cutoff();
+    let mut blocked = false;
+    for (pull_id, claim_id) in claims {
+        match claim_id {
+            Some(claim_id)
+                if release_stale_merge_claim_postgres(tx, &pull_id, &claim_id, &cutoff).await? => {}
+            Some(_) => blocked = true,
+            None => {}
+        }
+    }
+    if blocked {
         return Err(crate::PULL_MERGE_IN_PROGRESS.into());
     }
     Ok(())
@@ -2902,8 +3043,8 @@ pub(crate) async fn lock_head_merge_gate_mysql(
     head_sha: &str,
 ) -> Result<(), String> {
     lock_repo_merge_gate_mysql(tx, repo_id).await?;
-    let claims = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT merge_claim_id FROM pull_requests \
+    let claims = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT id, merge_claim_id FROM pull_requests \
          WHERE repo_id = ? AND state = 'open' AND head_sha = ? FOR UPDATE",
     )
     .bind(repo_id)
@@ -2911,7 +3052,17 @@ pub(crate) async fn lock_head_merge_gate_mysql(
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
-    if claims.iter().any(Option::is_some) {
+    let cutoff = stale_merge_claim_cutoff();
+    let mut blocked = false;
+    for (pull_id, claim_id) in claims {
+        match claim_id {
+            Some(claim_id)
+                if release_stale_merge_claim_mysql(tx, &pull_id, &claim_id, &cutoff).await? => {}
+            Some(_) => blocked = true,
+            None => {}
+        }
+    }
+    if blocked {
         return Err(crate::PULL_MERGE_IN_PROGRESS.into());
     }
     Ok(())
@@ -2932,8 +3083,8 @@ pub(crate) async fn lock_head_merge_gate_sqlite(
     .execute(&mut **tx)
     .await
     .map_err(|e| format!("lock pull merge gates failed: {e}"))?;
-    let claims = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT merge_claim_id FROM pull_requests \
+    let claims = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT id, merge_claim_id FROM pull_requests \
          WHERE repo_id = ?1 AND state = 'open' AND head_sha = ?2",
     )
     .bind(repo_id)
@@ -2941,7 +3092,17 @@ pub(crate) async fn lock_head_merge_gate_sqlite(
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| format!("read pull merge gates failed: {e}"))?;
-    if claims.iter().any(Option::is_some) {
+    let cutoff = stale_merge_claim_cutoff();
+    let mut blocked = false;
+    for (pull_id, claim_id) in claims {
+        match claim_id {
+            Some(claim_id)
+                if release_stale_merge_claim_sqlite(tx, &pull_id, &claim_id, &cutoff).await? => {}
+            Some(_) => blocked = true,
+            None => {}
+        }
+    }
+    if blocked {
         return Err(crate::PULL_MERGE_IN_PROGRESS.into());
     }
     Ok(())

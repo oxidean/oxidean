@@ -1862,25 +1862,17 @@ impl Database {
         pulls::update_base_sha_if_ref(self.require_pool()?, id, expected_base_ref, base_sha).await
     }
 
+    /// `base = None` preserves the stored base — a title/body/draft-only
+    /// edit must not overwrite a base changed after the caller's snapshot.
     pub async fn update_pull_fields(
         &self,
         id: &str,
         title: &str,
         body: &str,
         draft: Option<bool>,
-        base_ref: &str,
-        base_sha: &str,
+        base: Option<(&str, &str)>,
     ) -> Result<bool, String> {
-        pulls::update_fields(
-            self.require_pool()?,
-            id,
-            title,
-            body,
-            draft,
-            base_ref,
-            base_sha,
-        )
-        .await
+        pulls::update_fields(self.require_pool()?, id, title, body, draft, base).await
     }
 
     pub async fn mark_pull_merged(

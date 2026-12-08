@@ -7,15 +7,86 @@ use oxidean_api_core::protection::effective_for_branch;
 use oxidean_api_core::pull::acl;
 use oxidean_api_core::pull::merge_ops::evaluate_merge_gate;
 use oxidean_api_core::pull::{db_err, load_pull_in_repo, to_public};
+use oxidean_api_core::repo::AccessibleRepo;
 use oxidean_api_core::rpc::RpcCtx;
 use oxidean_core::{
     AppError, MergeMethod, MergePullRequest, MergePullResponse, PullCommitSummary,
     PullCommitsResponse, PullDiffFile, PullFilesResponse, PullRefRequest, RepoGetRequest,
     RepoMergeSettings, UpdateRepoMergeSettingsRequest,
 };
+use oxidean_db::pull_merge_publications::PullMergePublicationRow;
+use oxidean_db::PullRow;
 
 /// Well-known empty-tree object — the diff base for root-commit scopes.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Rebuild the commit message `pending_publication` stores for this
+/// request — used to tell whether a pending publication is the same merge
+/// operation.
+fn expected_commit_message(row: &PullRow, req: &MergePullRequest) -> String {
+    let title = req
+        .commit_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(row.title.as_str());
+    match req
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(body) => format!("{title}\n\n{body}"),
+        None => title.to_string(),
+    }
+}
+
+/// True when the pending publication is the same merge this request asks
+/// for — same head/base, method, commit message, and branch deletion, and
+/// claimed manually (an auto-merge publication belongs to its enabler).
+fn pending_publication_matches(
+    publication: &PullMergePublicationRow,
+    row: &PullRow,
+    req: &MergePullRequest,
+) -> bool {
+    !publication.auto_merge
+        && publication.pull_id == row.id
+        && publication.head_sha == row.head_sha
+        && publication.base_ref == row.base_ref
+        && publication.merge_method == req.method.as_str()
+        && publication.delete_branch == req.delete_branch.unwrap_or(false)
+        && publication.commit_message == expected_commit_message(row, req)
+}
+
+/// True only when the saved merge SHA is provably not yet on the base —
+/// i.e. recovery would have to publish it. Lookup failures return `false`
+/// so recovery keeps its existing error handling.
+async fn saved_merge_unpublished(
+    ctx: &RpcCtx,
+    accessible: &AccessibleRepo,
+    publication: &PullMergePublicationRow,
+) -> bool {
+    let Some(merge_sha) = publication.merge_sha.as_deref() else {
+        return false;
+    };
+    let Ok(bare) = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    ) else {
+        return false;
+    };
+    let Ok(Some(base_tip)) = ctx.git.branch_tip(&bare, &publication.base_ref).await else {
+        return false;
+    };
+    if merge_sha == publication.base_sha {
+        return base_tip != publication.base_sha;
+    }
+    match ctx.git.is_ancestor(&bare, merge_sha, &base_tip).await {
+        Ok(ancestor) => !ancestor,
+        Err(_) => false,
+    }
+}
 
 /// `pull.files` — Read+ unified diff base...head (PR-02).
 pub async fn files(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullFilesResponse, AppError> {
@@ -269,6 +340,26 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
     let accessible = acl::resolve_for_write(ctx, &req.owner, &req.name).await?;
     let row = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     let recovery_scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
+    // A pending publication prepared by an earlier request must not be
+    // published and reported as this request's success when the method,
+    // message, or branch deletion differ. Finalizing a commit that already
+    // landed on the base stays automatic.
+    if let Some(publication) = ctx
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .map_err(db_err)?
+    {
+        if publication.merge_sha.is_some()
+            && !pending_publication_matches(&publication, &row, &req)
+            && saved_merge_unpublished(ctx, &accessible, &publication).await
+        {
+            return Err(AppError::new(
+                "pull.merge_in_progress",
+                "a different merge is already prepared for this pull request; retry the original merge request or wait for it to resolve",
+            ));
+        }
+    }
     if let Some(sha) = oxidean_api_core::pull::merge_exec::recover_pending_publication(
         &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
         &recovery_scope,
@@ -386,16 +477,31 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
             )
         });
     }
-    if !ctx
+    let touched = ctx
         .db
         .touch_pull_merge_publication(&row.id, &claim_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Err(AppError::new(
-            "pull.merge_in_progress",
-            "merge claim was lost",
-        ));
+        .await;
+    match touched {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(AppError::new(
+                "pull.merge_in_progress",
+                "merge claim was lost",
+            ));
+        }
+        Err(error) => {
+            // The claim committed but never prepared — release it so the
+            // pull does not stay claimed until the stale window, then let
+            // the queued merge retry. Mirrors the auto-merge caller.
+            oxidean_api_core::auto_merge::release_claim_and_retry_queue(
+                &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+                &recovery_scope,
+                &row,
+                &claim_id,
+            )
+            .await;
+            return Err(db_err(error));
+        }
     }
     // Recheck settings and the full gate under the claim. From this point,
     // pull state edits and close/disarm lose to this merge publication.
@@ -444,16 +550,29 @@ pub async fn merge(ctx: &RpcCtx, input: serde_json::Value) -> Result<MergePullRe
         }
     };
 
-    if !ctx
+    let touched = ctx
         .db
         .touch_pull_merge_publication(&row.id, &claim_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Err(AppError::new(
-            "pull.merge_in_progress",
-            "merge claim was lost",
-        ));
+        .await;
+    match touched {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(AppError::new(
+                "pull.merge_in_progress",
+                "merge claim was lost",
+            ));
+        }
+        Err(error) => {
+            // Same unprepared-claim release as the first heartbeat above.
+            oxidean_api_core::auto_merge::release_claim_and_retry_queue(
+                &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+                &recovery_scope,
+                &row,
+                &claim_id,
+            )
+            .await;
+            return Err(db_err(error));
+        }
     }
     // Shared executor (COL-07): the auto-merge fire path runs the same
     // post-gate merge + fan-out with the enabling user as actor.

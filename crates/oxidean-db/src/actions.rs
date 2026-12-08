@@ -3231,6 +3231,98 @@ pub async fn count_runs_for_repo(
     }
 }
 
+/// Commit-status sha for an Actions run — mirrors
+/// `oxidean_api_core::actions::statuses::status_head_sha`: `pull_request`
+/// runs report their classic status on the PR's source head (taken from the
+/// event payload) while `head_sha` holds the test-merge commit the check
+/// runs are projected onto.
+fn rerun_status_head_sha(run: &ActionRunRow) -> String {
+    if run.event == "pull_request" {
+        if let Some(head_sha) = run
+            .event_payload_json
+            .as_deref()
+            .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .and_then(|payload| {
+                payload
+                    .pointer("/pull_request/head/sha")
+                    .and_then(|sha| sha.as_str())
+                    .map(str::to_owned)
+            })
+        {
+            return head_sha;
+        }
+    }
+    run.head_sha.clone()
+}
+
+/// Map an internal job status onto the classic commit-status vocabulary —
+/// mirrors `oxidean_api_core::actions::statuses::job_status_to_commit_state`.
+fn job_status_to_commit_state(status: &str) -> &'static str {
+    match status {
+        "queued" | "in_progress" | "waiting" => "pending",
+        "success" => "success",
+        // Skipped/neutral jobs pass checks on GitHub.
+        "skipped" | "neutral" => "success",
+        "failure" => "failure",
+        "cancelled" => "error",
+        _ => "pending",
+    }
+}
+
+/// Rewrite one job's published commit status to `state`. A no-op when the
+/// job never published a status — the next publisher upsert recreates it.
+async fn reset_commit_status_for_attempt(
+    pool: &DbPool,
+    repository_id: &str,
+    sha: &str,
+    context: &str,
+    state: &str,
+) -> Result<(), String> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE commit_statuses SET state = ?1, \
+                 updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                 WHERE repo_id = ?2 AND sha = ?3 AND context = ?4",
+            )
+            .bind(state)
+            .bind(repository_id)
+            .bind(sha)
+            .bind(context)
+            .execute(p)
+            .await
+            .map_err(|e| format!("reset commit status for rerun failed: {e}"))?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE commit_statuses SET state = $1, updated_at = now() \
+                 WHERE repo_id = $2 AND sha = $3 AND context = $4",
+            )
+            .bind(state)
+            .bind(repository_id)
+            .bind(sha)
+            .bind(context)
+            .execute(p)
+            .await
+            .map_err(|e| format!("reset commit status for rerun failed: {e}"))?;
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(
+                "UPDATE commit_statuses SET state = ?, updated_at = CURRENT_TIMESTAMP \
+                 WHERE repo_id = ? AND sha = ? AND context = ?",
+            )
+            .bind(state)
+            .bind(repository_id)
+            .bind(sha)
+            .bind(context)
+            .execute(p)
+            .await
+            .map_err(|e| format!("reset commit status for rerun failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Requeue a run for re-run: reset the run to queued and requeue its jobs so a
 /// runner can claim them again. `job_id` requeues a single job (GitHub
 /// "Re-run this job"); `failed_only` limits the reset to failed/cancelled
@@ -3437,6 +3529,35 @@ pub async fn requeue_run(
                     .execute(p)
                     .await
                     .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    // A rerun invalidates the previous attempt's published commit statuses.
+    // `pull_request` runs keep their check runs on the test merge while the
+    // classic status lands on the source head, so the merge gate cannot see
+    // the new attempt through the attempt-aware check-run projection —
+    // without this reset an armed pull could merge on the stale terminal
+    // status. Jobs that stayed `skipped` keep their green status.
+    if let Some(run) = find_run_by_id(pool, run_id).await? {
+        let status_sha = rerun_status_head_sha(&run);
+        if !status_sha.is_empty() && !status_sha.chars().all(|c| c == '0') {
+            let reset: std::collections::HashSet<&str> =
+                affected.iter().map(String::as_str).collect();
+            for job in list_jobs_for_run(pool, run_id)
+                .await?
+                .iter()
+                .filter(|job| reset.contains(job.id.as_str()))
+            {
+                let state = job_status_to_commit_state(&job.status);
+                let context = format!("{} / {}", run.workflow_name, job.job_key);
+                reset_commit_status_for_attempt(
+                    pool,
+                    &run.repository_id,
+                    &status_sha,
+                    &context,
+                    state,
+                )
+                .await?;
             }
         }
     }

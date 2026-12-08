@@ -4961,6 +4961,13 @@ fn uuid_like() -> String {
     format!("{n:x}")
 }
 
+/// Prepared-merge journal ref: `refs/oxidean/merge-prepared/{claim_id}`.
+///
+/// The `refs/oxidean/` tree is forge-reserved: upload-pack hides it from
+/// advertisement (`uploadpack.hideRefs`) and receive-side guards deny
+/// external writes — the publication journal depends on this ref surviving
+/// until recovery. Internal preparation/publication/cleanup all use local
+/// fetch + `update-ref`, which bypass those guards.
 fn merge_prepared_ref(claim_id: &str) -> Result<String, GitError> {
     if claim_id.len() != 36
         || !claim_id
