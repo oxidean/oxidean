@@ -115,7 +115,8 @@ services:
       # Outbound mail: Resend wins over SMTP; neither set → log sink.
       OXIDEAN_RESEND_API_KEY: ${OXIDEAN_RESEND_API_KEY:-}
       OXIDEAN_SMTP_URL: ${OXIDEAN_SMTP_URL:-}
-      OXIDEAN_MAIL_FROM: ${OXIDEAN_MAIL_FROM:-}
+      OXIDEAN_MAIL_FROM: ${OXIDEAN_MAIL_FROM:-Oxidean <noreply@localhost>}
+      OXIDEAN_NOTIFY_EMAIL_ENABLED: ${OXIDEAN_NOTIFY_EMAIL_ENABLED:-}
       # SSO (optional) — generic OIDC and WorkOS AuthKit.
       OXIDEAN_OIDC_ISSUER: ${OXIDEAN_OIDC_ISSUER:-}
       OXIDEAN_OIDC_CLIENT_ID: ${OXIDEAN_OIDC_CLIENT_ID:-}
