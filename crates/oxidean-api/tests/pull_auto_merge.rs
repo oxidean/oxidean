@@ -2837,3 +2837,91 @@ async fn publication_rechecks_full_gate_under_lock() {
         .unwrap();
     assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), merge_sha);
 }
+
+/// Executor-level coverage for gate drift: `execute` surfaces the blocked
+/// publication as `pull.merge_failed`, releases the claim so the pull is
+/// not wedged, and leaves the base untouched.
+#[tokio::test]
+async fn execute_reports_gate_drift_and_releases_claim() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "execdrift@ex.com", "execdrift", "core").await;
+    open_pr(&t, &cookie, "execdrift", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let row =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let bare = t.bare("execdrift", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "execdrift".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id.clone(),
+        description: String::new(),
+    };
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "execdrift",
+    };
+    // Drift lands after any caller preflight: an admin-required review.
+    let rule = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.branchProtection.create","input":{"owner":"execdrift","name":"core","pattern":"main","require_reviews":true,"required_approving_review_count":1,"enforce_admins":true}}"#,
+    )
+    .await;
+    assert_eq!(rule["ok"], true, "{rule}");
+
+    let err = oxidean_api::pull::merge_exec::execute(
+        &deps,
+        &scope,
+        &row,
+        oxidean_api::pull::merge_exec::MergeOptions {
+            method: oxidean_core::MergeMethod::Squash,
+            expected_base_sha: None,
+            expected_auto_merge_method: None,
+            expected_auto_merge_set_by: None,
+            merge_claim: None,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+        },
+        &actor,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "pull.merge_failed");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+    let after = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
+    assert_eq!(after.state, "open");
+    assert!(
+        t.db.find_pull_merge_publication(&row.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a definitively rejected publication releases its claim"
+    );
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &row.id,
+            &row.head_sha,
+            &row.base_ref,
+            None,
+            None,
+            "post-drift"
+        )
+        .await
+        .unwrap());
+}
