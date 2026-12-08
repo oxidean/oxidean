@@ -433,11 +433,6 @@ where
 
 // --- refs/pull/* push gate (API-06) ------------------------------------------
 
-/// Upper bound on bytes buffered while scanning the receive-pack command
-/// prefix. Larger pushes (thousands of ref updates) fall back to pass-through;
-/// the installed `hooks/update` remains the backstop where wired (D-PKG-01).
-const PULL_REF_SCAN_MAX: usize = 512 * 1024;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PullRefScan {
     /// Still consuming the pkt-line command section.
@@ -548,8 +543,13 @@ impl<R> PullRefGate<R> {
                 return;
             }
         }
-        if self.scan.len() > PULL_REF_SCAN_MAX {
-            self.state = PullRefScan::Open;
+        // Compact consumed pkt-lines so `scan` only ever retains an
+        // incomplete trailing pkt. The command list itself is unbounded —
+        // scanning must continue past any size or a reserved-ref command
+        // appended after a large benign prefix would bypass the gate.
+        if self.cursor > 0 {
+            self.scan.drain(..self.cursor);
+            self.cursor = 0;
         }
     }
 }
@@ -815,6 +815,30 @@ mod tests {
         gate.read_to_end(&mut out).await.unwrap();
         assert_eq!(gate.forbidden_ref(), None);
         assert_eq!(out, expect, "benign stream must pass through unchanged");
+    }
+
+    #[tokio::test]
+    async fn pull_ref_gate_scans_past_large_command_sections() {
+        use tokio::io::AsyncReadExt;
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        // A reserved-ref command after a >512KiB benign prefix must still be
+        // denied — the scan is incremental, not capped.
+        let mut cmds: Vec<String> = (0..8000)
+            .map(|i| format!("{sha_a} {sha_b} refs/heads/topic-{i:05}"))
+            .collect();
+        cmds.push(format!("{sha_a} {sha_b} refs/pull/1/head"));
+        let cmd_refs: Vec<&str> = cmds.iter().map(String::as_str).collect();
+        let stream = cmd_stream(&cmd_refs, b"PACKDATA");
+        assert!(stream.len() > 512 * 1024);
+        let mut gate = PullRefGate::new(std::io::Cursor::new(stream));
+        let mut out = Vec::new();
+        gate.read_to_end(&mut out).await.unwrap();
+        assert_eq!(gate.forbidden_ref(), Some("refs/pull/1/head"));
+        assert!(
+            !String::from_utf8_lossy(&out).contains("refs/pull/1/head"),
+            "denied ref must not be forwarded"
+        );
     }
 
     #[tokio::test]
