@@ -611,6 +611,59 @@ pub async fn list_check_suites(
     }
 }
 
+pub async fn summarize_check_suites(
+    pool: &DbPool,
+    repository_id: &str,
+    head_sha: &str,
+) -> Result<(i64, i64, i64), String> {
+    let (total, incomplete, unsuccessful): (i64, i64, i64) = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2 AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2 AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2 AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2 AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::MySql(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ?),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ? AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ? AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    };
+    Ok((total, incomplete, unsuccessful))
+}
+
 /// Rewrite a suite's status/conclusion; `updated_at` bumps on every write.
 pub async fn update_check_suite_state(
     pool: &DbPool,

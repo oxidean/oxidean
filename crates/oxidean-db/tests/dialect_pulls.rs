@@ -1068,7 +1068,18 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         .claim_merge_queue_group(&group.id, &competitor)
         .await
         .expect("competing claim rejected"));
-    for (pull, expected) in pulls.iter().zip(&winner) {
+    let recovery = requests("group-owner-c")
+        .into_iter()
+        .map(|mut claim| {
+            claim.publication_confirmed = true;
+            claim
+        })
+        .collect::<Vec<_>>();
+    assert!(db
+        .claim_merge_queue_group(&group.id, &recovery)
+        .await
+        .expect("published group claim can be recovered"));
+    for (pull, expected) in pulls.iter().zip(&recovery) {
         let actual: Option<String> =
             sqlx::query_scalar("SELECT merge_claim_id FROM pull_requests WHERE id = ?1")
                 .bind(&pull.id)
@@ -1076,6 +1087,12 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
                 .await
                 .expect("read claim");
         assert_eq!(actual.as_deref(), Some(expected.claim_id.as_str()));
+    }
+    for (pull, previous) in pulls.iter().zip(&winner) {
+        assert!(!db
+            .release_pull_merge_claim(&pull.id, &previous.claim_id)
+            .await
+            .expect("old publisher no longer owns recovered claim"));
     }
 
     let blocked_dequeue = db
@@ -1094,7 +1111,7 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
     let finalizations = entries
         .iter()
         .zip(&pulls)
-        .zip(&winner)
+        .zip(&recovery)
         .map(|((entry, pull), claim)| QueueMergeFinalization {
             entry_id: entry.id.clone(),
             pull_id: pull.id.clone(),
@@ -1105,6 +1122,14 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
             publication_confirmed: claim.publication_confirmed,
         })
         .collect::<Vec<_>>();
+    let mut stale_finalizations = finalizations.clone();
+    for (finalization, previous) in stale_finalizations.iter_mut().zip(&winner) {
+        finalization.claim_id = previous.claim_id.clone();
+    }
+    assert!(!db
+        .finalize_merge_queue_group(&group.id, &stale_finalizations, "2026-12-08T00:00:00Z")
+        .await
+        .expect("recovered claim rejects old publisher finalization"));
     let mut invalid_finalizations = finalizations.clone();
     invalid_finalizations[1].claim_id = "not-the-owner".into();
     assert!(!db

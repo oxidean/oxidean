@@ -664,6 +664,7 @@ pub async fn land_group(
     let mut members = Vec::with_capacity(entries.len());
     let mut claim_requests = Vec::with_capacity(entries.len());
     let mut finalizations = Vec::with_capacity(entries.len());
+    let landing_claim_id = uuid::Uuid::new_v4().to_string();
     for entry in &entries {
         let Some(pull) = load_pull_for_entry(&deps.db, entry).await else {
             return destroy_group(deps, scope, group, true).await;
@@ -689,7 +690,7 @@ pub async fn land_group(
                 return Ok(());
             }
         }
-        let claim_id = group.id.clone();
+        let claim_id = landing_claim_id.clone();
         let merge_sha = if entry.chain_sha.is_empty() {
             group.head_sha.clone()
         } else {
@@ -992,22 +993,24 @@ pub async fn after_suite_completed(
     let Some(scope) = repo_coords(&deps.db, suite_repo_id).await else {
         return;
     };
-    let suites = deps
+    let (total, incomplete, unsuccessful) = match deps
         .db
-        .list_check_suites(suite_repo_id, Some(suite_head_sha), 50)
+        .summarize_check_suites(suite_repo_id, suite_head_sha)
         .await
-        .unwrap_or_default();
+    {
+        Ok(summary) => summary,
+        Err(error) => {
+            tracing::warn!(error = %error, head_sha = suite_head_sha, "merge queue suite summary failed");
+            return;
+        }
+    };
     // A failing suite decides immediately; otherwise the group waits for
     // every suite on the head to report in.
     let failed_now = suite_conclusion != "success" && suite_conclusion != "skipped";
-    if !failed_now && suites.iter().any(|s| s.status != "completed") {
+    if !failed_now && incomplete > 0 {
         return;
     }
-    let success = !failed_now
-        && !suites.is_empty()
-        && suites
-            .iter()
-            .all(|s| matches!(s.conclusion.as_deref(), Some("success") | Some("skipped")));
+    let success = !failed_now && total > 0 && incomplete == 0 && unsuccessful == 0;
     let result = if success {
         land_group(deps, &scope, &group).await
     } else {
@@ -1022,9 +1025,8 @@ pub async fn after_suite_completed(
     }
 }
 
-/// Post-receive seam: a push that moved a queued train's base branch
-/// invalidates the `checking` group on it — destroy + re-form (entries
-/// stay queued; GitHub restarts verification on the new tip).
+/// Post-receive seam: recover a published group when the base contains its
+/// head; otherwise invalidate and re-form on the new tip.
 pub async fn after_base_pushed(deps: &MqDeps, repo_id: &str, base_ref: &str) {
     let landed = async {
         let Some(group) = deps
@@ -1038,7 +1040,24 @@ pub async fn after_base_pushed(deps: &MqDeps, repo_id: &str, base_ref: &str) {
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        destroy_group(deps, &scope, &group, true).await
+        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        let ref_name = format!("refs/heads/{base_ref}");
+        let base_tip = deps
+            .git
+            .rev_parse(&bare, &ref_name)
+            .await
+            .map_err(|error| invalid(&format!("read queue base after push: {error}")))?;
+        let publication_recovered = base_tip == group.head_sha
+            || deps
+                .git
+                .is_ancestor(&bare, &group.head_sha, &base_tip)
+                .await
+                .map_err(|error| invalid(&format!("check recovered queue publication: {error}")))?;
+        if publication_recovered {
+            land_group(deps, &scope, &group).await
+        } else {
+            destroy_group(deps, &scope, &group, true).await
+        }
     }
     .await;
     if let Err(e) = landed {

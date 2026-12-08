@@ -23,7 +23,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use oxidean_api::email::{EmailSender, LogSink};
-use oxidean_api::merge_queue::{after_suite_completed, MqDeps};
+use oxidean_api::merge_queue::{after_base_pushed, after_suite_completed, MqDeps};
 use oxidean_api::{build_cors, router_with_state, AppState};
 use oxidean_db::Database;
 use oxidean_git::{CliGitBackend, FileChange, GitBackend};
@@ -246,6 +246,44 @@ async fn suite(
     })
     .await
     .expect("insert check suite");
+}
+
+#[tokio::test]
+async fn merge_queue_waits_for_check_suites_past_listing_limit() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q-suite-cap@ex.com", "q-suite-cap", "suite-cap").await;
+    let number = open_pr(&t, &cookie, "q-suite-cap", "suite-cap").await;
+    require_queue(&t, &cookie, "q-suite-cap", "suite-cap").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q-suite-cap","name":"suite-cap","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_head = enqueued["data"]["group"]["head_sha"].as_str().unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "suite-cap")
+            .await
+            .unwrap()
+            .unwrap();
+
+    suite(&t.db, &repo.id, group_head, "in_progress", None).await;
+    for _ in 0..50 {
+        suite(&t.db, &repo.id, group_head, "completed", Some("success")).await;
+    }
+    after_suite_completed(&t.deps(), &repo.id, group_head, "success").await;
+
+    assert_eq!(
+        t.db.find_checking_merge_group(&repo.id, "main")
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha,
+        group_head
+    );
 }
 
 /// Protection → enqueue → group forms → success lands the train.
@@ -632,12 +670,13 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
             .await
             .unwrap()
             .unwrap();
+    let landing_claim_id = format!("landing-{group_id}");
     let claim = oxidean_db::QueueMergeClaim {
         entry_id: entry.id.clone(),
         pull_id: pull.id.clone(),
         expected_head_sha: entry.tested_head_sha.clone(),
         base_ref: entry.base_ref.clone(),
-        claim_id: group_id.clone(),
+        claim_id: landing_claim_id.clone(),
         publication_confirmed: false,
     };
     assert!(t
@@ -669,42 +708,7 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         .await
         .expect("advance base after publication");
     let later_base = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
-    assert!(t
-        .db
-        .release_pull_merge_claim(&pull.id, &group_id)
-        .await
-        .unwrap());
-    t.git
-        .commit_files(
-            &bare,
-            "feature",
-            "feature",
-            "advance pull head after publication",
-            &[FileChange::Upsert {
-                path: "later-pull.txt".into(),
-                content: b"later pull\n".to_vec(),
-            }],
-            "T",
-            "t@t",
-            None,
-            "admin",
-        )
-        .await
-        .expect("advance pull head after publication");
-    let later_pull_head = t.git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
-    t.db.update_pull_head_sha(&pull.id, &later_pull_head)
-        .await
-        .unwrap();
-    assert_eq!(
-        t.db.find_pull_by_repo_number(&repo.id, number)
-            .await
-            .unwrap()
-            .unwrap()
-            .head_sha,
-        later_pull_head
-    );
-    suite(&t.db, &repo.id, &group_head, "completed", Some("success")).await;
-    after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
+    after_base_pushed(&t.deps(), &repo.id, "main").await;
 
     let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
     assert_eq!(group.state, "merged");
@@ -718,7 +722,7 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
             .unwrap()
             .unwrap();
     assert_eq!(merged_pull.state, "merged");
-    assert_eq!(merged_pull.head_sha, later_pull_head);
+    assert_eq!(merged_pull.head_sha, pull.head_sha);
     assert_eq!(
         merged_pull.merge_commit_sha.as_deref(),
         Some(entry.chain_sha.as_str())
@@ -744,10 +748,6 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
         .as_str()
         .unwrap()
         .to_string();
-    let group_head = enqueued["data"]["group"]["head_sha"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let repo =
         t.db.find_repository_by_owner_name(&uid, "recovery")
             .await
@@ -763,12 +763,13 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
             .await
             .unwrap()
             .unwrap();
+    let landing_claim_id = format!("landing-{group_id}");
     let claim = oxidean_db::QueueMergeClaim {
         entry_id: entry.id.clone(),
         pull_id: pull.id.clone(),
         expected_head_sha: entry.tested_head_sha.clone(),
         base_ref: entry.base_ref.clone(),
-        claim_id: group_id.clone(),
+        claim_id: landing_claim_id.clone(),
         publication_confirmed: false,
     };
     assert!(t
@@ -798,8 +799,34 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
         .rev_parse(&t.bare("q3e", "recovery"), "refs/heads/main")
         .await
         .unwrap();
-    suite(&t.db, &repo.id, &group_head, "completed", Some("success")).await;
-    after_suite_completed(&t.deps(), &repo.id, &group_head, "success").await;
+    after_base_pushed(&t.deps(), &repo.id, "main").await;
+    assert_eq!(
+        t.db.find_merge_group(&group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "checking",
+        "a base-push observer cannot release another lander's claim"
+    );
+    assert!(!t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &entry.tested_head_sha,
+            &entry.base_ref,
+            None,
+            None,
+            "claim-probe",
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .release_pull_merge_claim(&pull.id, &landing_claim_id)
+        .await
+        .unwrap());
+    after_base_pushed(&t.deps(), &repo.id, "main").await;
 
     assert_eq!(
         t.db.find_merge_group(&group_id)

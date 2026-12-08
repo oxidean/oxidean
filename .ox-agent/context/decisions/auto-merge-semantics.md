@@ -57,14 +57,15 @@ re-evaluates armed pulls, and head movement **disarms** them.
   Unclaimed legacy finalization is also restricted to open pulls. Losing
   attempts skip attribution and fan-out.
 - Merge-queue landers acquire every member claim in one database transaction
-  while locking the still-checking group. Each group uses its UUID as the
-  claim ID for every member pull. A retry can reuse that group token. Git
-  publication remains a compare-and-swap. If the base already equals the
-  group's head, a retry skips publication and resumes the single transaction
-  that marks every pull and entry merged and changes the group to `merged`.
-  A failed finalization leaves all claims and queue rows intact for that retry.
-  Group destruction is conditional on `checking` and refuses to run while any
-  member has an active merge claim; terminal groups cannot be overwritten.
+  while locking the still-checking group. Each landing attempt uses a fresh
+  claim token shared by every member pull, so a concurrent callback cannot
+  reuse an in-flight claim. Git publication remains a compare-and-swap. If the
+  base already contains the group's head, a retry can transfer the member
+  claims to its new token and resume the transaction that marks every pull and
+  entry merged and changes the group to `merged`. Failed finalization leaves
+  claims and queue rows intact. A later base-push event retries finalization
+  when the group head is already in the base. Group destruction is conditional
+  on `checking` and refuses to run while member claims exist.
 
 ## Stale queue-claim recovery
 
@@ -98,7 +99,13 @@ placeholders:
 {"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>"}}
 ```
 
-Then clear only the claim matching that group's UUID, scoped to its entries.
+If the base already contains the group's head, do not clear claims: a
+completed-success suite event or a later base-push event re-enters landing and
+recovers finalization. Otherwise, stop every API instance before clearing stale
+claims. Confirm all group members show the same `merge_claim_id` in the query
+above, and use that exact value below. If the member claims differ, stop and
+investigate instead of clearing them.
+
 For any SQL dialect, the operation is:
 
 ```sql
@@ -107,7 +114,7 @@ SET merge_claim_id = NULL
 WHERE id IN (
   SELECT pull_id FROM merge_queue_entries WHERE group_id = '<GROUP_ID>'
 )
-AND merge_claim_id = '<GROUP_ID>';
+AND merge_claim_id = '<CLAIM_ID>';
 ```
 
 Do not clear claims for other groups or run this while any API instance is

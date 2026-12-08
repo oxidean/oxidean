@@ -5582,6 +5582,14 @@ impl Database {
         checks::list_check_suites(self.require_pool()?, repository_id, head_sha, limit).await
     }
 
+    pub async fn summarize_check_suites(
+        &self,
+        repository_id: &str,
+        head_sha: &str,
+    ) -> Result<(i64, i64, i64), String> {
+        checks::summarize_check_suites(self.require_pool()?, repository_id, head_sha).await
+    }
+
     pub async fn update_check_suite_state(
         &self,
         id: &str,
