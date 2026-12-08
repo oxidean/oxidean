@@ -648,10 +648,11 @@ pub async fn land_group(
             .await
             .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?
     };
+    let landing_claim_id = format!("landing-{}", group.id);
     if base_tip != group.base_sha && !already_published {
         for entry in &entries {
             deps.db
-                .release_pull_merge_claim(&entry.pull_id, &group.id)
+                .release_pull_merge_claim(&entry.pull_id, &landing_claim_id)
                 .await
                 .map_err(db_err)?;
         }
@@ -664,7 +665,6 @@ pub async fn land_group(
     let mut members = Vec::with_capacity(entries.len());
     let mut claim_requests = Vec::with_capacity(entries.len());
     let mut finalizations = Vec::with_capacity(entries.len());
-    let landing_claim_id = uuid::Uuid::new_v4().to_string();
     for entry in &entries {
         let Some(pull) = load_pull_for_entry(&deps.db, entry).await else {
             return destroy_group(deps, scope, group, true).await;
@@ -758,6 +758,11 @@ pub async fn land_group(
                         ))
                     })?;
             if !published_group {
+                if published == group.base_sha {
+                    return Err(invalid(
+                        "queue publication did not land; retained claims for retry",
+                    ));
+                }
                 for claim in &claim_requests {
                     deps.db
                         .release_pull_merge_claim(&claim.pull_id, &claim.claim_id)
