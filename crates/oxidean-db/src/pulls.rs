@@ -573,6 +573,66 @@ fn pull_like_pattern(q: &str) -> String {
     format!("%{q}%")
 }
 
+pub async fn list_open_by_head_repo_ref(
+    pool: &DbPool,
+    head_repo_id: &str,
+    head_ref: &str,
+) -> Result<Vec<PullRow>, String> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {PULL_COLS} FROM pull_requests
+                 WHERE head_repo_id = ?1 AND head_ref = ?2 AND state = 'open'
+                 ORDER BY updated_at DESC, id DESC"
+            )))
+            .bind(head_repo_id)
+            .bind(head_ref)
+            .fetch_all(p)
+            .await
+            .map_err(|e| format!("list open pulls by head branch failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(map_pull!(row));
+            }
+            Ok(out)
+        }
+        DbPool::Postgres(p) => {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {PULL_COLS_PG} FROM pull_requests
+                 WHERE head_repo_id = $1 AND head_ref = $2 AND state = 'open'
+                 ORDER BY updated_at DESC, id DESC"
+            )))
+            .bind(head_repo_id)
+            .bind(head_ref)
+            .fetch_all(p)
+            .await
+            .map_err(|e| format!("list open pulls by head branch failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(map_pull!(row));
+            }
+            Ok(out)
+        }
+        DbPool::MySql(p) => {
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {PULL_COLS_MYSQL} FROM pull_requests
+                 WHERE head_repo_id = ? AND BINARY head_ref = BINARY ? AND state = 'open'
+                 ORDER BY updated_at DESC, id DESC"
+            )))
+            .bind(head_repo_id)
+            .bind(head_ref)
+            .fetch_all(p)
+            .await
+            .map_err(|e| format!("list open pulls by head branch failed: {e}"))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(map_pull!(row));
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Open-PR count for repo chrome badges (cheap COUNT, no filters).
 pub async fn count_open_pulls_for_repo(pool: &DbPool, repo_id: &str) -> Result<i64, String> {
     match pool {

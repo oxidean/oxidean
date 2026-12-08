@@ -21,7 +21,7 @@ use oxidean_api_core::pull::{
 
 /// Head repo row + owner slug + caller's effective capability on it.
 /// `pull.head_unavailable` when the head repo (or its owner) is gone.
-async fn resolve_head(
+pub(crate) async fn resolve_head(
     ctx: &RpcCtx,
     base: &AccessibleRepo,
     row: &PullRow,
@@ -49,6 +49,27 @@ async fn resolve_head(
         .await
         .map_err(db_err)?;
     Ok((head, owner.slug().to_string(), cap))
+}
+
+pub(crate) async fn require_head_repo_token_scope(
+    ctx: &RpcCtx,
+    head_repo: &RepositoryRow,
+) -> Result<(), AppError> {
+    let Some(pat) = ctx.pat.as_ref() else {
+        return Ok(());
+    };
+    if pat.kind == oxidean_core::PatKind::Classic {
+        return Ok(());
+    }
+    let owner = owner_ref_for_repo(&ctx.db, head_repo)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(not_found)?;
+    if oxidean_api_core::pat::bearer::pat_covers_repo(&ctx.db, pat, head_repo, &owner).await? {
+        Ok(())
+    } else {
+        Err(not_found())
+    }
 }
 
 /// Live tips `(base_sha, head_sha)`. For cross-repo PRs the base objects are
@@ -164,6 +185,7 @@ pub async fn update_branch(
         ));
     }
     let (head_repo, head_slug, head_cap) = resolve_head(ctx, &accessible, &row).await?;
+    require_head_repo_token_scope(ctx, &head_repo).await?;
     // Maintainer-update parity: Write on the base repo or on the head repo.
     if !meets(accessible.capability, Capability::Write) && !meets(head_cap, Capability::Write) {
         return Err(not_found());

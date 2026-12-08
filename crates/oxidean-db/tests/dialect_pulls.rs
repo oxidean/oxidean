@@ -2088,3 +2088,71 @@ async fn pull_merge_publication_journal_is_recoverable() {
         .expect("find stale publication")
         .is_none());
 }
+
+#[tokio::test]
+async fn list_open_pulls_for_head_repo_ref_returns_all_matches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("pulls_head_ref.db").display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    let author = db
+        .create_user(
+            "u-head-ref",
+            "head-ref@example.com",
+            "headref",
+            Some("hash"),
+            "Head Ref",
+            "",
+            None,
+            Role::User,
+        )
+        .await
+        .expect("create author");
+    let base = db
+        .insert_repository(
+            "r-head-base",
+            &author.id,
+            "user",
+            "head-base",
+            "public",
+            "",
+            "main",
+        )
+        .await
+        .expect("create base repo");
+    let head = db
+        .insert_repository(
+            "r-head-fork",
+            &author.id,
+            "user",
+            "head-fork",
+            "public",
+            "",
+            "main",
+        )
+        .await
+        .expect("create head repo");
+    for number in 1..=501 {
+        db.insert_pull(
+            &format!("p-head-{number}"),
+            &base.id,
+            number,
+            "title",
+            "",
+            &author.id,
+            "main",
+            "base-sha",
+            &head.id,
+            "feature",
+            "head-sha",
+            false,
+        )
+        .await
+        .expect("insert pull");
+    }
+    let pulls = db
+        .list_open_pulls_for_head_repo_ref(&head.id, "feature")
+        .await
+        .expect("list open pulls");
+    assert_eq!(pulls.len(), 501);
+}

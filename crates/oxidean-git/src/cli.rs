@@ -506,6 +506,13 @@ async fn run_git_stdout_env_bounded(
 /// a non-FF rejection is a tip race → `Conflict(conflict_msg)` (fixed text —
 /// subprocess stderr never reaches the caller); a `hooks/update` decline is
 /// a protection denial → `Denied`; anything else stays opaque `Process`.
+fn expected_tip_lease(branch: &str, expected_tip: Option<&str>) -> String {
+    format!(
+        "--force-with-lease=refs/heads/{branch}:{}",
+        expected_tip.unwrap_or_default()
+    )
+}
+
 fn classify_push_error(err: GitError, conflict_msg: &'static str) -> GitError {
     match err {
         GitError::Process(msg) => {
@@ -985,6 +992,7 @@ fn parse_ls_tree_line(line: &str) -> Option<TreeEntry> {
     let mode = parts.next()?.to_string();
     let kind = TreeEntryKind::parse(parts.next()?)?;
     let oid = parts.next()?.to_string();
+    let size = parts.next().and_then(|value| value.parse().ok());
     if name.is_empty() || name.contains('\0') {
         return None;
     }
@@ -993,6 +1001,7 @@ fn parse_ls_tree_line(line: &str) -> Option<TreeEntry> {
         kind,
         oid,
         name: name.to_string(),
+        size,
     })
 }
 
@@ -1904,6 +1913,34 @@ impl GitBackend for CliGitBackend {
         signing_key_path: Option<&Path>,
         actor_capability: &str,
     ) -> Result<FilesCommit, GitError> {
+        self.commit_files_with_expected_base(
+            bare_path,
+            branch,
+            base,
+            message,
+            changes,
+            author_name,
+            author_email,
+            signing_key_path,
+            actor_capability,
+            None,
+        )
+        .await
+    }
+
+    async fn commit_files_with_expected_base(
+        &self,
+        bare_path: &Path,
+        branch: &str,
+        base: &str,
+        message: &str,
+        changes: &[FileChange],
+        author_name: &str,
+        author_email: &str,
+        signing_key_path: Option<&Path>,
+        actor_capability: &str,
+        expected_base_sha: Option<&str>,
+    ) -> Result<FilesCommit, GitError> {
         let branch = validate_treeish(branch)?;
         let base = validate_treeish(base)?;
         if changes.is_empty() {
@@ -2001,6 +2038,11 @@ impl GitBackend for CliGitBackend {
         } else {
             None
         };
+        if expected_base_sha.is_some_and(|expected| base_sha.as_deref() != Some(expected)) {
+            return Err(GitError::Conflict(
+                "branch tip moved while preparing changes — retry the operation".into(),
+            ));
+        }
 
         // Scratch index file — real repo index is never touched.
         let index = work.join("oxidean-index");
@@ -2140,7 +2182,16 @@ impl GitBackend for CliGitBackend {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let refspec = format!("{sha}:refs/heads/{branch}");
-        match run_git_with_env(&["-C", work_str, "push", bare_str, &refspec], &hook_pairs)
+        let expected_branch_tip = if branch == base {
+            base_sha.as_deref()
+        } else {
+            None
+        };
+        let expected_tip_lease = expected_tip_lease(branch, expected_branch_tip);
+        let mut push_args = vec!["-C", work_str, "push"];
+        push_args.push(&expected_tip_lease);
+        push_args.extend([bare_str, &refspec]);
+        match run_git_with_env(&push_args, &hook_pairs)
             .await
             .map_err(|e| {
                 classify_push_error(e, "branch tip moved while committing — retry the change")
@@ -2165,7 +2216,12 @@ impl GitBackend for CliGitBackend {
         let repo_str = repo.to_str().ok_or_else(|| {
             GitError::InvalidArg(format!("non-utf8 repo path: {}", repo.display()))
         })?;
-        match run_git_stdout(&["-C", repo_str, "ls-tree", "-z", treeish, "--", &path]).await {
+        let pathspec = format!(":(literal){path}");
+        match run_git_stdout(&[
+            "-C", repo_str, "ls-tree", "-l", "-z", treeish, "--", &pathspec,
+        ])
+        .await
+        {
             Ok(bytes) => {
                 for chunk in bytes.split(|b| *b == 0) {
                     if chunk.is_empty() {
@@ -5246,6 +5302,18 @@ mod tests {
         assert!(!looks_like_missing_ssh("Permission denied (publickey)."));
     }
 
+    #[test]
+    fn expected_tip_lease_guards_existing_and_absent_heads() {
+        assert_eq!(
+            expected_tip_lease("feature", Some("abc123")),
+            "--force-with-lease=refs/heads/feature:abc123"
+        );
+        assert_eq!(
+            expected_tip_lease("feature", None),
+            "--force-with-lease=refs/heads/feature:"
+        );
+    }
+
     #[tokio::test]
     async fn ls_tree_returns_dirs_files_and_gitlink_modes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8173,6 +8241,50 @@ mod tests {
             .await
             .expect_err("missing delete must fail");
         assert!(matches!(err, GitError::NotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn commit_files_rejects_a_moved_expected_base() {
+        let (_d, bare) = seeded_bare().await;
+        let git = CliGitBackend::new();
+        let expected = git.rev_parse(&bare, "main").await.unwrap();
+        git.commit_files(
+            &bare,
+            "main",
+            "main",
+            "concurrent update",
+            &[FileChange::Upsert {
+                path: "README.md".into(),
+                content: b"concurrent\n".to_vec(),
+            }],
+            "Writer",
+            "writer@example.com",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+
+        let err = git
+            .commit_files_with_expected_base(
+                &bare,
+                "main",
+                "main",
+                "stale suggestion",
+                &[FileChange::Upsert {
+                    path: "README.md".into(),
+                    content: b"stale\n".to_vec(),
+                }],
+                "Writer",
+                "writer@example.com",
+                None,
+                "admin",
+                Some(&expected),
+            )
+            .await
+            .expect_err("stale base must not overwrite the current tip");
+        assert!(matches!(err, GitError::Conflict(_)), "{err:?}");
+        assert_eq!(show_file(&bare, "README.md").await, "concurrent\n");
     }
 
     #[tokio::test]

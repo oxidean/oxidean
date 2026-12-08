@@ -1051,9 +1051,14 @@ export function PullDetailV2(props: PullDetailV2Props) @{
           <PullV2Changes
             owner={props.owner}
             repoName={props.repoName}
+            headOwner={props.pull.head_owner}
+            headRepoName={props.pull.head_name}
             number={props.number}
             canInteract={props.canInteract}
             canWrite={props.canWrite}
+            canApplySuggestions={
+              pullState === "open" && (props.canWrite || (branchQ.data?.can_update ?? false))
+            }
             isAuthor={props.isAuthor}
             currentUserId={props.currentUserId}
             changesSha={props.changesSha}

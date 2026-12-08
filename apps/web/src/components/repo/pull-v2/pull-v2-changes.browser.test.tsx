@@ -143,6 +143,68 @@ async function mount(props: Record<string, unknown> = {}) {
 }
 
 describe("pull-v2 changes browser DOM races", () => {
+  it("shows one batch control for the first suggestion in each comment", async () => {
+    const tracker = trackDomErrors();
+    try {
+      const comment = {
+        id: "c-suggestion",
+        pull_id: "p1",
+        author_id: "u1",
+        author_username: "ada",
+        body: "```suggestion\nfirst\n```\n```suggestion\nsecond\n```",
+        commit_sha: "abc123",
+        path: "src/main.rs",
+        side: "RIGHT",
+        line: 2,
+        pending: false,
+        resolved: false,
+        outdated: false,
+        created_at: "2026-03-04T10:00:00Z",
+        updated_at: "2026-03-04T10:00:00Z",
+      };
+      await mountWithQueryClient(PullV2DiffFile, {
+        owner: "acme",
+        repoName: "core",
+        file: FILES.files[0],
+        view: "unified",
+        wrap: false,
+        compact: false,
+        expanded: true,
+        viewed: false,
+        marksEnabled: true,
+        canInteract: true,
+        canWrite: true,
+        canApplySuggestions: true,
+        headSha: "abc123",
+        minimizeComments: false,
+        pending: [],
+        submitted: [comment],
+        draft: null,
+        draftBody: "",
+        draftBusy: false,
+        draftError: null,
+        viewFileHref: "/acme/core/blob/main/src/main.rs",
+        suggestionBatch: [],
+        onToggleExpand: vi.fn(),
+        onToggleViewed: vi.fn(),
+        onDraftBody: vi.fn(),
+        onStartDraft: vi.fn(),
+        onSubmitDraft: vi.fn(),
+        onCancelDraft: vi.fn(),
+        onDiscardPending: vi.fn(),
+        onApplySuggestion: vi.fn().mockResolvedValue(true),
+        onToggleBatch: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelectorAll('[data-testid="pull-v2-suggestion"]')).toHaveLength(2);
+      expect(document.querySelectorAll('[data-testid="pull-v2-suggestion-batch"]')).toHaveLength(1);
+      tracker.expectNoDomRaces();
+      expectNoOctaneOverlayInDocument();
+    } finally {
+      tracker.dispose();
+    }
+  });
+
   it("sidebar toggle + filter typing re-render without insertBefore races", async () => {
     const tracker = trackDomErrors();
     try {
