@@ -57,15 +57,16 @@ re-evaluates armed pulls, and head movement **disarms** them.
   Unclaimed legacy finalization is also restricted to open pulls. Losing
   attempts skip attribution and fan-out.
 - Merge-queue landers acquire every member claim in one database transaction
-  while locking the still-checking group. Each landing attempt uses a fresh
-  claim token shared by every member pull, so a concurrent callback cannot
-  reuse an in-flight claim. Git publication remains a compare-and-swap. If the
-  base already contains the group's head, a retry can transfer the member
-  claims to its new token and resume the transaction that marks every pull and
-  entry merged and changes the group to `merged`. Failed finalization leaves
-  claims and queue rows intact. A later base-push event retries finalization
-  when the group head is already in the base. Group destruction is conditional
-  on `checking` and refuses to run while member claims exist.
+  while locking the still-checking group. The group's UUID is the stable claim
+  token shared by every member pull across retries; it fits MySQL's 36-character
+  claim column and lets recovery identify the same immutable group. A confirmed
+  publication never overrides a different pull claim. Git publication remains
+  a compare-and-swap. If the base already contains the group's head, a retry
+  resumes the transaction that marks every pull and entry merged and changes
+  the group to `merged`. Failed finalization leaves claims and queue rows intact.
+  A later base-push event retries finalization when the group head is already in
+  the base. Group destruction is conditional on `checking` and refuses to run
+  while member claims exist.
 
 ## Stale queue-claim recovery
 

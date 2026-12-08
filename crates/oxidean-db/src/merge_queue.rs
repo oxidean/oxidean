@@ -1300,7 +1300,7 @@ pub async fn claim_merge_queue_group(
             for claim in claims {
                 let changed = sqlx::query(
                     "UPDATE pull_requests SET merge_claim_id = $1 WHERE id = $2 \
-                     AND (merge_claim_id IS NULL OR merge_claim_id = $1 OR $5) \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = $1) \
                      AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $3 \
                        AND e.pull_id = pull_requests.id AND e.group_id = $4 AND e.state = 'queued') \
                      AND ($5 OR (state = 'open' AND draft = false AND head_sha = $6 AND base_ref = $7))",
@@ -1362,7 +1362,7 @@ pub async fn claim_merge_queue_group(
             for claim in claims {
                 let changed = sqlx::query(
                     "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
-                     AND (merge_claim_id IS NULL OR merge_claim_id = ? OR ?) \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
                      AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
                        AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
                      AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
@@ -1370,7 +1370,6 @@ pub async fn claim_merge_queue_group(
                 .bind(&claim.claim_id)
                 .bind(&claim.pull_id)
                 .bind(&claim.claim_id)
-                .bind(claim.publication_confirmed)
                 .bind(&claim.entry_id)
                 .bind(group_id)
                 .bind(claim.publication_confirmed)
@@ -1432,7 +1431,7 @@ pub async fn claim_merge_queue_group(
             for claim in claims {
                 let changed = sqlx::query(
                     "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
-                     AND (merge_claim_id IS NULL OR merge_claim_id = ? OR ?) \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
                      AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
                        AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
                      AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
@@ -1440,7 +1439,6 @@ pub async fn claim_merge_queue_group(
                 .bind(&claim.claim_id)
                 .bind(&claim.pull_id)
                 .bind(&claim.claim_id)
-                .bind(claim.publication_confirmed)
                 .bind(&claim.entry_id)
                 .bind(group_id)
                 .bind(claim.publication_confirmed)

@@ -118,16 +118,22 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let signup = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"password1"}}}}"#
+            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password": "test-password-123"}}}}"#
         )))
         .await
         .unwrap();
-    assert_eq!(signup.status(), StatusCode::OK);
-    let _ = signup.into_body().collect().await;
+    let signup_status = signup.status();
+    let signup_body = signup.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        signup_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&signup_body)
+    );
     let login = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"password1","remember_me":false}}}}"#
+            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password": "test-password-123","remember_me":false}}}}"#
         )))
         .await
         .unwrap();
@@ -283,6 +289,143 @@ async fn merge_queue_waits_for_check_suites_past_listing_limit() {
             .unwrap()
             .head_sha,
         group_head
+    );
+}
+
+#[tokio::test]
+async fn stale_base_push_callback_does_not_land_an_untested_group() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q-base-rewind@ex.com", "q-base-rewind", "base-rewind").await;
+    let number = open_pr(&t, &cookie, "q-base-rewind", "base-rewind").await;
+    require_queue(&t, &cookie, "q-base-rewind", "base-rewind").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q-base-rewind","name":"base-rewind","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"].as_str().unwrap();
+    let group_head = enqueued["data"]["group"]["head_sha"].as_str().unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "base-rewind")
+            .await
+            .unwrap()
+            .unwrap();
+    let group = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    let bare = t.bare("q-base-rewind", "base-rewind");
+    t.git
+        .commit_files(
+            &bare,
+            "main",
+            "main",
+            "temporary base movement",
+            &[FileChange::Upsert {
+                path: "temporary.txt".into(),
+                content: b"temporary\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    t.git
+        .update_ref(&bare, "refs/heads/main", &group.base_sha)
+        .await
+        .unwrap();
+
+    after_base_pushed(&t.deps(), &repo.id, "main").await;
+
+    assert_eq!(
+        t.db.find_merge_group(group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "checking"
+    );
+    assert_eq!(
+        t.git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+        group.base_sha
+    );
+    suite(&t.db, &repo.id, group_head, "completed", Some("success")).await;
+    after_suite_completed(&t.deps(), &repo.id, group_head, "success").await;
+    assert_eq!(
+        t.db.find_merge_group(group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "merged"
+    );
+}
+
+#[tokio::test]
+async fn merge_queue_reforms_legacy_groups_without_dequeuing_entries() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "qlegacy@ex.com", "qlegacy", "legacy").await;
+    let number = open_pr(&t, &cookie, "qlegacy", "legacy").await;
+    require_queue(&t, &cookie, "qlegacy", "legacy").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"qlegacy","name":"legacy","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"].as_str().unwrap();
+    let group_head = enqueued["data"]["group"]["head_sha"].as_str().unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "legacy")
+            .await
+            .unwrap()
+            .unwrap();
+    let pull =
+        t.db.find_pull_by_repo_number(&repo.id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    let entry =
+        t.db.find_queued_entry_for_pull(&pull.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let group = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    assert!(t
+        .db
+        .set_entry_group_and_chain(&entry.id, Some(&group.id), None, &entry.chain_sha, "",)
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_entry_group_and_chain(&entry.id, None, Some(&group.id), &entry.chain_sha, "")
+        .await
+        .unwrap());
+    suite(&t.db, &repo.id, group_head, "completed", Some("success")).await;
+
+    after_suite_completed(&t.deps(), &repo.id, group_head, "success").await;
+
+    let updated_entry =
+        t.db.find_queued_entry_for_pull(&pull.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(updated_entry.state, "queued");
+    assert_eq!(updated_entry.tested_head_sha, pull.head_sha);
+    assert_ne!(updated_entry.group_id.as_deref(), Some(group_id));
+    assert_eq!(
+        t.db.find_merge_group(group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "destroyed"
     );
 }
 
@@ -701,7 +844,7 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
             .await
             .unwrap()
             .unwrap();
-    let landing_claim_id = format!("landing-{group_id}");
+    let landing_claim_id = group_id.clone();
     let claim = oxidean_db::QueueMergeClaim {
         entry_id: entry.id.clone(),
         pull_id: pull.id.clone(),
@@ -816,7 +959,7 @@ async fn merge_queue_releases_claims_and_reforms_after_unpublished_base_movement
             .await
             .unwrap()
             .unwrap();
-    let landing_claim_id = format!("landing-{group_id}");
+    let landing_claim_id = group_id.clone();
     let claim = oxidean_db::QueueMergeClaim {
         entry_id: entry.id.clone(),
         pull_id: pull.id.clone(),

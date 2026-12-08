@@ -1068,7 +1068,7 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         .claim_merge_queue_group(&group.id, &competitor)
         .await
         .expect("competing claim rejected"));
-    let recovery = requests("group-owner-c")
+    let recovery = requests("group-owner-a")
         .into_iter()
         .map(|mut claim| {
             claim.publication_confirmed = true;
@@ -1089,11 +1089,60 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
         assert_eq!(actual.as_deref(), Some(expected.claim_id.as_str()));
     }
     for (pull, previous) in pulls.iter().zip(&winner) {
-        assert!(!db
+        assert!(db
             .release_pull_merge_claim(&pull.id, &previous.claim_id)
             .await
-            .expect("old publisher no longer owns recovered claim"));
+            .expect("release recovered claim"));
     }
+    assert!(db
+        .claim_pull_merge(
+            &pulls[1].id,
+            &pulls[1].head_sha,
+            "main",
+            None,
+            None,
+            "other-owner",
+        )
+        .await
+        .expect("claim competing pull"));
+    let foreign_recovery = requests("group-owner-c")
+        .into_iter()
+        .map(|mut claim| {
+            claim.publication_confirmed = true;
+            claim
+        })
+        .collect::<Vec<_>>();
+    assert!(!db
+        .claim_merge_queue_group(&group.id, &foreign_recovery)
+        .await
+        .expect("foreign publication claim must remain protected"));
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = ?1",
+        )
+        .bind(&pulls[0].id)
+        .fetch_one(&raw)
+        .await
+        .expect("read unclaimed first pull"),
+        None
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT merge_claim_id FROM pull_requests WHERE id = ?1",
+        )
+        .bind(&pulls[1].id)
+        .fetch_one(&raw)
+        .await
+        .expect("read foreign claim"),
+        Some("other-owner".to_string())
+    );
+    db.release_pull_merge_claim(&pulls[1].id, "other-owner")
+        .await
+        .expect("release competing pull");
+    assert!(db
+        .claim_merge_queue_group(&group.id, &winner)
+        .await
+        .expect("restore group claim"));
 
     let blocked_dequeue = db
         .set_merge_queue_entry_state(&entries[0].id, "dequeued", "removed")
@@ -1122,14 +1171,6 @@ async fn merge_queue_group_claim_is_all_or_none_and_terminal_state_is_conditiona
             publication_confirmed: claim.publication_confirmed,
         })
         .collect::<Vec<_>>();
-    let mut stale_finalizations = finalizations.clone();
-    for (finalization, previous) in stale_finalizations.iter_mut().zip(&winner) {
-        finalization.claim_id = previous.claim_id.clone();
-    }
-    assert!(!db
-        .finalize_merge_queue_group(&group.id, &stale_finalizations, "2026-12-08T00:00:00Z")
-        .await
-        .expect("recovered claim rejects old publisher finalization"));
     let mut invalid_finalizations = finalizations.clone();
     invalid_finalizations[1].claim_id = "not-the-owner".into();
     assert!(!db
@@ -1274,7 +1315,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .expect("insert review thread");
     let pending_comment = db
         .insert_pull_comment(
-            &format!("pending-comment-{nonce}"),
+            &format!("pc-{nonce}"),
             &pull.id,
             &user.id,
             "pending review comment",
@@ -1424,7 +1465,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
         .await
         .expect("claim pull"));
 
-    let review_id = format!("review-submit-{nonce}");
+    let review_id = format!("rs-{nonce}");
     assert_eq!(
         db.insert_pull_review_with_comments(
             &review_id,
@@ -1480,7 +1521,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     );
     assert_eq!(
         db.insert_pull_review(
-            &format!("new-review-{nonce}"),
+            &format!("nr-{nonce}"),
             &pull.id,
             &user.id,
             "changes_requested",
@@ -1493,7 +1534,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     );
     assert_eq!(
         db.insert_pull_comment(
-            &format!("late-comment-{nonce}"),
+            &format!("lc-{nonce}"),
             &pull.id,
             &user.id,
             "late review comment",
@@ -1539,7 +1580,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     );
     assert_eq!(
         db.upsert_commit_status(
-            &format!("new-status-{nonce}"),
+            &format!("ns-{nonce}"),
             &repo.id,
             &pull.head_sha,
             "ci/build",
@@ -1567,7 +1608,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
     );
     assert_eq!(
         db.insert_check_run(&oxidean_db::checks::NewCheckRun {
-            id: &format!("new-check-{nonce}"),
+            id: &format!("nc-{nonce}"),
             repository_id: &repo.id,
             check_suite_id: &suite.id,
             name: "late-check",
@@ -1606,7 +1647,7 @@ async fn merge_claim_blocks_review_and_check_gate_mutations() {
             .pending
     );
     assert!(db
-        .find_pull_comment_by_id(&format!("late-comment-{nonce}"))
+        .find_pull_comment_by_id(&format!("lc-{nonce}"))
         .await
         .expect("read late comment")
         .is_none());

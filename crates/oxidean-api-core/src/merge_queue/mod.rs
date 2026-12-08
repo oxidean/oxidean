@@ -618,6 +618,10 @@ async fn destroy_group_contents(
 /// ref by Git CAS, then atomically finalize all database rows. Stable claim IDs
 /// and recognizing an already-published base make a failed DB finalization
 /// safe to retry after process restart.
+fn landing_claim_id(group_id: &str) -> String {
+    group_id.to_owned()
+}
+
 pub async fn land_group(
     deps: &MqDeps,
     scope: &QueueScope,
@@ -648,7 +652,15 @@ pub async fn land_group(
             .await
             .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))?
     };
-    let landing_claim_id = format!("landing-{}", group.id);
+    if !already_published && entries.iter().any(|entry| entry.tested_head_sha.is_empty()) {
+        if destroy_group_contents(deps, scope, group, true).await? {
+            if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
+                tracing::warn!(error = %error.message, "merge queue re-form after missing tested head failed");
+            }
+        }
+        return Ok(());
+    }
+    let landing_claim_id = landing_claim_id(&group.id);
     if base_tip != group.base_sha && !already_published {
         if destroy_group_contents(deps, scope, group, true).await? {
             if let Err(error) = form_group(deps, scope, &group.base_ref, None).await {
@@ -925,12 +937,17 @@ pub async fn land_group(
         ref_name.clone(),
     )];
     let synchronize_updates = if already_published {
-        let live_tip = deps
-            .git
-            .rev_parse(&bare, &base_ref)
-            .await
-            .map_err(|error| invalid(&format!("resolve live queue base for recovery: {error}")))?;
-        vec![(group.base_sha.clone(), live_tip, ref_name)]
+        match deps.git.rev_parse(&bare, &base_ref).await {
+            Ok(live_tip) => vec![(group.base_sha.clone(), live_tip, ref_name)],
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    group_id = %group.id,
+                    "resolve live queue base for recovery failed; continuing with published updates"
+                );
+                updates.clone()
+            }
+        }
     } else {
         updates.clone()
     };
@@ -1070,6 +1087,15 @@ pub async fn after_base_pushed(deps: &MqDeps, repo_id: &str, base_ref: &str) {
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
+        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        let live_tip = deps
+            .git
+            .rev_parse(&bare, &format!("refs/heads/{base_ref}"))
+            .await
+            .map_err(|error| invalid(&format!("resolve queue base after push: {error}")))?;
+        if live_tip == group.base_sha && group.head_sha != live_tip {
+            return Ok(());
+        }
         land_group(deps, &scope, &group).await
     }
     .await;
@@ -1280,4 +1306,14 @@ async fn dequeue_observed_group_member(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::landing_claim_id;
+
+    #[test]
+    fn landing_claim_fits_mysql_claim_columns() {
+        assert_eq!(landing_claim_id(&"a".repeat(36)).len(), 36);
+    }
 }
