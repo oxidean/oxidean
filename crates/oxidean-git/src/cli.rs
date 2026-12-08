@@ -488,8 +488,11 @@ async fn run_git_stdout_env_bounded(
 /// a non-FF rejection is a tip race → `Conflict(conflict_msg)` (fixed text —
 /// subprocess stderr never reaches the caller); a `hooks/update` decline is
 /// a protection denial → `Denied`; anything else stays opaque `Process`.
-fn expected_tip_lease(branch: &str, expected_base_sha: Option<&str>) -> Option<String> {
-    expected_base_sha.map(|expected| format!("--force-with-lease=refs/heads/{branch}:{expected}"))
+fn expected_tip_lease(branch: &str, expected_tip: Option<&str>) -> String {
+    format!(
+        "--force-with-lease=refs/heads/{branch}:{}",
+        expected_tip.unwrap_or_default()
+    )
 }
 
 fn classify_push_error(err: GitError, conflict_msg: &'static str) -> GitError {
@@ -2161,11 +2164,14 @@ impl GitBackend for CliGitBackend {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let refspec = format!("{sha}:refs/heads/{branch}");
-        let expected_tip_lease = expected_tip_lease(branch, base_sha.as_deref());
+        let expected_branch_tip = if branch == base {
+            base_sha.as_deref()
+        } else {
+            None
+        };
+        let expected_tip_lease = expected_tip_lease(branch, expected_branch_tip);
         let mut push_args = vec!["-C", work_str, "push"];
-        if let Some(lease) = expected_tip_lease.as_deref() {
-            push_args.push(lease);
-        }
+        push_args.push(&expected_tip_lease);
         push_args.extend([bare_str, &refspec]);
         match run_git_with_env(&push_args, &hook_pairs)
             .await
@@ -4860,12 +4866,15 @@ mod tests {
     }
 
     #[test]
-    fn expected_tip_lease_is_only_set_for_an_existing_head() {
+    fn expected_tip_lease_guards_existing_and_absent_heads() {
         assert_eq!(
             expected_tip_lease("feature", Some("abc123")),
-            Some("--force-with-lease=refs/heads/feature:abc123".into())
+            "--force-with-lease=refs/heads/feature:abc123"
         );
-        assert_eq!(expected_tip_lease("feature", None), None);
+        assert_eq!(
+            expected_tip_lease("feature", None),
+            "--force-with-lease=refs/heads/feature:"
+        );
     }
 
     #[tokio::test]
