@@ -167,6 +167,69 @@ jobs:
     }
 }
 
+#[tokio::test]
+async fn stale_queued_status_does_not_downgrade_a_completed_job() {
+    let (db, _dir, uid, repo_id) = seed_db().await;
+    let doc = parse_workflow_yaml(
+        br#"
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+"#,
+    )
+    .unwrap();
+    let (_run_id, job_ids) = enqueue_run(
+        &db,
+        &repo_id,
+        ".github/workflows/ci.yml",
+        &doc,
+        "push",
+        "c0ffee0123456789",
+        "refs/heads/main",
+        Some(&uid),
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let job_id = &job_ids[0];
+    db.update_action_job_status(job_id, "success")
+        .await
+        .unwrap();
+    oxidean_api::actions::statuses::upsert_job_status(
+        &db,
+        job_id,
+        &repo_id,
+        "c0ffee0123456789",
+        "CI",
+        "build",
+        "queued",
+        "Waiting for a runner",
+        None,
+        Some(&uid),
+    )
+    .await
+    .unwrap();
+    let statuses = db
+        .list_commit_statuses(&repo_id, "c0ffee0123456789")
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|status| status.context == "CI / build")
+            .expect("check status")
+            .state,
+        "success"
+    );
+}
+
 /// Statuses are queryable via `repo.commitStatus.list` for Phase 13 (D-ACT-16).
 #[tokio::test]
 async fn commit_statuses_queryable_for_branch_protection() {
@@ -211,7 +274,7 @@ jobs:
     let signup = app
         .clone()
         .oneshot(rpc_req(
-            r#"{"procedure":"auth.signup","input":{"email":"cs2@example.com","username":"cs2","password":"password1"}}"#,
+            r#"{"procedure":"auth.signup","input":{"email":"cs2@example.com","username":"cs2","password": "password1"}}"#,
         ))
         .await
         .unwrap();
@@ -225,7 +288,7 @@ jobs:
     let login = app
         .clone()
         .oneshot(rpc_req(
-            r#"{"procedure":"auth.login","input":{"identifier":"cs2@example.com","password":"password1","remember_me":false}}"#,
+            r#"{"procedure":"auth.login","input":{"identifier":"cs2@example.com","password": "password1","remember_me":false}}"#,
         ))
         .await
         .unwrap();

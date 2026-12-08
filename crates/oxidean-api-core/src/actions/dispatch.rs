@@ -549,6 +549,7 @@ pub async fn enqueue_run(
         crate::webhook::dispatch::notify_workflow_run(db, &run_id, "requested", &env_name).await;
         if let Err(e) = crate::actions::statuses::upsert_job_status(
             db,
+            &job_id,
             repository_id,
             head_sha,
             &doc.name,
@@ -967,6 +968,7 @@ pub async fn fail_discovery_runs(
         crate::webhook::dispatch::notify_workflow_run(db, &run_id, "requested", &env_name).await;
         if let Err(e) = crate::actions::statuses::upsert_job_status(
             db,
+            &job_id,
             repository_id,
             head_sha,
             &fe.path,

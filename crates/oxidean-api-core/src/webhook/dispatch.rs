@@ -861,6 +861,19 @@ pub fn workflow_job_payload(
 /// Emit `workflow_job` for a job row by id (API-04 counterpart of
 /// `notify_workflow_run`). Best-effort: missing rows skip the fan-out.
 pub async fn notify_workflow_job(db: &Database, job_id: &str, action: &str) {
+    notify_workflow_job_inner(db, job_id, action, false).await;
+}
+
+pub async fn notify_workflow_job_nonblocking_projection(db: &Database, job_id: &str, action: &str) {
+    notify_workflow_job_inner(db, job_id, action, true).await;
+}
+
+async fn notify_workflow_job_inner(
+    db: &Database,
+    job_id: &str,
+    action: &str,
+    defer_projection: bool,
+) {
     let Some(job) = db.find_action_job_by_id(job_id).await.ok().flatten() else {
         return;
     };
@@ -890,10 +903,18 @@ pub async fn notify_workflow_job(db: &Database, job_id: &str, action: &str) {
         &env_name,
     )
     .await;
-    // Every workflow_job transition mirrors onto the Checks projection —
-    // GitHub shows one check run per job. Webhooks only: Actions' own
-    // checks never re-trigger `on: check_run/check_suite` workflows.
-    project_check_run_for_job(db, &job, &run, action).await;
+    if defer_projection {
+        let db = db.clone();
+        let action = action.to_owned();
+        tokio::spawn(async move {
+            project_check_run_for_job(&db, &job, &run, &action).await;
+        });
+    } else {
+        // Every workflow_job transition mirrors onto the Checks projection —
+        // GitHub shows one check run per job. Webhooks only: Actions' own
+        // checks never re-trigger `on: check_run/check_suite` workflows.
+        project_check_run_for_job(db, &job, &run, action).await;
+    }
 }
 
 /// Map an internal job conclusion onto GitHub's `check_run.conclusion`

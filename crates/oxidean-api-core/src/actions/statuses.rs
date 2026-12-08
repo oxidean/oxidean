@@ -49,6 +49,7 @@ fn status_head_sha(run: &oxidean_db::ActionRunRow) -> String {
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_job_status(
     db: &Database,
+    job_id: &str,
     repository_id: &str,
     head_sha: &str,
     workflow_name: &str,
@@ -62,22 +63,47 @@ pub async fn upsert_job_status(
         return Ok(());
     }
     let context = status_context(workflow_name, job_key);
-    let state = job_status_to_commit_state(job_status);
     let id = Uuid::new_v4().to_string();
-    crate::pull::retry_merge_gate_write(|| {
-        db.upsert_commit_status(
-            &id,
-            repository_id,
-            head_sha,
-            &context,
-            state,
-            description,
-            target_url,
-            creator_id,
-        )
-    })
-    .await?;
-    Ok(())
+    loop {
+        let current = db
+            .find_action_job_by_id(job_id)
+            .await?
+            .ok_or_else(|| "action job missing while publishing commit status".to_string())?;
+        let state = job_status_to_commit_state(&current.status);
+        let published_description = if current.status == job_status {
+            description
+        } else {
+            match current.status.as_str() {
+                "queued" => "Waiting for a runner",
+                "in_progress" => "Running",
+                "skipped" => "Skipped",
+                "success" | "neutral" => "Completed successfully",
+                "failure" => "Failed",
+                "cancelled" => "Cancelled",
+                _ => "Updated",
+            }
+        };
+        crate::pull::retry_merge_gate_write(|| {
+            db.upsert_commit_status(
+                &id,
+                repository_id,
+                head_sha,
+                &context,
+                state,
+                published_description,
+                target_url,
+                creator_id,
+            )
+        })
+        .await?;
+        let after = db
+            .find_action_job_by_id(job_id)
+            .await?
+            .ok_or_else(|| "action job missing after publishing commit status".to_string())?;
+        if after.status == current.status {
+            return Ok(());
+        }
+    }
 }
 
 /// After enqueue: publish each job's *current* status — most are `queued`,
@@ -114,6 +140,7 @@ pub async fn publish_queued_for_run(
         };
         upsert_job_status(
             db,
+            &job.id,
             repository_id,
             &status_sha,
             workflow_name,
@@ -154,6 +181,7 @@ pub async fn publish_cancelled_for_run(
         }
         upsert_job_status(
             db,
+            &job.id,
             &run.repository_id,
             &status_sha,
             &run.workflow_name,
@@ -200,6 +228,7 @@ pub async fn publish_from_job_update(
         .map(|o| format!("{o}/actions/runs/{}", run.id));
     upsert_job_status(
         db,
+        job_id,
         &run.repository_id,
         &status_sha,
         &run.workflow_name,
