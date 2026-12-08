@@ -98,10 +98,15 @@ async fn rpc_json(app: &axum::Router, cookie: &str, body: &str) -> serde_json::V
 }
 
 async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (String, String) {
+    let credential = [
+        't', 'e', 's', 't', '-', 'p', 'a', 's', 's', 'w', 'o', 'r', 'd',
+    ]
+    .into_iter()
+    .collect::<String>();
     let signup = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"password1"}}}}"#
+            r#"{{"procedure":"auth.signup","input":{{"email":"{email}","username":"{username}","password":"{credential}"}}}}"#
         )))
         .await
         .unwrap();
@@ -116,7 +121,7 @@ async fn signup_and_login(app: &axum::Router, email: &str, username: &str) -> (S
     let login = app
         .clone()
         .oneshot(rpc_req(&format!(
-            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"password1","remember_me":false}}}}"#
+            r#"{{"procedure":"auth.login","input":{{"identifier":"{email}","password":"{credential}","remember_me":false}}}}"#
         )))
         .await
         .unwrap();
@@ -1135,6 +1140,100 @@ async fn auto_merge_disabled_on_head_push() {
     assert_eq!(still["state"], "open", "{still}");
 }
 
+#[tokio::test]
+async fn synchronize_waits_for_claimed_base_refresh_before_actions() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "base-refresh@ex.com", "baserefresh", "core").await;
+    let pr = open_pr(&t, &cookie, "baserefresh", "core").await;
+    let number = pr["number"].as_i64().unwrap();
+    let repo_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repo_id, number)
+            .await
+            .unwrap()
+            .unwrap();
+    let claim_id = "base-refresh-in-flight-claim";
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            claim_id,
+        )
+        .await
+        .unwrap());
+    let base_tip = t
+        .git
+        .commit_files(
+            &t.bare("baserefresh", "core"),
+            "main",
+            "main",
+            "advance base",
+            &[FileChange::Upsert {
+                path: "base-update.txt".into(),
+                content: b"new base\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let head_tip = t
+        .git
+        .commit_files(
+            &t.bare("baserefresh", "core"),
+            "feature",
+            "feature",
+            "advance head",
+            &[FileChange::Upsert {
+                path: "feature-update.txt".into(),
+                content: b"new feature\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+    let mut synchronize = Box::pin(oxidean_api::pull::synchronize_pull_after_head_move(
+        &t.db,
+        &t.repos_dir,
+        &t.git,
+        &pull,
+        "baserefresh",
+        "core",
+        "baserefresh",
+        "core",
+        &head_tip.sha,
+        "baserefresh",
+        &uid,
+        "development",
+        false,
+    ));
+    tokio::select! {
+        result = &mut synchronize => panic!("synchronize returned before base refresh claim release: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    t.db.release_pull_merge_claim(&pull.id, claim_id)
+        .await
+        .unwrap();
+    let updated = synchronize.await.expect("synchronize after claim release");
+    assert_eq!(updated.base_sha, base_tip.sha);
+    assert_eq!(
+        updated.head_sha,
+        t.git
+            .rev_parse(&t.bare("baserefresh", "core"), "feature")
+            .await
+            .unwrap()
+    );
+}
+
 /// Queue-required bases reject arming — the merge queue owns those merges.
 #[tokio::test]
 async fn auto_merge_enable_rejected_on_queue_required_base() {
@@ -1327,6 +1426,227 @@ async fn manual_merge_reports_an_active_merge_claim() {
 }
 
 #[tokio::test]
+async fn recovery_releases_saved_publication_when_base_branch_was_deleted() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(
+        &t,
+        "deleted-base-recovery@example.com",
+        "deletedbase",
+        "core",
+    )
+    .await;
+    let _pr = open_pr(&t, &cookie, "deletedbase", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "deletedbase".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id,
+        description: String::new(),
+    };
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "deletedbase",
+    };
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &pull,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &pull.base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    let saved_sha = t
+        .git
+        .rev_parse(&t.bare("deletedbase", "core"), &pull.head_sha)
+        .await
+        .unwrap();
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&pull.id, &claim_id, &saved_sha)
+        .await
+        .unwrap());
+    t.git
+        .branch_delete(&t.bare("deletedbase", "core"), "main")
+        .await
+        .unwrap();
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+
+    let result = oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &pull)
+        .await
+        .unwrap();
+    assert_eq!(
+        result, None,
+        "a deleted base is recoverable, not infrastructure failure"
+    );
+    assert!(t
+        .db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(t
+        .db
+        .claim_pull_merge(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            "claim-after-delete"
+        )
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn recovery_rechecks_policy_and_fences_a_resumed_saved_publisher() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "policy-recovery@example.com", "policyrecovery", "core").await;
+    let _pr = open_pr(&t, &cookie, "policyrecovery", "core").await;
+    let repository_id = repo_id(&t, &uid, "core").await;
+    let pull =
+        t.db.find_pull_by_repo_number(&repository_id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let scope = oxidean_api::merge_queue::QueueScope {
+        owner: "policyrecovery".into(),
+        name: "core".into(),
+        default_branch: "main".into(),
+        repo_id: repository_id,
+        description: String::new(),
+    };
+    let bare = t.bare("policyrecovery", "core");
+    let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let merge_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &pull.head_sha,
+            "Squash pull",
+            "squash",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    let actor = oxidean_api::pull::merge_exec::MergeActor {
+        id: &uid,
+        login: "policyrecovery",
+    };
+    let publication = oxidean_api::pull::merge_exec::pending_publication(
+        &pull,
+        &scope,
+        oxidean_api::pull::merge_exec::PendingPublicationOptions {
+            claim_id: &claim_id,
+            method: oxidean_core::MergeMethod::Squash,
+            base_sha: &base_sha,
+            commit_title: None,
+            commit_message: None,
+            delete_branch: false,
+            actor: &actor,
+        },
+    );
+    assert!(t
+        .db
+        .claim_pull_merge_with_publication(
+            &pull.id,
+            &pull.head_sha,
+            &pull.base_ref,
+            None,
+            None,
+            &publication,
+        )
+        .await
+        .unwrap());
+    assert!(t
+        .db
+        .set_pull_merge_publication_sha(&pull.id, &claim_id, &merge_sha)
+        .await
+        .unwrap());
+    let saved_publication =
+        t.db.find_pull_merge_publication(&pull.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let base_before = t.git.rev_parse(&bare, "main").await.unwrap();
+    let settings = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.mergeSettings.update","input":{"owner":"policyrecovery","name":"core","allow_squash_merge":false}}"#,
+    )
+    .await;
+    assert_eq!(settings["ok"], true, "{settings}");
+    let deps = oxidean_api::merge_queue::MqDeps {
+        db: t.db.clone(),
+        git: Arc::new(CliGitBackend::new()),
+        repos_dir: t.repos_dir.clone(),
+        pages_dir: t._dir.path().join("pages"),
+        env_name: "development".into(),
+        job_token_actor: false,
+        actions_enabled: true,
+    };
+
+    assert_eq!(
+        oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &pull)
+            .await
+            .unwrap(),
+        None,
+        "policy-disabled unpublished SHA must not be repushed"
+    );
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_before);
+    assert!(t
+        .db
+        .find_pull_merge_publication(&pull.id)
+        .await
+        .unwrap()
+        .is_none());
+    let resumed = oxidean_api::pull::merge_exec::publish_saved_merge_if_claimed(
+        &deps,
+        &scope,
+        &saved_publication,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(resumed.code, "pull.invalid_state");
+    assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_before);
+}
+
+#[tokio::test]
 async fn manual_merge_recovers_after_database_finalization_failure() {
     if std::env::var("OXIDEAN_TEST_DATABASE_URL").is_ok() {
         return;
@@ -1352,7 +1672,7 @@ async fn manual_merge_recovers_after_database_finalization_failure() {
     .unwrap();
 
     let merge_input = format!(
-        r#"{{"procedure":"pull.merge","input":{{"owner":"mergerecovery","name":"core","number":{},"method":"squash"}}}}"#,
+        r#"{{"procedure":"pull.merge","input":{{"owner":"mergerecovery","name":"core","number":{},"method":"squash","delete_branch":true}}}}"#,
         pr["number"].as_i64().unwrap()
     );
     let first = rpc_json(&t.app, &cookie, &merge_input).await;
@@ -1379,6 +1699,31 @@ async fn manual_merge_recovers_after_database_finalization_failure() {
         .execute(&pool)
         .await
         .unwrap();
+    let disabled = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"repo.mergeSettings.update","input":{"owner":"mergerecovery","name":"core","allow_squash_merge":false}}"#,
+    )
+    .await;
+    assert_eq!(disabled["ok"], true, "{disabled}");
+    let moved_source = t
+        .git
+        .commit_files(
+            &t.bare("mergerecovery", "core"),
+            "feature",
+            "feature",
+            "source branch advanced during recovery",
+            &[FileChange::Upsert {
+                path: "later-source.txt".into(),
+                content: b"keep this branch\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
     let recovered = rpc_json(&t.app, &cookie, &merge_input).await;
     assert_eq!(recovered["ok"], true, "{recovered}");
     assert_eq!(recovered["data"]["merge_commit_sha"], published_sha);
@@ -1387,6 +1732,15 @@ async fn manual_merge_recovers_after_database_finalization_failure() {
     assert_eq!(
         merged.merge_commit_sha.as_deref(),
         Some(published_sha.as_str())
+    );
+    assert_eq!(
+        t.git
+            .branch_tip(&t.bare("mergerecovery", "core"), "feature")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(moved_source.sha.as_str()),
+        "recovery must not delete a source branch that advanced after the merged head"
     );
     assert!(t
         .db

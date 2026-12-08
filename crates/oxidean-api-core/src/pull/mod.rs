@@ -436,12 +436,40 @@ pub async fn synchronize_pull_after_head_move(
     if pull.head_sha == new_head_sha {
         return Ok(pull.clone());
     }
-    let base_sha = resolve_ref_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
-        .await
-        .unwrap_or_else(|| pull.base_sha.clone());
-    if base_sha != pull.base_sha {
-        db.update_pull_base_sha_if_ref(&pull.id, &pull.base_ref, &base_sha)
-            .await?;
+    let mut base_sha = pull.base_sha.clone();
+    let base_refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let observed_base_sha =
+            resolve_ref_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
+                .await
+                .unwrap_or_else(|| base_sha.clone());
+        if observed_base_sha == base_sha {
+            break;
+        }
+        if db
+            .update_pull_base_sha_if_ref(&pull.id, &pull.base_ref, &observed_base_sha)
+            .await?
+        {
+            base_sha = observed_base_sha;
+            break;
+        }
+        // A merge claim deliberately blocks base-refresh writes. Do not emit
+        // synchronize Actions against the stale base; wait for the claim to
+        // finish and re-read the ref before retrying.
+        let Some(current) = db.find_pull_by_id(&pull.id).await? else {
+            return Err("pull missing while refreshing base SHA".into());
+        };
+        if current.state != "open" || current.base_ref != pull.base_ref {
+            return Ok(current);
+        }
+        if current.base_sha == observed_base_sha {
+            base_sha = observed_base_sha;
+            break;
+        }
+        if tokio::time::Instant::now() >= base_refresh_deadline {
+            return Err("timed out waiting to refresh pull base SHA".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let auto_merge_disarmed =
         retry_merge_gate_write(|| db.update_pull_head_sha(&pull.id, new_head_sha)).await?;

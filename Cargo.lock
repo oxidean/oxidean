@@ -4241,6 +4241,7 @@ name = "oxidean-git"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

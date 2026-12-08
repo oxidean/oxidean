@@ -290,19 +290,22 @@ async fn execute_claimed(
     }
     let mut publication = publication;
     publication.merge_sha = Some(sha.clone());
-    if let Err(error) = deps
-        .git
-        .publish_prepared_merge_at_base(&path, &row.base_ref, &base_tip, &sha, claim_id)
-        .await
-    {
+    if let Err(error) = publish_saved_merge_if_claimed(deps, scope, &publication).await {
+        let error_message = error.message.clone();
         let actual_base = deps
             .git
-            .rev_parse(&path, &row.base_ref)
+            .branch_tip(&path, &row.base_ref)
             .await
             .map_err(|_| {
                 AppError::new(
                     "pull.merge_failed",
-                    format!("merge publication failed: {error}"),
+                    format!("merge publication failed: {error_message}"),
+                )
+            })?
+            .ok_or_else(|| {
+                AppError::new(
+                    "pull.merge_failed",
+                    format!("merge publication failed: {error_message}"),
                 )
             })?;
         let published = if sha == base_tip {
@@ -314,18 +317,80 @@ async fn execute_claimed(
                 .map_err(|_| {
                     AppError::new(
                         "pull.merge_failed",
-                        format!("merge publication failed: {error}"),
+                        format!("merge publication failed: {error_message}"),
                     )
                 })?
         };
         if !published {
             return Err(AppError::new(
                 "pull.merge_failed",
-                format!("merge publication failed: {error}"),
+                format!("merge publication failed: {error_message}"),
             ));
         }
     }
     finalize_publication(deps, scope, row, &publication).await
+}
+
+async fn publication_claim_matches(
+    deps: &MqDeps,
+    pull_id: &str,
+    claim_id: &str,
+    merge_sha: &str,
+) -> Result<bool, AppError> {
+    Ok(deps
+        .db
+        .find_pull_merge_publication(pull_id)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|publication| {
+            publication.claim_id == claim_id && publication.merge_sha.as_deref() == Some(merge_sha)
+        }))
+}
+
+/// Publish a saved merge SHA only while its durable claim is still current.
+/// This is public for the recovery regression seam: a worker resuming after
+/// recovery must take the same lock and observe that its claim was released.
+pub async fn publish_saved_merge_if_claimed(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    publication: &PullMergePublicationRow,
+) -> Result<(), AppError> {
+    let sha = publication
+        .merge_sha
+        .as_deref()
+        .ok_or_else(|| AppError::new("pull.merge_failed", "prepared merge SHA is missing"))?;
+    let path = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let _publication_lock = deps
+        .git
+        .lock_merge_publications(&path)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("merge publication fence failed: {error}"),
+            )
+        })?;
+    if !publication_claim_matches(deps, &publication.pull_id, &publication.claim_id, sha).await? {
+        return Err(AppError::new(
+            "pull.invalid_state",
+            "merge publication claim was released before Git publication",
+        ));
+    }
+    deps.git
+        .publish_prepared_merge_at_base(
+            &path,
+            &publication.base_ref,
+            &publication.base_sha,
+            sha,
+            &publication.claim_id,
+        )
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("merge publication failed: {error}"),
+            )
+        })
 }
 
 pub async fn recover_pending_publication(
@@ -333,7 +398,7 @@ pub async fn recover_pending_publication(
     scope: &QueueScope,
     row: &PullRow,
 ) -> Result<Option<String>, AppError> {
-    let Some(mut publication) = deps
+    let Some(publication) = deps
         .db
         .find_pull_merge_publication(&row.id)
         .await
@@ -372,6 +437,31 @@ pub async fn recover_pending_publication(
         }
         return Ok(None);
     };
+    let _publication_lock = deps
+        .git
+        .lock_merge_publications(&path)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("merge publication fence failed: {error}"),
+            )
+        })?;
+    // Re-read after taking the same lock used by the publisher. If a prior
+    // recovery released this claim while we waited, the old saved SHA is no
+    // longer authorized to touch the base ref.
+    let still_current = deps
+        .db
+        .find_pull_merge_publication(&row.id)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|current| {
+            current.claim_id == publication.claim_id
+                && current.merge_sha.as_deref() == Some(merge_sha.as_str())
+        });
+    if !still_current {
+        return Ok(None);
+    }
     let current = deps
         .db
         .find_pull_by_id(&row.id)
@@ -392,29 +482,42 @@ pub async fn recover_pending_publication(
         return Ok(Some(current.merge_commit_sha.unwrap_or(merge_sha)));
     }
 
-    let base_tip = deps
+    let Some(base_tip) = deps
         .git
-        .rev_parse(&path, &publication.base_ref)
+        .branch_tip(&path, &publication.base_ref)
         .await
         .map_err(|error| {
             AppError::new(
                 "pull.merge_failed",
                 format!("base branch lookup failed: {error}"),
             )
-        })?;
-    let already_published = if merge_sha == publication.base_sha {
-        base_tip == publication.base_sha
-    } else {
-        deps.git
-            .is_ancestor(&path, &merge_sha, &base_tip)
+        })?
+    else {
+        // A missing branch is a recoverable terminal condition, unlike an
+        // inability to inspect the repository: clear the abandoned claim so
+        // subsequent pull edits and merges are not blocked.
+        let _ = deps
+            .git
+            .discard_prepared_merge(&path, &publication.claim_id)
+            .await;
+        deps.db
+            .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
             .await
-            .map_err(|error| {
-                AppError::new(
-                    "pull.merge_failed",
-                    format!("publication check failed: {error}"),
-                )
-            })?
+            .map_err(db_err)?;
+        return Ok(None);
     };
+    let already_published = merge_sha == publication.base_sha && base_tip == publication.base_sha
+        || (merge_sha != publication.base_sha
+            && deps
+                .git
+                .is_ancestor(&path, &merge_sha, &base_tip)
+                .await
+                .map_err(|error| {
+                    AppError::new(
+                        "pull.merge_failed",
+                        format!("publication check failed: {error}"),
+                    )
+                })?);
     if !already_published {
         if base_tip != publication.base_sha {
             let _ = deps
@@ -425,6 +528,31 @@ pub async fn recover_pending_publication(
                 .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
                 .await
                 .map_err(db_err)?;
+            return Ok(None);
+        }
+        let settings = deps
+            .db
+            .get_repo_merge_settings(&publication.repository_id)
+            .await
+            .map_err(db_err)?;
+        let method = MergeMethod::parse(&publication.merge_method).map_err(|error| {
+            AppError::new(
+                "pull.merge_failed",
+                format!("invalid saved merge method: {error}"),
+            )
+        })?;
+        if !method_enabled(&settings, method) {
+            let _ = deps
+                .git
+                .discard_prepared_merge(&path, &publication.claim_id)
+                .await;
+            deps.db
+                .discard_pull_merge_publication_and_release(&row.id, &publication.claim_id)
+                .await
+                .map_err(db_err)?;
+            return Ok(None);
+        }
+        if !publication_claim_matches(deps, &row.id, &publication.claim_id, &merge_sha).await? {
             return Ok(None);
         }
         if let Err(error) = deps
@@ -438,38 +566,59 @@ pub async fn recover_pending_publication(
             )
             .await
         {
-            let actual_base = deps
+            match deps
                 .git
-                .rev_parse(&path, &publication.base_ref)
+                .branch_tip(&path, &publication.base_ref)
                 .await
-                .map_err(|_| {
+                .map_err(|lookup_error| {
                     AppError::new(
                         "pull.merge_failed",
-                        format!("merge publication recovery failed: {error}"),
+                        format!(
+                            "merge publication recovery failed ({error}); base lookup failed: {lookup_error}"
+                        ),
                     )
-                })?;
-            let published = if merge_sha == publication.base_sha {
-                actual_base == publication.base_sha
-            } else {
-                deps.git
-                    .is_ancestor(&path, &merge_sha, &actual_base)
-                    .await
-                    .map_err(|_| {
-                        AppError::new(
+                })? {
+                None => {
+                    let _ = deps
+                        .git
+                        .discard_prepared_merge(&path, &publication.claim_id)
+                        .await;
+                    deps.db
+                        .discard_pull_merge_publication_and_release(
+                            &row.id,
+                            &publication.claim_id,
+                        )
+                        .await
+                        .map_err(db_err)?;
+                    return Ok(None);
+                }
+                Some(actual_base) => {
+                    let published = if merge_sha == publication.base_sha {
+                        actual_base == publication.base_sha
+                    } else {
+                        deps.git
+                            .is_ancestor(&path, &merge_sha, &actual_base)
+                            .await
+                            .map_err(|lookup_error| {
+                                AppError::new(
+                                    "pull.merge_failed",
+                                    format!(
+                                        "merge publication recovery failed ({error}); ancestry check failed: {lookup_error}"
+                                    ),
+                                )
+                            })?
+                    };
+                    if !published {
+                        return Err(AppError::new(
                             "pull.merge_failed",
                             format!("merge publication recovery failed: {error}"),
-                        )
-                    })?
-            };
-            if !published {
-                return Err(AppError::new(
-                    "pull.merge_failed",
-                    format!("merge publication recovery failed: {error}"),
-                ));
+                        ));
+                    }
+                }
             }
         }
     }
-    publication.merge_sha = Some(merge_sha);
+    drop(_publication_lock);
     finalize_publication(deps, scope, row, &publication)
         .await
         .map(Some)
@@ -677,10 +826,27 @@ async fn finalize_publication(
         }
     }
 
-    if publication.delete_branch
-        && row.head_repo_id == row.repo_id
-        && deps.git.branch_delete(&path, &row.head_ref).await.is_ok()
-    {
+    let source_branch_deleted = if publication.delete_branch && row.head_repo_id == row.repo_id {
+        match deps
+            .git
+            .branch_delete_if_matches(&path, &row.head_ref, &publication.head_sha)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(
+                    pull = %row.id,
+                    head_ref = %row.head_ref,
+                    error = %error,
+                    "source branch was not deleted because it moved or could not be updated"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if source_branch_deleted {
         let payload = dispatch::ref_event_payload(
             "delete",
             &row.head_ref,

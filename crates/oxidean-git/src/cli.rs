@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::{fs::File, fs::OpenOptions};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -10,10 +11,10 @@ use crate::backend::{
     validate_remote_url, ArchiveFormat, BlameFile, BlameLine, ChangedPaths, CommitDetail,
     CommitSummary, CommitTimesResult, ContributorScan, ContributorStat, ContributorSummary,
     DiffFile, DiffResult, FileChange, FilesCommit, FlatTreeEntry, GitBackend, GitError, GitIdent,
-    GitRef, GrepHit, GrepResult, NameStatusKind, NameStatusRow, PushEventCommit, RawCommit,
-    RemoteAuthKind, RemoteCredentials, RevList, SizedBlobEntry, TreeEntry, TreeEntryKind,
-    TreeWriteEntry, ARCHIVE_TIMEOUT, BLAME_SOFT_MAX_LINES, DIFF_SOFT_MAX_BYTES,
-    FORGE_NOREPLY_EMAIL, MAX_CHANGED_PATH_OUTPUT_BYTES,
+    GitRef, GrepHit, GrepResult, MergePublicationLock, NameStatusKind, NameStatusRow,
+    PushEventCommit, RawCommit, RemoteAuthKind, RemoteCredentials, RevList, SizedBlobEntry,
+    TreeEntry, TreeEntryKind, TreeWriteEntry, ARCHIVE_TIMEOUT, BLAME_SOFT_MAX_LINES,
+    DIFF_SOFT_MAX_BYTES, FORGE_NOREPLY_EMAIL, MAX_CHANGED_PATH_OUTPUT_BYTES,
 };
 
 /// System `git` CLI adapter (D-32). Only backend registered in Phase 7.
@@ -22,6 +23,23 @@ pub struct CliGitBackend {
     /// `GIT_TEMPLATE_DIR` forced on `clone` spawns (test seam — avoids
     /// mutating process env, which races under plain `cargo test`).
     clone_template_dir: Option<PathBuf>,
+}
+
+struct OwnedMergePublicationLock {
+    file: File,
+}
+
+impl MergePublicationLock for OwnedMergePublicationLock {}
+
+impl Drop for OwnedMergePublicationLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // The file descriptor is owned by this guard and remains valid.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 impl CliGitBackend {
@@ -678,7 +696,7 @@ impl RemoteAuthFiles {
                 };
                 cfgs.push((
                     "http.extraHeader".into(),
-                    format!("Authorization: Basic {auth_b64}"),
+                    format!("Authorization: Basic {}", auth_b64),
                 ));
                 let _ = askpass; // reserved if we switch to ASKPASS later
             }
@@ -2838,6 +2856,19 @@ impl GitBackend for CliGitBackend {
         Ok(())
     }
 
+    async fn branch_delete_if_matches(
+        &self,
+        repo: &Path,
+        name: &str,
+        expected_sha: &str,
+    ) -> Result<(), GitError> {
+        let name = validate_treeish(name)?;
+        let expected_sha = validate_treeish(expected_sha)?;
+        let repo_s = repo_str(repo)?;
+        let reference = format!("refs/heads/{name}");
+        run_git(&["-C", repo_s, "update-ref", "-d", &reference, expected_sha]).await
+    }
+
     async fn archive(
         &self,
         repo: &Path,
@@ -2986,6 +3017,49 @@ impl GitBackend for CliGitBackend {
         claim_id: &str,
     ) -> Result<(), GitError> {
         publish_prepared_merge(repo, base_ref, expected_base_sha, merge_sha, claim_id).await
+    }
+
+    async fn lock_merge_publications(
+        &self,
+        repo: &Path,
+    ) -> Result<Box<dyn MergePublicationLock>, GitError> {
+        let lock_dir = repo.join("oxidean");
+        tokio::fs::create_dir_all(&lock_dir).await?;
+        let lock_path = lock_dir.join("merge-publication.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        let file = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                loop {
+                    // flock is held on an open file description and released
+                    // automatically if the worker exits or is cancelled.
+                    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                        return Ok(file);
+                    }
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "merge publication fencing requires Unix flock",
+                ))
+            }
+        })
+        .await
+        .map_err(|error| {
+            GitError::Process(format!("merge publication lock task failed: {error}"))
+        })??;
+        Ok(Box::new(OwnedMergePublicationLock { file }))
     }
 
     async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError> {
@@ -4197,6 +4271,34 @@ impl GitBackend for CliGitBackend {
         let repo_s = repo_str(repo)?;
         let stdout = run_git_stdout(&["-C", repo_s, "rev-parse", rev]).await?;
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    }
+
+    async fn branch_tip(&self, repo: &Path, name: &str) -> Result<Option<String>, GitError> {
+        let name = validate_treeish(name)?;
+        let reference = format!("refs/heads/{name}");
+        let repo_s = repo_str(repo)?;
+        let output = Command::new("git")
+            .args([
+                "-C",
+                repo_s,
+                "for-each-ref",
+                "--format=%(objectname)",
+                &reference,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|error| GitError::Process(format!("failed to spawn git: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(GitError::Process(format!(
+                "git for-each-ref failed: {stderr}"
+            )));
+        }
+        let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!tip.is_empty()).then_some(tip))
     }
 
     async fn update_ref(&self, repo: &Path, refname: &str, sha: &str) -> Result<(), GitError> {
@@ -6053,6 +6155,105 @@ mod tests {
             .is_err());
         assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), moved_sha);
         git.discard_prepared_merge(&bare, claim_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_tip_distinguishes_missing_ref_from_repository_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("branch-tip.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("seed.txt".into(), b"seed\n".to_vec())],
+        )
+        .await
+        .unwrap();
+
+        assert!(git.branch_tip(&bare, "main").await.unwrap().is_some());
+        assert_eq!(git.branch_tip(&bare, "deleted").await.unwrap(), None);
+        assert!(git
+            .branch_tip(&tmp.path().join("missing.git"), "main")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn branch_delete_is_compare_and_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("branch-delete-cas.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("seed.txt".into(), b"seed\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let old_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        git.commit_files(
+            &bare,
+            "main",
+            "main",
+            "advance branch",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"later\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+        let current_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        assert_ne!(old_tip, current_tip);
+
+        assert!(git
+            .branch_delete_if_matches(&bare, "main", &old_tip)
+            .await
+            .is_err());
+        assert_eq!(
+            git.branch_tip(&bare, "main").await.unwrap().as_deref(),
+            Some(current_tip.as_str())
+        );
+        git.branch_delete_if_matches(&bare, "main", &current_tip)
+            .await
+            .unwrap();
+        assert_eq!(git.branch_tip(&bare, "main").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn merge_publication_lock_serializes_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("publication-lock.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        let first = git.lock_merge_publications(&bare).await.unwrap();
+        let other_git = git.clone();
+        let other_repo = bare.clone();
+        let second = tokio::spawn(async move {
+            other_git
+                .lock_merge_publications(&other_repo)
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !second.is_finished(),
+            "second worker must wait for the fence"
+        );
+        drop(first);
+        let second_guard = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .expect("lock waiter should wake")
+            .unwrap();
+        drop(second_guard);
     }
 
     #[tokio::test]

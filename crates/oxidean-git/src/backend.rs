@@ -155,6 +155,11 @@ pub enum GitError {
     Denied(String),
 }
 
+/// Cross-process lock held while checking ownership and publishing or
+/// releasing a prepared merge. The lock lives with the bare repository so
+/// workers sharing that repository serialize the publication fence.
+pub trait MergePublicationLock: Send + Sync {}
+
 /// Kind of a tree entry (`git ls-tree` object type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeEntryKind {
@@ -723,6 +728,15 @@ pub trait GitBackend: Send + Sync {
     /// Delete local branch `name` (`git branch -D`).
     async fn branch_delete(&self, repo: &Path, name: &str) -> Result<(), GitError>;
 
+    /// Atomically delete `refs/heads/{name}` only when it still points at
+    /// `expected_sha`.
+    async fn branch_delete_if_matches(
+        &self,
+        repo: &Path,
+        name: &str,
+        expected_sha: &str,
+    ) -> Result<(), GitError>;
+
     /// Build a source archive (`git archive`) for `treeish` with `--prefix={prefix}/`.
     /// Empty / unborn refs → [`GitError::NotFound`] (not a panic).
     async fn archive(
@@ -772,6 +786,9 @@ pub trait GitBackend: Send + Sync {
         claim_id: &str,
     ) -> Result<String, GitError>;
 
+    /// Publish the prepared result with a base-ref compare-and-swap. Callers
+    /// coordinating durable merge claims must hold `lock_merge_publications`
+    /// across claim revalidation and this operation.
     async fn publish_prepared_merge_at_base(
         &self,
         repo: &Path,
@@ -780,6 +797,18 @@ pub trait GitBackend: Send + Sync {
         merge_sha: &str,
         claim_id: &str,
     ) -> Result<(), GitError>;
+
+    /// Acquire the repository-wide publication fence. Callers hold it while
+    /// verifying the durable claim and through Git publication or claim
+    /// release.
+    async fn lock_merge_publications(
+        &self,
+        repo: &Path,
+    ) -> Result<Box<dyn MergePublicationLock>, GitError>;
+
+    /// Resolve an exact branch ref. `Ok(None)` means the ref is absent;
+    /// infrastructure and repository errors remain `Err`.
+    async fn branch_tip(&self, repo: &Path, name: &str) -> Result<Option<String>, GitError>;
 
     async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError>;
 
