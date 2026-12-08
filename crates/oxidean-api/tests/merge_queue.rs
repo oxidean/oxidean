@@ -689,6 +689,55 @@ async fn merge_queue_waits_for_all_suites() {
 }
 
 #[tokio::test]
+async fn concurrent_queue_suite_callbacks_finalize_group_once() {
+    let t = test_app().await;
+    let (cookie, uid) = seed(&t, "q-concurrent@ex.com", "q-concurrent", "concurrent").await;
+    let number = open_pr(&t, &cookie, "q-concurrent", "concurrent").await;
+    require_queue(&t, &cookie, "q-concurrent", "concurrent").await;
+    let enqueued = rpc_json(
+        &t.app,
+        &cookie,
+        &format!(
+            r#"{{"procedure":"merge_queue.enqueue","input":{{"owner":"q-concurrent","name":"concurrent","number":{number}}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(enqueued["ok"], true, "{enqueued}");
+    let group_id = enqueued["data"]["group"]["id"].as_str().unwrap();
+    let group_head = enqueued["data"]["group"]["head_sha"].as_str().unwrap();
+    let repo =
+        t.db.find_repository_by_owner_name(&uid, "concurrent")
+            .await
+            .unwrap()
+            .unwrap();
+    let group = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    suite(&t.db, &repo.id, group_head, "completed", Some("success")).await;
+
+    let deps_a = t.deps();
+    let deps_b = t.deps();
+    tokio::join!(
+        after_suite_completed(&deps_a, &repo.id, group_head, "success"),
+        after_suite_completed(&deps_b, &repo.id, group_head, "success"),
+    );
+
+    let landed = t.db.find_merge_group(group_id).await.unwrap().unwrap();
+    assert_eq!(landed.state, "merged");
+    let entries =
+        t.db.list_merge_queue_entries_for_group(&group.id)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].state, "merged");
+    assert_eq!(
+        t.git
+            .rev_parse(&t.bare("q-concurrent", "concurrent"), "refs/heads/main")
+            .await
+            .unwrap(),
+        group.head_sha
+    );
+}
+
+#[tokio::test]
 async fn merge_queue_lands_only_the_head_captured_by_the_group() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "q3c@ex.com", "q3c", "captured").await;
