@@ -514,6 +514,20 @@ pub async fn commit_changes(
         )
         .await;
     }
+    crate::pages::rebuild_after_push(
+        &ctx.db,
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &ctx.pages_dir,
+        &ctx.env_name,
+        &accessible.row.id,
+        &accessible.owner_username,
+        &user.id,
+        &updates,
+        crate::actions::events::rpc_caller_is_job_token(ctx),
+        crate::actions::env_actions_enabled(),
+    )
+    .await;
     crate::mirror::notify_mirror_after_local_mutation(
         ctx.db.clone(),
         ctx.git.clone(),

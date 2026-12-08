@@ -52,6 +52,7 @@ function stripIndent(line: string, indent: number): string {
  */
 export function commentBodySegments(body: string): SuggestionSegment[] {
   const lines = body.split(/\r?\n/);
+  if (/(?:\r\n?|\n)$/.test(body)) lines.pop();
   const out: SuggestionSegment[] = [];
   let mdStart = 0;
   let index = 0;
@@ -72,7 +73,12 @@ export function commentBodySegments(body: string): SuggestionSegment[] {
       i++;
       continue;
     }
-    if (stripped.slice(fence.len).trim() !== "suggestion") {
+    const info = stripped.slice(fence.len).trim();
+    if (fence.ch === "`" && info.includes("`")) {
+      i++;
+      continue;
+    }
+    if (info !== "suggestion") {
       i++;
       while (i < lines.length && !isFenceClose(lines[i], fence)) i++;
       i++; // closer (or EOF)

@@ -12,11 +12,10 @@ Status: accepted for WI-0004 implementation. Source: brainstorm-options.md
   was rejected: it breaks maintainer-parity on fork heads, cannot batch into
   one commit, and races head movement.
 - **Naming.** `pull.suggestions.*` is a derived-resource sub-namespace.
-  Wire names stay camelCase (`apply`, `applyBatch`) matching the surrounding
-  `pull.*` surface (`pull.updateBranch`, `pull.files.setViewed`) — the
-  standing "new procedures are domain.snake_case" decision conflicts with
-  the de-facto `pull.*`/`repo.*` convention; the in-namespace precedent wins
-  here (flagged in findings).
+  Wire procedure names use snake_case (`apply`, `apply_batch`); the generated
+  TypeScript client maps them to camelCase (`apply`, `applyBatch`), matching
+  the surrounding `pull.*` client surface (`pull.updateBranch`,
+  `pull.files.setViewed`).
 - **Anchor semantics.** A suggestion applies only to RIGHT-side line
   anchors: it replaces `start_line..=line` (single line when `start_line`
   is absent) of the file at the *current* head tip; empty suggestion body

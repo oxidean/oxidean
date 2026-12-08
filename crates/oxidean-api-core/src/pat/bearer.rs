@@ -575,6 +575,18 @@ async fn fg_covers(
     }
 }
 
+pub async fn pat_covers_repo(
+    db: &Database,
+    pat: &PatIdentity,
+    repo: &RepositoryRow,
+    owner: &OwnerRef,
+) -> Result<bool, AppError> {
+    if pat.kind == PatKind::Classic {
+        return Ok(true);
+    }
+    fg_covers(db, pat, repo, owner).await
+}
+
 /// `contents` column as an `FgPermLevel` (kept on the identity — it predates
 /// `perms` and stays the required FG field).
 fn contents_level(pat: &PatIdentity) -> Option<FgPermLevel> {

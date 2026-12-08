@@ -461,7 +461,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
   }
 
   async function applyBatch(): Promise<boolean> {
-    if (applyBusy || currentBatchIds.length === 0) return false;
+    if (applyBusy || !props.canApplySuggestions || currentBatchIds.length === 0) return false;
     setApplyBusy(true);
     setApplyError(null);
     try {
@@ -980,7 +980,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
               <button
                 type="button"
                 className="rounded-md bg-primary px-2 py-1 text-[12px] font-medium text-primary-foreground disabled:opacity-60"
-                disabled={applyBusy}
+                disabled={applyBusy || !props.canApplySuggestions}
                 data-testid="pull-v2-suggestion-batch-open"
                 onClick={() => setBatchMsgOpen(!batchMsgOpen)}
               >
@@ -1007,7 +1007,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
                   className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 text-[12px] text-foreground"
                   placeholder="Apply suggestions from code review"
                   value={batchMessage}
-                  disabled={applyBusy}
+                  disabled={applyBusy || !props.canApplySuggestions}
                   data-testid="pull-v2-suggestion-batch-message"
                   onInput={(e) =>
                     setBatchMessage((e.currentTarget as HTMLInputElement).value)
@@ -1016,7 +1016,7 @@ export function PullV2Changes(props: PullV2ChangesProps) @{
                 <button
                   type="button"
                   className="rounded-md bg-primary px-2 py-1 text-[12px] font-medium text-primary-foreground disabled:opacity-60"
-                  disabled={applyBusy}
+                  disabled={applyBusy || !props.canApplySuggestions}
                   data-testid="pull-v2-suggestion-batch-commit"
                   onClick={() => void applyBatch()}
                 >

@@ -536,7 +536,7 @@ pub async fn list_open_by_head_repo_ref(
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {PULL_COLS} FROM pull_requests
                  WHERE head_repo_id = ?1 AND head_ref = ?2 AND state = 'open'
-                 ORDER BY updated_at DESC LIMIT 500"
+                 ORDER BY updated_at DESC"
             )))
             .bind(head_repo_id)
             .bind(head_ref)
@@ -553,7 +553,7 @@ pub async fn list_open_by_head_repo_ref(
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {PULL_COLS_PG} FROM pull_requests
                  WHERE head_repo_id = $1 AND head_ref = $2 AND state = 'open'
-                 ORDER BY updated_at DESC LIMIT 500"
+                 ORDER BY updated_at DESC"
             )))
             .bind(head_repo_id)
             .bind(head_ref)
@@ -570,7 +570,7 @@ pub async fn list_open_by_head_repo_ref(
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {PULL_COLS_MYSQL} FROM pull_requests
                  WHERE head_repo_id = ? AND head_ref = ? AND state = 'open'
-                 ORDER BY updated_at DESC LIMIT 500"
+                 ORDER BY updated_at DESC"
             )))
             .bind(head_repo_id)
             .bind(head_ref)

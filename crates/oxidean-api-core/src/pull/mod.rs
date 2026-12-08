@@ -381,7 +381,7 @@ pub async fn sync_open_pulls_for_head_branch(
     let matching = db
         .list_open_pulls_for_head_repo_ref(head_repo_id, branch)
         .await?;
-    for pull in matching {
+    for pull in matching.into_iter().filter(|pull| pull.head_ref == branch) {
         let Some(base) = crate::merge_queue::repo_coords(db, &pull.repo_id).await else {
             continue;
         };

@@ -226,6 +226,7 @@ function SuggestionBlock(props: {
     text,
   }));
   async function commit() {
+    if (!props.canApply || props.busy) return;
     const ok = await props.onCommit(message.trim() || null);
     if (ok) {
       setOpen(false);
@@ -283,7 +284,7 @@ function SuggestionBlock(props: {
         </div>;
       }
     </div>
-    @if (open) {
+    @if (open && props.canApply) {
       <div
         className="space-y-1.5 border-t border-border px-2 py-1.5"
         data-testid="pull-v2-suggestion-commit-form"
@@ -292,7 +293,7 @@ function SuggestionBlock(props: {
           type="text"
           className="w-full rounded-md border border-border bg-background px-2 py-1 text-[12px] text-foreground"
           value={message}
-          disabled={props.busy}
+          disabled={props.busy || !props.canApply}
           data-testid="pull-v2-suggestion-message"
           onInput={(e) => setMessage((e.currentTarget as HTMLInputElement).value)}
         />
@@ -300,7 +301,7 @@ function SuggestionBlock(props: {
           <button
             type="button"
             className="rounded-md bg-primary px-2 py-1 text-[12px] font-medium text-primary-foreground disabled:opacity-60"
-            disabled={props.busy}
+            disabled={props.busy || !props.canApply}
             data-testid="pull-v2-suggestion-commit"
             onClick={() => void commit()}
           >

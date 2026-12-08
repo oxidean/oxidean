@@ -70,6 +70,19 @@ describe("commentBodySegments", () => {
     ]);
   });
 
+  it("matches Rust by not treating a lone carriage return as a line break", () => {
+    expect(commentBodySegments("```suggestion\rx\r```").some((s) => s.kind === "suggestion")).toBe(
+      false,
+    );
+  });
+
+  it("ignores backticks in backtick fence info strings", () => {
+    expect(commentBodySegments("```lang`\n```suggestion\nreplacement\n```\n")).toEqual([
+      { kind: "md", text: "```lang`" },
+      { kind: "suggestion", text: "replacement", index: 0 },
+    ]);
+  });
+
   it("does not recognize a tab-indented suggestion opener", () => {
     expect(
       commentBodySegments("\t```suggestion\nx\n```").some(

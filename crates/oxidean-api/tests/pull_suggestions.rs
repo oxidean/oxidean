@@ -43,6 +43,17 @@ fn rpc_req_with_cookie(body: &str, cookie: &str) -> Request<Body> {
         .unwrap()
 }
 
+fn rpc_req_with_bearer(body: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/rpc")
+        .header("content-type", "application/json")
+        .header("Oxidean-RPC-Version", "1")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
 fn session_cookie_from_response(res: &axum::http::Response<Body>) -> String {
     let set_cookie = res
         .headers()
@@ -98,6 +109,16 @@ async fn rpc_json(app: &axum::Router, cookie: &str, body: &str) -> serde_json::V
     let res = app
         .clone()
         .oneshot(rpc_req_with_cookie(body, cookie))
+        .await
+        .unwrap();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn rpc_json_bearer(app: &axum::Router, body: &str, token: &str) -> serde_json::Value {
+    let res = app
+        .clone()
+        .oneshot(rpc_req_with_bearer(body, token))
         .await
         .unwrap();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -1295,6 +1316,45 @@ async fn apply_to_fork_head_as_maintainer() {
 
     // Reviewer on the upstream repo leaves a suggestion on the fork-head file.
     let cid = plant_suggestion(&app, &owner_cookie, "upown", "up", number, 2, None, "TWO").await;
+    let base_repo = db
+        .find_repository_by_owner_name(owner_v["data"]["id"].as_str().unwrap(), "up")
+        .await
+        .unwrap()
+        .unwrap();
+    let pat = rpc_json(
+        &app,
+        &owner_cookie,
+        &format!(
+            r#"{{"procedure":"pat.createFineGrained","input":{{"name":"base-only","repo_access":"selected","contents":"write","repository_ids":["{}"],"perms":{{"pull_requests":"write"}}}}}}"#,
+            base_repo.id
+        ),
+    )
+    .await;
+    assert_eq!(pat["ok"], true, "fine-grained PAT — {pat}");
+    let token = pat["data"]["token"].as_str().unwrap();
+    let scoped_update = rpc_json_bearer(
+        &app,
+        &format!(
+            r#"{{"procedure":"pull.updateBranch","input":{{"owner":"upown","name":"up","number":{number}}}}}"#
+        ),
+        token,
+    )
+    .await;
+    assert_eq!(
+        scoped_update["ok"], false,
+        "base-only PAT update — {scoped_update}"
+    );
+    assert_eq!(scoped_update["error"]["code"], "repo.not_found");
+    let scoped_apply = rpc_json_bearer(
+        &app,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply","input":{{"owner":"upown","name":"up","number":{number},"comment_id":"{cid}"}}}}"#
+        ),
+        token,
+    )
+    .await;
+    assert_eq!(scoped_apply["ok"], false, "base-only PAT — {scoped_apply}");
+    assert_eq!(scoped_apply["error"]["code"], "repo.not_found");
 
     // The base-repo maintainer (Write on base, none on fork) applies it —
     // update-branch parity.

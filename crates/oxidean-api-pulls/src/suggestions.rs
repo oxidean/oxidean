@@ -22,7 +22,7 @@ use oxidean_api_core::repo::files::{file_git_err, normalize_edit_path};
 use oxidean_api_core::repo::{capability_env_label, meets, not_found, Capability};
 use oxidean_api_core::rpc::RpcCtx;
 
-use crate::update_branch::resolve_head;
+use crate::update_branch::{require_head_repo_token_scope, resolve_head};
 
 /// Maximum number of comments accepted by one `apply_batch` call.
 pub const MAX_BATCH_SUGGESTIONS: usize = 30;
@@ -144,6 +144,10 @@ pub fn suggestion_blocks(body: &str) -> Vec<SuggestionBlock> {
             continue;
         }
         let info = stripped[fence_len..].trim();
+        if fence_ch == '`' && info.contains('`') {
+            i += 1;
+            continue;
+        }
         if info != "suggestion" {
             // Skip the whole non-suggestion fence so a `suggestion` opener
             // nested inside regular code doesn't count.
@@ -342,6 +346,22 @@ fn splice_lines(
     end: i64,
     replacement: &str,
 ) -> Result<String, AppError> {
+    splice_lines_with_line_ending(
+        content,
+        start,
+        end,
+        replacement,
+        dominant_line_ending(content),
+    )
+}
+
+fn splice_lines_with_line_ending(
+    content: &str,
+    start: i64,
+    end: i64,
+    replacement: &str,
+    line_ending: &str,
+) -> Result<String, AppError> {
     let pieces: Vec<&str> = content.split_inclusive('\n').collect();
     if start < 1 || end < start || end as usize > pieces.len() {
         return Err(suggestion_out_of_range());
@@ -349,7 +369,7 @@ fn splice_lines(
     let s = (start - 1) as usize;
     let e = end as usize; // exclusive
     let replaced_ended_nl = pieces[e - 1].ends_with('\n');
-    let replacement = normalize_line_endings(replacement, dominant_line_ending(content));
+    let replacement = normalize_line_endings(replacement, line_ending);
     let mut out = String::with_capacity(content.len() + replacement.len());
     for piece in &pieces[..s] {
         out.push_str(piece);
@@ -357,7 +377,7 @@ fn splice_lines(
     if !replacement.is_empty() {
         out.push_str(&replacement);
         if !replacement.ends_with('\n') && (e < pieces.len() || replaced_ended_nl) {
-            out.push_str(dominant_line_ending(content));
+            out.push_str(line_ending);
         }
     }
     for piece in &pieces[e..] {
@@ -386,6 +406,7 @@ async fn gate(
         ));
     }
     let (head_repo, head_slug, head_cap) = resolve_head(ctx, &accessible, &pull).await?;
+    require_head_repo_token_scope(ctx, &head_repo).await?;
     if head_repo.archived {
         return Err(oxidean_api_core::repo::archived_error());
     }
@@ -609,6 +630,20 @@ async fn commit_to_head(
         )
         .await;
     }
+    oxidean_api_core::pages::rebuild_after_push(
+        &ctx.db,
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &ctx.pages_dir,
+        &ctx.env_name,
+        &parts.head_repo.id,
+        &parts.head_slug,
+        &user.id,
+        &updates,
+        oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx),
+        oxidean_api_core::actions::env_actions_enabled(),
+    )
+    .await;
     oxidean_api_core::mirror::notify_mirror_after_local_mutation(
         ctx.db.clone(),
         ctx.git.clone(),
@@ -814,9 +849,16 @@ pub async fn apply_batch(
             }
         }
         let content = head_file_text(ctx, &parts, path).await?;
+        let line_ending = dominant_line_ending(&content);
         let mut next = content.clone();
         for s in group.iter().rev() {
-            let updated = splice_lines(&next, s.start_line, s.end_line, &s.suggestion)?;
+            let updated = splice_lines_with_line_ending(
+                &next,
+                s.start_line,
+                s.end_line,
+                &s.suggestion,
+                line_ending,
+            )?;
             if updated == next {
                 return Err(suggestion_noop(path, s.start_line));
             }
@@ -863,7 +905,7 @@ pub async fn apply_batch(
 mod tests {
     use super::{
         dominant_line_ending, is_fence_close, normalize_line_endings, splice_lines,
-        suggestion_blocks, validate_anchor_range,
+        splice_lines_with_line_ending, suggestion_blocks, validate_anchor_range,
     };
 
     #[test]
@@ -902,6 +944,14 @@ mod tests {
         let blocks = suggestion_blocks(body);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].body, "let x = 1;");
+    }
+
+    #[test]
+    fn ignores_backticks_in_backtick_fence_info_strings() {
+        let body = "```lang`\n```suggestion\nreplacement\n```\n";
+        let blocks = suggestion_blocks(body);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].body, "replacement");
     }
 
     #[test]
@@ -1000,6 +1050,17 @@ mod tests {
     fn splice_replaces_single_line() {
         let out = splice_lines("a\nb\nc\n", 2, 2, "B").unwrap();
         assert_eq!(out, "a\nB\nc\n");
+    }
+
+    #[test]
+    fn batch_splices_keep_the_original_dominant_line_ending() {
+        let original = "a\r\nb\nc\r\nd\r\ne\r\n";
+        let line_ending = dominant_line_ending(original);
+        let after_later_range =
+            splice_lines_with_line_ending(original, 4, 4, "D\nx", line_ending).unwrap();
+        let final_text =
+            splice_lines_with_line_ending(&after_later_range, 2, 2, "B", line_ending).unwrap();
+        assert_eq!(final_text, "a\r\nB\r\nc\r\nD\r\nx\r\ne\r\n");
     }
 
     #[test]
