@@ -389,58 +389,65 @@ pub async fn list_primary_verified_emails_for_users(
                 .collect()
         }
         DbPool::MySql(p) => {
-            let in_list =
-                crate::dialect::in_placeholders(crate::dialect::Dialect::MySql, 1, user_ids.len());
-            let q_str = format!(
-                "SELECT user_id, email FROM user_emails
-                 WHERE user_id IN ({in_list}) AND is_primary = 1 AND verified_at IS NOT NULL"
-            );
-            let q = user_ids
-                .iter()
-                .fold(sqlx::query(sqlx::AssertSqlSafe(&*q_str)), |q, id| {
-                    q.bind(id)
-                });
-            let rows = q
-                .fetch_all(p)
-                .await
-                .map_err(|e| format!("list primary verified user emails failed: {e}"))?;
-            rows.iter()
-                .map(|r| {
-                    Ok((
-                        r.try_get::<String, _>("user_id")
+            let mut emails = Vec::new();
+            for chunk in user_ids.chunks(500) {
+                let in_list =
+                    crate::dialect::in_placeholders(crate::dialect::Dialect::MySql, 1, chunk.len());
+                let q_str = format!(
+                    "SELECT user_id, email FROM user_emails
+                     WHERE user_id IN ({in_list}) AND is_primary = 1 AND verified_at IS NOT NULL"
+                );
+                let q = chunk
+                    .iter()
+                    .fold(sqlx::query(sqlx::AssertSqlSafe(&*q_str)), |q, id| {
+                        q.bind(id)
+                    });
+                for row in q
+                    .fetch_all(p)
+                    .await
+                    .map_err(|e| format!("list primary verified user emails failed: {e}"))?
+                {
+                    emails.push((
+                        row.try_get::<String, _>("user_id")
                             .map_err(|e| format!("primary verified email row: {e}"))?,
-                        r.try_get::<String, _>("email")
+                        row.try_get::<String, _>("email")
                             .map_err(|e| format!("primary verified email row: {e}"))?,
-                    ))
-                })
-                .collect()
+                    ));
+                }
+            }
+            Ok(emails)
         }
         DbPool::Sqlite(p) => {
-            let in_list =
-                crate::dialect::in_placeholders(crate::dialect::Dialect::Sqlite, 1, user_ids.len());
-            let q_str = format!(
-                "SELECT user_id, email FROM user_emails
-                 WHERE user_id IN ({in_list}) AND is_primary = 1 AND verified_at IS NOT NULL"
-            );
-            let q = user_ids
-                .iter()
-                .fold(sqlx::query(sqlx::AssertSqlSafe(&*q_str)), |q, id| {
-                    q.bind(id)
-                });
-            let rows = q
-                .fetch_all(p)
-                .await
-                .map_err(|e| format!("list primary verified user emails failed: {e}"))?;
-            rows.iter()
-                .map(|r| {
-                    Ok((
-                        r.try_get::<String, _>("user_id")
+            let mut emails = Vec::new();
+            for chunk in user_ids.chunks(500) {
+                let in_list = crate::dialect::in_placeholders(
+                    crate::dialect::Dialect::Sqlite,
+                    1,
+                    chunk.len(),
+                );
+                let q_str = format!(
+                    "SELECT user_id, email FROM user_emails
+                     WHERE user_id IN ({in_list}) AND is_primary = 1 AND verified_at IS NOT NULL"
+                );
+                let q = chunk
+                    .iter()
+                    .fold(sqlx::query(sqlx::AssertSqlSafe(&*q_str)), |q, id| {
+                        q.bind(id)
+                    });
+                for row in q
+                    .fetch_all(p)
+                    .await
+                    .map_err(|e| format!("list primary verified user emails failed: {e}"))?
+                {
+                    emails.push((
+                        row.try_get::<String, _>("user_id")
                             .map_err(|e| format!("primary verified email row: {e}"))?,
-                        r.try_get::<String, _>("email")
+                        row.try_get::<String, _>("email")
                             .map_err(|e| format!("primary verified email row: {e}"))?,
-                    ))
-                })
-                .collect()
+                    ));
+                }
+            }
+            Ok(emails)
         }
     }
 }

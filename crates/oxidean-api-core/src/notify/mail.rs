@@ -452,6 +452,10 @@ mod tests {
             "/alice/app/actions/run-9"
         );
         assert_eq!(
+            subject_path(&subject("workflow_run", 0, "t", None), "alice", "app"),
+            "/alice/app/actions"
+        );
+        assert_eq!(
             subject_path(
                 &subject("push", 0, "t", Some("refs/heads/main")),
                 "alice",
@@ -466,6 +470,10 @@ mod tests {
                 "app"
             ),
             "/alice/app/commits/refs/heads/feature%231"
+        );
+        assert_eq!(
+            subject_path(&subject("push", 0, "t", None), "alice", "app"),
+            "/alice/app"
         );
     }
 
@@ -509,7 +517,8 @@ mod tests {
 
     #[test]
     fn env_switch_truth_table() {
-        // Only this test touches the var — no other case reads it.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "0");
         assert!(!env_notify_email_enabled());
         std::env::set_var("OXIDEAN_NOTIFY_EMAIL_ENABLED", "false");

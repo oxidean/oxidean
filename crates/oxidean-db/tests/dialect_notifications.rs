@@ -263,4 +263,12 @@ async fn list_primary_verified_emails_for_users_sqlite() {
         "primary wins over a verified secondary"
     );
     assert_eq!(map.len(), 2);
+    let large_batch = (0..1100)
+        .map(|n| format!("u-missing-{n}"))
+        .collect::<Vec<_>>();
+    assert!(db
+        .list_primary_verified_emails_for_users(&large_batch)
+        .await
+        .expect("large batch lookup")
+        .is_empty());
 }
