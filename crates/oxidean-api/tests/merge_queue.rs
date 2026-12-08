@@ -636,6 +636,12 @@ async fn merge_queue_lands_only_the_head_captured_by_the_group() {
 async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "q3d@ex.com", "q3d", "published").await;
+    let bare = t.bare("q3d", "published");
+    let release_base = t.git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+    t.git
+        .update_ref(&bare, "refs/heads/release", &release_base)
+        .await
+        .expect("create release branch");
     t.git
         .commit_files(
             &t.bare("q3d", "published"),
@@ -653,6 +659,14 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         )
         .await
         .expect("add push workflow");
+    let sync_pull = rpc_json(
+        &t.app,
+        &cookie,
+        r#"{"procedure":"pull.create","input":{"owner":"q3d","name":"published","title":"Track main in release","base_ref":"release","head_ref":"main"}}"#,
+    )
+    .await;
+    assert_eq!(sync_pull["ok"], true, "{sync_pull}");
+    let sync_pull_number = sync_pull["data"]["number"].as_i64().unwrap();
     let number = open_pr(&t, &cookie, "q3d", "published").await;
     require_queue(&t, &cookie, "q3d", "published").await;
     let enqueued = rpc_json(
@@ -702,7 +716,6 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         .await
         .unwrap());
 
-    let bare = t.bare("q3d", "published");
     t.git
         .update_ref(&bare, "refs/heads/main", &group_head)
         .await
@@ -741,7 +754,14 @@ async fn merge_queue_finalizes_when_published_head_has_a_later_base_tip() {
         )
         .await
         .unwrap();
-    assert!(runs.iter().any(|run| run.head_sha == later_base));
+    assert!(runs.iter().any(|run| run.head_sha == group_head));
+    assert!(!runs.iter().any(|run| run.head_sha == later_base));
+    let synchronized_pull =
+        t.db.find_pull_by_repo_number(&repo.id, sync_pull_number)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(synchronized_pull.head_sha, later_base);
 
     let group = t.db.find_merge_group(&group_id).await.unwrap().unwrap();
     assert_eq!(group.state, "merged");

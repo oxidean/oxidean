@@ -918,20 +918,22 @@ pub async fn land_group(
     let pusher_login = username_of(&deps.db, &pusher_id)
         .await
         .unwrap_or_else(|| "oxidean[bot]".into());
-    let after_sha = if already_published {
-        deps.git
-            .rev_parse(&bare, &base_ref)
-            .await
-            .map_err(|error| invalid(&format!("resolve live queue base for recovery: {error}")))?
-    } else {
-        group.head_sha.clone()
-    };
+    let ref_name = format!("refs/heads/{}", group.base_ref);
     let updates = vec![(
         group.base_sha.clone(),
-        after_sha,
-        format!("refs/heads/{}", group.base_ref),
+        group.head_sha.clone(),
+        ref_name.clone(),
     )];
-    let synchronize_updates = updates.clone();
+    let synchronize_updates = if already_published {
+        let live_tip = deps
+            .git
+            .rev_parse(&bare, &base_ref)
+            .await
+            .map_err(|error| invalid(&format!("resolve live queue base for recovery: {error}")))?;
+        vec![(group.base_sha.clone(), live_tip, ref_name)]
+    } else {
+        updates.clone()
+    };
     crate::webhook::dispatch::notify_ref_events(
         &deps.db,
         &scope.repo_id,
