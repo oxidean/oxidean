@@ -18,17 +18,23 @@ UPDATE check_run_annotations annotations
 JOIN check_runs duplicate ON duplicate.id = annotations.check_run_id
 JOIN check_runs keeper ON keeper.job_id = duplicate.job_id
   AND keeper.seq = (
-    SELECT MAX(latest.seq) FROM check_runs latest
+    SELECT latest.seq FROM check_runs latest
     WHERE latest.job_id = duplicate.job_id
+    ORDER BY latest.updated_at DESC, latest.seq DESC
+    LIMIT 1
   )
 SET annotations.check_run_id = keeper.id
-WHERE duplicate.seq < keeper.seq;
+WHERE duplicate.job_id IS NOT NULL
+  AND duplicate.seq <> keeper.seq;
 
 DELETE duplicate
 FROM check_runs duplicate
 JOIN check_runs keeper
   ON keeper.job_id = duplicate.job_id
-  AND keeper.seq > duplicate.seq;
+  AND (
+    keeper.updated_at > duplicate.updated_at
+    OR (keeper.updated_at = duplicate.updated_at AND keeper.seq > duplicate.seq)
+  );
 
 CREATE UNIQUE INDEX uq_check_runs_actions_job
   ON check_runs(job_id);
@@ -39,18 +45,23 @@ UPDATE check_runs runs
 JOIN check_suites duplicate ON duplicate.id = runs.check_suite_id
 JOIN check_suites keeper ON keeper.run_id = duplicate.run_id
   AND keeper.seq = (
-    SELECT MAX(latest.seq) FROM check_suites latest
+    SELECT latest.seq FROM check_suites latest
     WHERE latest.run_id = duplicate.run_id
+    ORDER BY latest.updated_at DESC, latest.seq DESC
+    LIMIT 1
   )
 SET runs.check_suite_id = keeper.id
 WHERE duplicate.run_id IS NOT NULL
-  AND duplicate.seq < keeper.seq;
+  AND duplicate.seq <> keeper.seq;
 
 DELETE duplicate
 FROM check_suites duplicate
 JOIN check_suites keeper
   ON keeper.run_id = duplicate.run_id
-  AND keeper.seq > duplicate.seq;
+  AND (
+    keeper.updated_at > duplicate.updated_at
+    OR (keeper.updated_at = duplicate.updated_at AND keeper.seq > duplicate.seq)
+  );
 
 CREATE UNIQUE INDEX uq_check_suites_actions_run
   ON check_suites(run_id);
