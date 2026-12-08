@@ -51,8 +51,8 @@ emailed" — with zero new user-pref surface (that is the NOT-04 tail).
      numbered subjects (issue/pull_request), the ref/tag otherwise, omitted
      when empty.
    - Text body (required): one line "{actor} {reason-phrase}:" + subject
-     line + absolute URL + a trailing "You are receiving this because you
-     watch {owner}/{repo} — manage at {origin}/settings/notifications".
+     line + absolute URL + a trailing "You are receiving this notification
+     about {owner}/{repo}. View notification settings: {origin}/settings/notifications".
    - HTML (optional): same content, single `<p>` per line, linked URL.
      `OutboundEmail.html` stays `Some(_)` only when built — text is the
      contract, HTML is best-effort polish.

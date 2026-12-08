@@ -54,6 +54,12 @@ Send notification email at the fan-out chokepoint, detached:
 
 - Crash or transient SMTP failure can lose an email (the inbox row
   survives). Accepted for parity posture; revisit when the queue lands.
+- If notification email is enabled while the resolved sender is `LogSink`
+  (the `log` provider or a fallback from missing/invalid SMTP/Resend
+  configuration), each recipient, subject, and body is written to INFO logs.
+  Those fields include repository names and notification titles, so production
+  deployments must configure SMTP or Resend before enabling notifications.
+  The default-off switch keeps this path disabled in an unconfigured install.
 - Fans at watch level `all` on busy repos get one mail per event — no
   batching/digest until NOT-02.
 - `OutboundEmail` may grow optional headers (`Message-ID`, `Reply-To`,
