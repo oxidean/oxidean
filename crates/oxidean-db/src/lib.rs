@@ -5546,6 +5546,14 @@ impl Database {
         checks::insert_check_suite(self.require_pool()?, s).await
     }
 
+    /// Get or create an Actions run's check suite under its unique run key.
+    pub async fn get_or_create_actions_check_suite(
+        &self,
+        s: &checks::NewCheckSuite<'_>,
+    ) -> Result<checks::ActionsCheckSuiteProjection, String> {
+        checks::get_or_create_actions_check_suite(self.require_pool()?, s).await
+    }
+
     pub async fn find_check_suite(
         &self,
         id: &str,
@@ -5612,6 +5620,16 @@ impl Database {
         r: &checks::NewCheckRun<'_>,
     ) -> Result<checks::CheckRunRow, String> {
         checks::insert_check_run(self.require_pool()?, r).await
+    }
+
+    /// Apply one Actions job's check projection atomically with attempt
+    /// ordering and terminal-state protection.
+    pub async fn project_action_check_run(
+        &self,
+        r: &checks::NewCheckRun<'_>,
+        attempt: i64,
+    ) -> Result<checks::ActionsCheckRunProjection, String> {
+        checks::project_action_check_run(self.require_pool()?, r, attempt).await
     }
 
     pub async fn find_check_run(&self, id: &str) -> Result<Option<checks::CheckRunRow>, String> {

@@ -246,12 +246,10 @@ pub async fn publish_from_job_update(
         job_status,
         "success" | "failure" | "cancelled" | "skipped" | "neutral"
     ) {
-        crate::webhook::dispatch::notify_workflow_job_nonblocking_projection(
-            db,
-            job_id,
-            "completed",
-        )
-        .await;
+        // Auto-merge re-evaluation runs after scheduler fixpoint callers
+        // return from this publisher. Persist the terminal Checks projection
+        // before allowing that re-evaluation to observe the merge gate.
+        crate::webhook::dispatch::notify_workflow_job(db, job_id, "completed").await;
         crate::webhook::dispatch::notify_deployment_job_status(db, job_id).await;
     }
     Ok(())
