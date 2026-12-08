@@ -134,6 +134,13 @@ export function suggestionBlockCount(body: string): number {
   return commentBodySegments(body).reduce((n, s) => n + (s.kind === "suggestion" ? 1 : 0), 0);
 }
 
+export function suggestionAddedLines(text: string): string[] {
+  if (text === "") return [];
+  const lines = text.split("\n");
+  if (text.endsWith("\n")) lines.pop();
+  return lines;
+}
+
 /**
  * Server-parity check for the apply affordance: a submitted (not pending),
  * not-outdated comment anchored on a RIGHT-side line/range carrying at

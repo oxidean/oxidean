@@ -39,6 +39,7 @@ import {
 import {
   commentBodySegments,
   suggestionAppliable,
+  suggestionAddedLines,
   suggestionRemovedLines,
 } from "./pull-v2-suggestion";
 
@@ -227,7 +228,7 @@ function SuggestionBlock(props: {
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState("Apply suggestion from code review");
   const removedRows = (props.removed ?? []).map((text, i) => ({ k: `r${i}`, text }));
-  const addedRows = (props.text === "" ? [] : props.text.split("\n")).map((text, i) => ({
+  const addedRows = suggestionAddedLines(props.text).map((text, i) => ({
     k: `a${i}`,
     text,
   }));

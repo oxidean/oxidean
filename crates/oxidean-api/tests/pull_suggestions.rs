@@ -1418,6 +1418,16 @@ async fn apply_to_fork_head_as_maintainer() {
     .await;
     assert_eq!(scoped_apply["ok"], false, "base-only PAT — {scoped_apply}");
     assert_eq!(scoped_apply["error"]["code"], "repo.not_found");
+    let scoped_batch = rpc_json_bearer(
+        &app,
+        &format!(
+            r#"{{"procedure":"pull.suggestions.apply_batch","input":{{"owner":"upown","name":"up","number":{number},"comment_ids":["{cid}"]}}}}"#
+        ),
+        token,
+    )
+    .await;
+    assert_eq!(scoped_batch["ok"], false, "base-only PAT — {scoped_batch}");
+    assert_eq!(scoped_batch["error"]["code"], "repo.not_found");
 
     // The base-repo maintainer (Write on base, none on fork) applies it —
     // update-branch parity.

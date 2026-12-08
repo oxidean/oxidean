@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   commentBodySegments,
   suggestionAppliable,
+  suggestionAddedLines,
   suggestionBlockCount,
   suggestionRemovedLines,
 } from "./pull-v2-suggestion";
@@ -137,6 +138,14 @@ describe("commentBodySegments", () => {
       { kind: "md", text: "first paragraph\nsecond paragraph" },
       { kind: "suggestion", text: "replacement", index: 0 },
     ]);
+  });
+});
+
+describe("suggestionAddedLines", () => {
+  it("does not count a trailing newline as another added row", () => {
+    expect(suggestionAddedLines("first\n\n")).toEqual(["first", ""]);
+    expect(suggestionAddedLines("\n")).toEqual([""]);
+    expect(suggestionAddedLines("")).toEqual([]);
   });
 });
 
