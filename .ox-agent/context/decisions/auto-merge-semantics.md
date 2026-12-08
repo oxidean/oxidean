@@ -106,25 +106,37 @@ not publication evidence: a completed-success suite event or a later
 base-push event re-enters landing and recovers finalization.
 
 For an unpublished group, independently verify the exact group head before
-clearing claims or submitting the recovery check. Query the existing check
-suites with this authenticated RPC, replacing the placeholders:
+clearing claims or submitting the recovery check. With every API instance
+stopped, read the check suites straight from the database — the RPC listing
+is unavailable while the API is down and is capped, so it cannot prove
+completeness. Using the `repo_id` returned by the group query above:
 
-```json
-{"procedure":"check.suites.list","input":{"owner":"<OWNER>","name":"<REPO>","head_sha":"<GROUP_HEAD_SHA>","limit":100}}
+```sql
+SELECT id, app, run_id, status, conclusion, created_at, updated_at
+FROM check_suites
+WHERE repository_id = '<REPO_ID>' AND head_sha = '<GROUP_HEAD_SHA>'
+ORDER BY seq;
 ```
 
-`check.suites.list` defaults to 30 suites and caps `limit` at 100 with no
-cursor, so it cannot prove completeness beyond 100 suites — if the group
-head could carry more, treat the listing as inconclusive and investigate
-before replaying.
+This returns every suite on the exact group head with no RPC limit. The
+unpublished-group result must contain at least one suite for
+`<GROUP_HEAD_SHA>`, and every suite must be `completed` with conclusion
+`success` (or `skipped`, matching the queue gate); an empty result is not
+verification. If any suite failed or remains in progress, repair or rerun
+those checks first.
 
-The unpublished-group result must contain at least one suite for
-`<GROUP_HEAD_SHA>`, and every listed suite must be `completed` with
-conclusion `success`; an empty list is not verification. If any listed suite
-failed or remains in progress, repair or rerun those checks first. With every
-API instance stopped, confirm all group members show the same
-`merge_claim_id` in the query above, and use that exact value below. If the
-member claims differ, stop and investigate instead of clearing them.
+Existing suites alone are not sufficient: a merge-group workflow dispatch
+can fail after another workflow was enqueued, leaving an expected check
+with no suite row at all. Before replaying, confirm the suite set covers
+every check the group head was expected to run — compare against the
+workflows and checks enqueued for `<GROUP_HEAD_SHA>` (the `action_runs` /
+`check_runs` rows for that head and the base branch's required contexts).
+A successful suite from one workflow does not prove a missing workflow
+ran; if any expected check has no completed-success suite on the group
+head, repair or rerun it first. Then confirm all group members show the
+same `merge_claim_id` in the query above, and use that exact value below.
+If the member claims differ, stop and investigate instead of clearing
+them.
 
 For any SQL dialect, the operation is:
 
@@ -152,5 +164,14 @@ the landing retries its Git CAS. If the group's `head_sha` is the live base tip
 or an ancestor of it, the retry only finalizes the database rows. If the base
 has moved elsewhere and does not contain the group's `head_sha`, the stale
 group is destroyed and the queued entries are re-formed against the new tip.
-Do not submit the recovery check for a published group, or when the
-unpublished-group verification above is missing, failed, or inconclusive.
+
+The same replay is also the explicit recovery for a published group whose
+Git publication succeeded but whose database finalization failed after the
+last suite event: once Git confirms the group's `head_sha` is on the base,
+submit the completed-success `check.runs.create` above for
+`<GROUP_HEAD_SHA>`. Landing re-enters, recognizes the already-published
+head, and only finalizes the database rows — it does not re-publish, and it
+never uses the claim-clearing SQL, so member claims are released only by
+the normal finalization path. Do not run that SQL for a published group,
+and do not submit the replay when the unpublished-group verification above
+is missing, failed, or inconclusive.
