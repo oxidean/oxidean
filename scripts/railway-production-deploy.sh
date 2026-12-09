@@ -43,6 +43,7 @@ SERVICE_GATEWAY_ID="${RAILWAY_SERVICE_GATEWAY_ID:-864fa81c-6e5d-4939-b33b-85eb43
 HEALTH_URL="${OXIDEAN_PRODUCTION_HEALTH_URL:-https://app.oxidean.dev/health}"
 
 DRY_RUN=0
+DRAIN_API=0
 
 # Canonical deploy order — backends before the edge. runner is deliberately
 # absent: it has never run in the production environment (it deploys only to
@@ -183,6 +184,10 @@ cmd_promote() {
   # return only once every service's new deployment is terminal (dry-run
   # skips it).
   local args=(--environment-id "$ENVIRONMENT_ID" --tag "sha-${sha}" --services "api,web,gateway" --channel-tag production --wait)
+  # Releases whose migrations require a writer drain (e.g. 0112 — see
+  # docs/database.md) must be promoted with --drain-api so the old api
+  # deployment stops before the new binary applies migrations.
+  [[ "$DRAIN_API" == "1" ]] && args+=(--drain-api)
   if [[ "$DRY_RUN" == "1" ]]; then
     args+=(--dry-run)
   fi
@@ -270,9 +275,13 @@ cmd_rollback() {
 usage() {
   cat <<'EOF'
 Usage:
-  railway-production-deploy.sh promote <sha> [--dry-run]
+  railway-production-deploy.sh promote <sha> [--drain-api] [--dry-run]
   railway-production-deploy.sh rollback [--dry-run]
   railway-production-deploy.sh list
+
+  --drain-api   stop the api service's live deployment before the new
+                image rolls — required for releases whose migrations need
+                a writer drain (e.g. 0112, see docs/database.md)
 EOF
 }
 
@@ -285,6 +294,7 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
+      --drain-api) DRAIN_API=1 ;;
       -h | --help)
         usage
         exit 0
