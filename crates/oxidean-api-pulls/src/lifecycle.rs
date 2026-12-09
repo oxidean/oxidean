@@ -436,14 +436,13 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     // is decided — a concurrent ready+enqueue must not interleave with a
     // stale draft write.
     let draft_publication_lock = if req.draft.is_some() {
-        let bare = oxidean_api_core::git::bare_repo_path(
-            &ctx.repos_dir,
-            &accessible.owner_username,
-            &accessible.row.name,
-        )?;
+        // The publication fence is keyed by repository id — a rename
+        // cannot split it between stale and fresh bare coordinates.
+        let fence =
+            oxidean_api_core::git::merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
         Some(
             ctx.git
-                .lock_merge_publications(&bare)
+                .lock_merge_publications(&fence)
                 .await
                 .map_err(|error| {
                     AppError::new(
@@ -493,15 +492,20 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         None
     };
 
+    // Exact source-branch lookup — the same resolver the synchronize and
+    // publication paths use, so a deleted branch cannot resolve through a
+    // nested/tag/raw-oid fallback and a qualified `refs/…` head_ref cannot
+    // diverge between this write and later syncs.
     let new_head_sha = if row.head_repo_id == row.repo_id {
-        resolve_ref_sha(
-            ctx,
+        oxidean_api_core::pull::resolve_branch_sha_at(
+            ctx.git.as_ref(),
+            &ctx.repos_dir,
             &accessible.owner_username,
             &accessible.row.name,
             &row.head_ref,
         )
         .await
-        .unwrap_or_else(|_| row.head_sha.clone())
+        .unwrap_or_else(|| row.head_sha.clone())
     } else {
         row.head_sha.clone()
     };
@@ -524,43 +528,69 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     let fallback_head_sha = new_head_sha.clone();
     let mut synchronized_head_sha: Option<String> = None;
     if head_changed {
-        let (head_auto_merge_disarmed, latest_head_sha) =
-            oxidean_api_core::pull::retry_merge_gate_write(|| async {
-                let resolved_head_sha = if row.head_repo_id == row.repo_id {
-                    // A head ref that vanished after the field commit must
-                    // not fail the whole update — skip head sync and let the
-                    // notifications for the committed fields still run.
-                    resolve_ref_sha(
-                        ctx,
-                        &accessible.owner_username,
-                        &accessible.row.name,
-                        &row.head_ref,
-                    )
-                    .await
-                    .ok()
-                } else {
-                    Some(fallback_head_sha.clone())
-                };
-                let Some(synchronized_head_sha) = resolved_head_sha else {
-                    return Ok((false, None));
-                };
-                match ctx
-                    .db
-                    .update_pull_head_sha(&row.id, &synchronized_head_sha)
-                    .await?
-                {
-                    oxidean_db::PullHeadUpdate::Committed { disarmed } => {
-                        Ok((disarmed, Some(synchronized_head_sha)))
-                    }
-                    // Stored head already equals the resolved tip — no
-                    // head move committed, so no head-move effects.
-                    oxidean_db::PullHeadUpdate::Unchanged => Ok((false, None)),
+        let gate_result = oxidean_api_core::pull::retry_merge_gate_write(|| async {
+            let resolved_head_sha = if row.head_repo_id == row.repo_id {
+                // A head ref that vanished after the field commit must
+                // not fail the whole update — skip head sync and let the
+                // notifications for the committed fields still run.
+                oxidean_api_core::pull::resolve_branch_sha_at(
+                    ctx.git.as_ref(),
+                    &ctx.repos_dir,
+                    &accessible.owner_username,
+                    &accessible.row.name,
+                    &row.head_ref,
+                )
+                .await
+            } else {
+                Some(fallback_head_sha.clone())
+            };
+            let Some(synchronized_head_sha) = resolved_head_sha else {
+                return Ok((false, None));
+            };
+            match ctx
+                .db
+                .update_pull_head_sha(&row.id, &synchronized_head_sha)
+                .await?
+            {
+                oxidean_db::PullHeadUpdate::Committed { disarmed } => {
+                    Ok((disarmed, Some(synchronized_head_sha)))
                 }
-            })
-            .await
-            .map_err(db_err)?;
-        auto_merge_disarmed |= head_auto_merge_disarmed;
-        synchronized_head_sha = latest_head_sha;
+                // Stored head already equals the resolved tip — no
+                // head move committed, so no head-move effects.
+                oxidean_db::PullHeadUpdate::Unchanged => Ok((false, None)),
+            }
+        })
+        .await;
+        match gate_result {
+            Ok((head_auto_merge_disarmed, latest_head_sha)) => {
+                auto_merge_disarmed |= head_auto_merge_disarmed;
+                synchronized_head_sha = latest_head_sha;
+            }
+            Err(error) if error == oxidean_api_core::pull::PULL_MERGE_IN_PROGRESS => {
+                // Title/body/draft (and possibly base) already committed —
+                // do not fail the update for a head refresh blocked by a
+                // live merge publication. The detached worker completes
+                // the head synchronize once the claim clears; the
+                // committed edit still gets its events below.
+                if let Some(committed) = ctx.db.find_pull_by_id(&row.id).await.map_err(db_err)? {
+                    oxidean_api_core::pull::schedule_head_move_synchronize_retry(
+                        ctx.db.clone(),
+                        ctx.repos_dir.clone(),
+                        committed,
+                        accessible.owner_username.clone(),
+                        accessible.row.name.clone(),
+                        accessible.owner_username.clone(),
+                        accessible.row.name.clone(),
+                        fallback_head_sha.clone(),
+                        user.username.clone(),
+                        user.id.clone(),
+                        ctx.env_name.clone(),
+                        oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx),
+                    );
+                }
+            }
+            Err(error) => return Err(db_err(error)),
+        }
     }
     let updated = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if updated.state == "merged" {
@@ -594,6 +624,14 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     if head_changed || base_changed {
         ctx.db
             .mark_pull_line_comments_outdated(&row.id)
+            .await
+            .map_err(db_err)?;
+    }
+    if head_changed {
+        // Complete the shared head-move bookkeeping the push synchronize
+        // path runs — every successful head writer dismisses stale
+        // approvals under the same base-branch protection rule.
+        oxidean_api_core::pull::dismiss_stale_approvals(&ctx.db, &updated)
             .await
             .map_err(db_err)?;
     }
@@ -692,6 +730,26 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         false,
     )
     .await;
+    if head_changed {
+        // `pull_request: synchronize` for Actions — same notify the push
+        // synchronize path emits, so a head move via `pull.update` cannot
+        // leave required synchronize checks unstarted.
+        notify_actions_for_pull(
+            &ctx.db,
+            ctx.git.as_ref(),
+            &ctx.repos_dir,
+            &updated,
+            &accessible.owner_username,
+            &accessible.row.name,
+            &accessible.owner_username,
+            &accessible.row.name,
+            Some(&user.id),
+            oxidean_api_core::actions::events::rpc_caller_is_job_token(ctx),
+            oxidean_api_core::actions::PullRequestAction::Synchronize,
+            false,
+        )
+        .await;
+    }
     // COL-07: a draft→ready flip (or any edit) may open the gate for an
     // armed pull — re-evaluate and merge if it now passes.
     {

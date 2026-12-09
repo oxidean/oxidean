@@ -288,9 +288,12 @@ async fn form_group_once(
     actor: Option<&UserRow>,
 ) -> Result<FormGroupAttempt, AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    // The publication fence is keyed by repository id — a rename cannot
+    // split it between stale and fresh bare coordinates.
+    let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
     let _publication_lock = deps
         .git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     if deps
@@ -531,10 +534,12 @@ pub async fn remove_entry(
     sender_login: &str,
     sender_id: &str,
 ) -> Result<MergeQueueEntryRow, AppError> {
-    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    // The publication fence is keyed by repository id — a rename cannot
+    // split it between stale and fresh bare coordinates.
+    let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
     let publication_lock = deps
         .git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     let entry = deps
@@ -598,10 +603,12 @@ async fn destroy_group_contents(
     group: &MergeGroupRow,
     keep_entries: bool,
 ) -> Result<bool, AppError> {
-    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    // The publication fence is keyed by repository id — a rename cannot
+    // split it between stale and fresh bare coordinates.
+    let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
     let _publication_lock = deps
         .git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     destroy_group_contents_locked(deps, scope, group, keep_entries).await
@@ -710,10 +717,13 @@ async fn land_group_with_mode(
     mode: LandingMode,
 ) -> Result<(), AppError> {
     let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    // The publication fence is keyed by repository id — a rename cannot
+    // split it between stale and fresh bare coordinates.
+    let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
     let base_ref = format!("refs/heads/{}", group.base_ref);
     let publication_lock = deps
         .git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
     let current_group = deps.db.find_merge_group(&group.id).await.map_err(db_err)?;
@@ -1266,10 +1276,12 @@ pub async fn dequeue_entry_for_draft_transition(
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        // The publication fence is keyed by repository id — a rename
+        // cannot split it between stale and fresh bare coordinates.
+        let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
         let publication_lock = deps
             .git
-            .lock_merge_publications(&bare)
+            .lock_merge_publications(&fence)
             .await
             .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
         let Some(current_pull) = deps.db.find_pull_by_id(&pull.id).await.map_err(db_err)? else {
@@ -1352,10 +1364,12 @@ pub async fn dequeue_entry_for_pull(
         let Some(scope) = repo_coords(&deps.db, repo_id).await else {
             return Ok(());
         };
-        let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+        // The publication fence is keyed by repository id — a rename
+        // cannot split it between stale and fresh bare coordinates.
+        let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
         let publication_lock = deps
             .git
-            .lock_merge_publications(&bare)
+            .lock_merge_publications(&fence)
             .await
             .map_err(|error| invalid(&format!("merge queue publication fence failed: {error}")))?;
         let Some(entry) = deps

@@ -9,7 +9,7 @@ use oxidean_db::BranchProtectionRuleRow;
 use uuid::Uuid;
 
 use oxidean_api_core::auth::gate::require_verified;
-use oxidean_api_core::git::bare_repo_path;
+use oxidean_api_core::git::merge_publication_fence_dir;
 use oxidean_api_core::repo::{resolve_repo_for_admin, AccessibleRepo};
 use oxidean_api_core::rpc::RpcCtx;
 use oxidean_git::backend::MergePublicationLock;
@@ -124,25 +124,19 @@ pub async fn list(
 /// publisher re-reads the effective rule under `lock_merge_publications`
 /// immediately before pushing, so a rule change must not commit inside that
 /// window — holding the same flock across the DB write makes the re-read
-/// authoritative. `None` when the bare repo is not on disk (no publication
-/// can run against it anyway). The guard must be dropped before calling
-/// `auto_merge::maybe_fire_for_repo`, which acquires the same lock.
+/// authoritative. The fence is keyed by repository id, not the bare path:
+/// `resolve_repo_for_admin` snapshots owner/name, and a rename or transfer
+/// can move the bare directory before this lock is taken — a path-keyed
+/// lock would then exclude a different file than the publisher holds. The
+/// guard must be dropped before calling `auto_merge::maybe_fire_for_repo`,
+/// which acquires the same lock.
 async fn protection_write_lock(
     ctx: &RpcCtx,
     accessible: &AccessibleRepo,
 ) -> Result<Option<Box<dyn MergePublicationLock>>, AppError> {
-    let Ok(bare) = bare_repo_path(
-        &ctx.repos_dir,
-        &accessible.owner_username,
-        &accessible.row.name,
-    ) else {
-        return Ok(None);
-    };
-    if !bare.is_dir() {
-        return Ok(None);
-    }
+    let fence = merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
     ctx.git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map(Some)
         .map_err(|error| {

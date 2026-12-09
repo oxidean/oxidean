@@ -2052,8 +2052,9 @@ async fn noop_merge_rejection_propagates_and_recovery_retires_claim() {
     .await
     .unwrap_err();
     assert_eq!(err.code, "pull.merge_queue_required");
-    // Nothing landed — the pull stays open and the claim is retained for
-    // recovery rather than finalized as a merge that never passed the gate.
+    // Nothing landed — the pull stays open. The rejection was definitive
+    // (the publish fence re-read protection before any push ran), so the
+    // claim is released rather than retained for recovery.
     let after = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
     assert_eq!(after.state, "open");
     assert!(t
@@ -2061,20 +2062,14 @@ async fn noop_merge_rejection_propagates_and_recovery_retires_claim() {
         .find_pull_merge_publication(&row.id)
         .await
         .unwrap()
-        .is_some());
-    // Recovery re-validates the gate for the no-op candidate and retires it.
+        .is_none());
+    // Recovery has nothing left to retire.
     assert_eq!(
         oxidean_api::pull::merge_exec::recover_pending_publication(&deps, &scope, &row)
             .await
             .unwrap(),
         None
     );
-    assert!(t
-        .db
-        .find_pull_merge_publication(&row.id)
-        .await
-        .unwrap()
-        .is_none());
     let final_pull = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
     assert_eq!(final_pull.state, "open");
     assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), feature_sha);
@@ -2403,7 +2398,30 @@ async fn noop_publication_blocks_differently_shaped_merge_request() {
             .unwrap()
             .unwrap();
     let bare = t.bare("noopblock", "core");
+    // Real no-op: fast-forward main onto the feature tip so the head is
+    // already contained, then prepare an actual merge-commit candidate —
+    // preparation must return the unchanged base sha.
+    let feature_sha = row.head_sha.clone();
+    t.git
+        .update_ref(&bare, "refs/heads/main", &feature_sha)
+        .await
+        .unwrap();
     let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let prepared_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &row.head_sha,
+            "Merge pull request",
+            "merge",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared_sha, base_sha, "contained head prepares a no-op");
     let scope = oxidean_api::merge_queue::QueueScope {
         owner: "noopblock".into(),
         name: "core".into(),
@@ -2411,7 +2429,6 @@ async fn noop_publication_blocks_differently_shaped_merge_request() {
         repo_id: repository_id.clone(),
         description: String::new(),
     };
-    let claim_id = uuid::Uuid::new_v4().to_string();
     let actor = oxidean_api::pull::merge_exec::MergeActor {
         id: &uid,
         login: "noopblock",
@@ -2445,7 +2462,7 @@ async fn noop_publication_blocks_differently_shaped_merge_request() {
     // No-op candidate: the prepared result IS the base tip.
     assert!(t
         .db
-        .set_pull_merge_publication_sha(&row.id, &claim_id, &base_sha)
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &prepared_sha)
         .await
         .unwrap());
 
@@ -2495,7 +2512,30 @@ async fn noop_recovery_propagates_publish_error_and_retries() {
             .unwrap()
             .unwrap();
     let bare = t.bare("nooprecovery", "core");
+    // Real no-op: fast-forward main onto the feature tip so the head is
+    // already contained, then prepare an actual merge-commit candidate —
+    // preparation must return the unchanged base sha.
+    let feature_sha = row.head_sha.clone();
+    t.git
+        .update_ref(&bare, "refs/heads/main", &feature_sha)
+        .await
+        .unwrap();
     let base_sha = t.git.rev_parse(&bare, "main").await.unwrap();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let prepared_sha = t
+        .git
+        .prepare_merge_at_base(
+            &bare,
+            "main",
+            &base_sha,
+            &row.head_sha,
+            "Merge pull request",
+            "merge",
+            &claim_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared_sha, base_sha, "contained head prepares a no-op");
     let scope = oxidean_api::merge_queue::QueueScope {
         owner: "nooprecovery".into(),
         name: "core".into(),
@@ -2503,7 +2543,6 @@ async fn noop_recovery_propagates_publish_error_and_retries() {
         repo_id: repository_id.clone(),
         description: String::new(),
     };
-    let claim_id = uuid::Uuid::new_v4().to_string();
     let actor = oxidean_api::pull::merge_exec::MergeActor {
         id: &uid,
         login: "nooprecovery",
@@ -2536,7 +2575,7 @@ async fn noop_recovery_propagates_publish_error_and_retries() {
         .unwrap());
     assert!(t
         .db
-        .set_pull_merge_publication_sha(&row.id, &claim_id, &base_sha)
+        .set_pull_merge_publication_sha(&row.id, &claim_id, &prepared_sha)
         .await
         .unwrap());
 
@@ -2593,8 +2632,12 @@ async fn branch_protection_write_waits_for_merge_publication_lock() {
     let t = test_app().await;
     let (cookie, uid) = seed(&t, "protlock@ex.com", "protlock", "core").await;
     let _pr = open_pr(&t, &cookie, "protlock", "core").await;
-    let bare = t.bare("protlock", "core");
-    let publication_lock = t.git.lock_merge_publications(&bare).await.unwrap();
+    // The fence is keyed by repository id, matching every publisher.
+    let fence = oxidean_api::git::merge_publication_fence_dir(
+        &t.repos_dir,
+        &repo_id(&t, &uid, "core").await,
+    );
+    let publication_lock = t.git.lock_merge_publications(&fence).await.unwrap();
 
     let app = t.app.clone();
     let cookie = cookie.clone();
@@ -2839,7 +2882,7 @@ async fn publication_rechecks_full_gate_under_lock() {
 }
 
 /// Executor-level coverage for gate drift: `execute` surfaces the blocked
-/// publication as `pull.merge_failed`, releases the claim so the pull is
+/// publication's specific gate error, releases the claim so the pull is
 /// not wedged, and leaves the base untouched.
 #[tokio::test]
 async fn execute_reports_gate_drift_and_releases_claim() {
@@ -2901,7 +2944,9 @@ async fn execute_reports_gate_drift_and_releases_claim() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.code, "pull.merge_failed");
+    // The under-fence gate re-check rejects before any push runs, so the
+    // specific gate code surfaces instead of a generic merge_failed.
+    assert_eq!(err.code, "pull.merge_blocked");
     assert_eq!(t.git.rev_parse(&bare, "main").await.unwrap(), base_sha);
     let after = t.db.find_pull_by_id(&row.id).await.unwrap().unwrap();
     assert_eq!(after.state, "open");

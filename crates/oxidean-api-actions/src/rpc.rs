@@ -2805,16 +2805,36 @@ pub async fn rerun_run(
             ));
         }
     }
-    let reset_jobs = ctx
-        .db
-        .requeue_action_run(
-            &req.run_id,
-            req.failed_only.unwrap_or(false),
-            req.job_id.as_deref(),
-            req.debug.unwrap_or(false),
-        )
-        .await
-        .map_err(db_err)?;
+    // Serialize the status reset with in-flight merge publications: a
+    // rerun flips the run's commit statuses back to pending, which could
+    // land after the merge gate read them green but before the prepared
+    // push. The publisher re-reads the full gate under this same
+    // repository-id fence immediately before pushing, so holding it across
+    // the requeue makes that read authoritative — either the reset commits
+    // first (the gate sees pending and blocks) or the merge lands first.
+    let reset_jobs = {
+        let fence =
+            oxidean_api_core::git::merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
+        let _publication_lock = ctx
+            .git
+            .lock_merge_publications(&fence)
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "repo.actions.internal",
+                    format!("merge publication fence failed: {error}"),
+                )
+            })?;
+        ctx.db
+            .requeue_action_run(
+                &req.run_id,
+                req.failed_only.unwrap_or(false),
+                req.job_id.as_deref(),
+                req.debug.unwrap_or(false),
+            )
+            .await
+            .map_err(db_err)?
+    };
     // Rerun replaces the prior attempt's state: drop each reset job's stored
     // log (plain + compressed-at-rest) so the new attempt starts empty, and
     // revoke the dead attempt's job tokens so a lingering runner cannot

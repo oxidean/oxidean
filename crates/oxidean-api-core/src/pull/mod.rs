@@ -130,6 +130,39 @@ pub async fn notify_actions_for_pull(
     crate::actions::notify_pull_request_actions(db, git, &event).await;
 }
 
+/// Dismiss approvals recorded against a different head when the base
+/// branch protection requires it. Shared by the push synchronize path and
+/// `pull.update`'s head move so every head writer completes the same
+/// stale-review bookkeeping. Each approval is compared against the pull's
+/// *current* stored head — re-read per review so a delayed caller cannot
+/// dismiss a newer head's approval.
+pub async fn dismiss_stale_approvals(db: &Database, pull: &PullRow) -> Result<(), String> {
+    let eff = protection::effective_for_branch(db, &pull.repo_id, &pull.base_ref)
+        .await
+        .map_err(|e| e.message)?;
+    if !eff.dismiss_stale_reviews {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
+        for r in reviews {
+            let current_head = db
+                .find_pull_by_id(&pull.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|current| current.head_sha)
+                .unwrap_or_else(|| pull.head_sha.clone());
+            if r.state == "approved" && r.commit_sha.as_deref() != Some(current_head.as_str()) {
+                let _ = db
+                    .dismiss_pull_review(&r.id, Some("New commits pushed to the head branch"), &now)
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn emit_pull_event(
     ctx: &RpcCtx,
     accessible: &crate::repo::AccessibleRepo,
@@ -313,7 +346,19 @@ pub async fn resolve_branch_sha_at(
     let path = bare_repo_path(repos_dir, owner, repo_name).ok()?;
     let refs = git.list_refs(&path).await.ok()?;
     let want = format!("refs/heads/{refname}");
-    pick_exact_ref_oid(&refs, &want).map(str::to_string)
+    pick_exact_ref_oid(&refs, &want)
+        .or_else(|| {
+            // Rows written before qualified input was rejected at creation
+            // can store a full `refs/…` value that was resolved literally
+            // back then. Resolve it literally only when no
+            // `refs/heads/`-nested branch claims the name first, so new
+            // short-name semantics always win.
+            refname
+                .starts_with("refs/")
+                .then(|| pick_exact_ref_oid(&refs, refname))
+                .flatten()
+        })
+        .map(str::to_string)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,8 +523,12 @@ pub async fn sync_open_pulls_for_head_branch(
 /// claim clears; bounded by the stale-claim horizon so a dead claim cannot
 /// retry forever. Uses a fresh `CliGitBackend` — production callers all run
 /// on the CLI backend, and this path only fires after a real 300s timeout.
+///
+/// This worker is the sole retry owner: it reuses its original deadline and
+/// the inner synchronize runs with `detached = true`, so a timed-out retry
+/// never spawns a successor worker.
 #[allow(clippy::too_many_arguments)]
-fn schedule_head_move_synchronize_retry(
+pub fn schedule_head_move_synchronize_retry(
     db: Database,
     repos_dir: std::path::PathBuf,
     pull: PullRow,
@@ -506,7 +555,7 @@ fn schedule_head_move_synchronize_retry(
                 return;
             }
             let git = CliGitBackend::new();
-            match synchronize_pull_after_head_move(
+            match synchronize_pull_after_head_move_inner(
                 &db,
                 &repos_dir,
                 &git,
@@ -520,6 +569,7 @@ fn schedule_head_move_synchronize_retry(
                 &actor_id,
                 &env_name,
                 job_token_actor,
+                true,
             )
             .await
             {
@@ -565,6 +615,47 @@ pub async fn synchronize_pull_after_head_move(
     // GITHUB_TOKEN parity — token-caused head moves never start runs.
     job_token_actor: bool,
 ) -> Result<PullRow, String> {
+    synchronize_pull_after_head_move_inner(
+        db,
+        repos_dir,
+        git,
+        pull,
+        base_owner,
+        base_name,
+        head_owner,
+        head_name,
+        new_head_sha,
+        actor_login,
+        actor_id,
+        env_name,
+        job_token_actor,
+        false,
+    )
+    .await
+}
+
+/// `detached` marks the retry worker's own invocation: it is the sole retry
+/// owner, so claim-blocked outcomes return `PULL_MERGE_IN_PROGRESS` for the
+/// worker's loop to retry under its original deadline instead of scheduling
+/// a successor worker.
+#[allow(clippy::too_many_arguments)]
+async fn synchronize_pull_after_head_move_inner(
+    db: &Database,
+    repos_dir: &Path,
+    git: &dyn GitBackend,
+    pull: &PullRow,
+    base_owner: &str,
+    base_name: &str,
+    head_owner: &str,
+    head_name: &str,
+    new_head_sha: &str,
+    actor_login: &str,
+    actor_id: &str,
+    env_name: &str,
+    // GITHUB_TOKEN parity — token-caused head moves never start runs.
+    job_token_actor: bool,
+    detached: bool,
+) -> Result<PullRow, String> {
     let mut pull = pull.clone();
     if pull.head_sha == new_head_sha {
         return Ok(pull);
@@ -605,7 +696,28 @@ pub async fn synchronize_pull_after_head_move(
             break;
         }
         if tokio::time::Instant::now() >= base_refresh_deadline {
-            return Err("timed out waiting to refresh pull base SHA".into());
+            // Same recovery as the head-write timeout below: a merge claim
+            // blocked the base refresh for the whole budget. Foreground
+            // callers hand off to the detached retry worker; the worker
+            // itself just reports the in-progress outcome so its own loop
+            // retries under the original deadline.
+            if !detached {
+                schedule_head_move_synchronize_retry(
+                    db.clone(),
+                    repos_dir.to_path_buf(),
+                    pull.clone(),
+                    base_owner.to_string(),
+                    base_name.to_string(),
+                    head_owner.to_string(),
+                    head_name.to_string(),
+                    new_head_sha.to_string(),
+                    actor_login.to_string(),
+                    actor_id.to_string(),
+                    env_name.to_string(),
+                    job_token_actor,
+                );
+            }
+            return Err(PULL_MERGE_IN_PROGRESS.to_string());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -623,6 +735,14 @@ pub async fn synchronize_pull_after_head_move(
                 .unwrap_or_else(|| pull.head_sha.clone());
             return Ok((false, stored, false));
         };
+        // This synchronize is tied to the head move that produced
+        // `new_head_sha`: if the live tip already moved past it, a newer
+        // push owns the head write and its effects — writing `resolved`
+        // here would emit synchronize bookkeeping for a head this
+        // callback did not produce.
+        if resolved != new_head_sha {
+            return Ok((false, resolved, false));
+        }
         match db.update_pull_head_sha(&pull.id, &resolved).await? {
             oxidean_db::PullHeadUpdate::Committed { disarmed } => Ok((disarmed, resolved, true)),
             // The stored head already equals the live tip (a delayed
@@ -638,23 +758,26 @@ pub async fn synchronize_pull_after_head_move(
             // A live merge publication can hold the claim far longer than
             // the gate-write budget (large repos, no overall publish
             // timeout). Failing here would leave `head_sha` stale until
-            // the next push — schedule a detached retry that re-runs the
-            // synchronize once the claim clears instead of blocking this
-            // post-push hook any longer.
-            schedule_head_move_synchronize_retry(
-                db.clone(),
-                repos_dir.to_path_buf(),
-                pull.clone(),
-                base_owner.to_string(),
-                base_name.to_string(),
-                head_owner.to_string(),
-                head_name.to_string(),
-                new_head_sha.to_string(),
-                actor_login.to_string(),
-                actor_id.to_string(),
-                env_name.to_string(),
-                job_token_actor,
-            );
+            // the next push — a foreground caller schedules the detached
+            // retry that re-runs the synchronize once the claim clears;
+            // the retry worker itself is the sole owner and just reports
+            // the outcome for its own loop to retry under its deadline.
+            if !detached {
+                schedule_head_move_synchronize_retry(
+                    db.clone(),
+                    repos_dir.to_path_buf(),
+                    pull.clone(),
+                    base_owner.to_string(),
+                    base_name.to_string(),
+                    head_owner.to_string(),
+                    head_name.to_string(),
+                    new_head_sha.to_string(),
+                    actor_login.to_string(),
+                    actor_id.to_string(),
+                    env_name.to_string(),
+                    job_token_actor,
+                );
+            }
             return Err(error);
         }
         Err(error) => return Err(error),
@@ -716,37 +839,7 @@ pub async fn synchronize_pull_after_head_move(
         }
     }
     let _ = db.mark_pull_line_comments_outdated(&pull.id).await;
-
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let eff = protection::effective_for_branch(db, &pull.repo_id, &pull.base_ref)
-        .await
-        .map_err(|e| e.message)?;
-    if eff.dismiss_stale_reviews {
-        if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
-            for r in reviews {
-                // A newer head may have been synchronized after this
-                // callback resolved `latest_head_sha` — compare each
-                // approval against the pull's current stored head so an
-                // older callback cannot dismiss a newer head's approval.
-                let current_head = db
-                    .find_pull_by_id(&pull.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|current| current.head_sha)
-                    .unwrap_or_else(|| latest_head_sha.clone());
-                if r.state == "approved" && r.commit_sha.as_deref() != Some(current_head.as_str()) {
-                    let _ = db
-                        .dismiss_pull_review(
-                            &r.id,
-                            Some("New commits pushed to the head branch"),
-                            &now,
-                        )
-                        .await;
-                }
-            }
-        }
-    }
+    dismiss_stale_approvals(db, &pull).await?;
 
     let updated = db
         .find_pull_by_repo_number(&pull.repo_id, pull.number)
@@ -839,7 +932,11 @@ pub fn validate_ref_name(name: &str, field: &str) -> Result<String, AppError> {
             format!("{field} is required"),
         ));
     }
-    if t.contains('\0') || t.contains("..") {
+    if t.contains('\0') || t.contains("..") || t.starts_with("refs/") {
+        // `refs/`-qualified input is rejected: stored refs are always short
+        // branch names and every resolver prepends `refs/heads/`
+        // unconditionally, so a qualified value would resolve one branch
+        // at creation and a different (usually missing) one at sync.
         return Err(AppError::new("rpc.bad_input", format!("invalid {field}")));
     }
     Ok(t.to_string())

@@ -155,9 +155,13 @@ pub async fn enqueue(
         &accessible.owner_username,
         &accessible.row.name,
     )?;
+    // The publication fence is keyed by repository id — `resolve_capability`
+    // snapshots owner/name, and a rename cannot split the fence.
+    let fence =
+        oxidean_api_core::git::merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
     let publication_lock = ctx
         .git
-        .lock_merge_publications(&bare)
+        .lock_merge_publications(&fence)
         .await
         .map_err(|error| {
             AppError::new(

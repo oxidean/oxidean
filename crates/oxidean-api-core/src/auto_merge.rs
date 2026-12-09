@@ -30,14 +30,10 @@ pub async fn release_claim_and_retry_queue(
     row: &PullRow,
     claim_id: &str,
 ) {
-    let path = match crate::git::bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name) {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::error!(pull = %row.id, error = %error.message, "merge publication path failed; retaining claim");
-            return;
-        }
-    };
-    let publication_lock = match deps.git.lock_merge_publications(&path).await {
+    // The publication fence is keyed by repository id — a rename cannot
+    // split it between stale and fresh bare coordinates.
+    let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
+    let publication_lock = match deps.git.lock_merge_publications(&fence).await {
         Ok(lock) => lock,
         Err(error) => {
             tracing::error!(pull = %row.id, error = %error, "merge publication fence failed; retaining claim");
