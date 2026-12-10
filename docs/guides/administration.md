@@ -95,3 +95,9 @@ Invite issuance is capped per scope: **20 issued per hour** (counted cumulativel
 ## Auditing the instance
 
 Admins leave their own trail: every `admin.*` mutation, invite create/revoke/accept, and auth event lands in `audit_events` and is visible in the acting user's activity feed — there is no way to act silently. The feed is per-user; there is no global audit listing UI (query `audit_events` directly, or use `admin.users.getActivity` per user).
+
+## Notification email
+
+In-app notifications always work; outbound email is opt-in per instance. Set `OXIDEAN_NOTIFY_EMAIL_ENABLED=true` to also email recipients (primary verified address only) when issue/PR activity notifies them — watched repos, assignments, mentions. Private-repo read access is re-checked at send time, and notification rows are still created when mail is off.
+
+Provider selection reuses the auth-mail configuration: `OXIDEAN_RESEND_API_KEY` (Resend) wins, else `OXIDEAN_SMTP_URL` (SMTP via lettre), else the `log` provider — which writes each recipient, subject, and body (including repo names and issue/PR titles) to application logs. Configure SMTP or Resend before enabling on a real instance. `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables sending without affecting auth mail. See [CONFIGURATION.md](../CONFIGURATION.md).
