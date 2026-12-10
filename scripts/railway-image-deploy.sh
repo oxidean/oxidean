@@ -272,7 +272,7 @@ drain_api_service() {
       --arg projectId "$PROJECT_ID" \
       --arg environmentId "$env_id" \
       --arg serviceId "$SERVICE_API_ID" \
-      '{input:{projectId:$projectId, environmentId:$environmentId, serviceId:$serviceId, status:{successfulOnly:true}}, first:5}')"
+      '{input:{projectId:$projectId, environmentId:$environmentId, serviceId:$serviceId, status:{in:["SUCCESS"]}}, first:5}')"
   )" || die "drain api: could not list api deployments"
   dep_id="$(echo "$raw" | jq -r '.data.deployments.edges[0].node.id // empty')"
   if [[ -z "$dep_id" ]]; then
@@ -287,40 +287,27 @@ drain_api_service() {
   ' "$(jq -n --arg id "$dep_id" '{id:$id}')" >/dev/null \
     || die "drain api: deploymentStop failed for ${dep_id:0:8}…"
 
-  # Best-effort termination check: `deploymentStopped` is not part of the
-  # documented deployment field set, so probe once — when the API does not
-  # expose it we cannot verify quiescence and settle for a fixed window.
+  # `deploymentStop` is asynchronous; Railway exposes `deploymentStopped`
+  # on the deployment, so the drain is only complete once that field reports
+  # true. Query failures are retried inside the same deadline — a transient
+  # API error must not be mistaken for a confirmed stop.
   local probe deadline
-  probe="$(
-    railway_gql '
-      query($id: String!) {
-        deployment(id: $id) { deploymentStopped }
-      }
-    ' "$(jq -n --arg id "$dep_id" '{id:$id}')" 2>/dev/null
-  )" || probe=""
-  if [[ -n "$probe" ]]; then
-    deadline=$((SECONDS + 180))
-    while (( SECONDS < deadline )); do
-      if echo "$probe" | jq -e '.data.deployment.deploymentStopped == true' >/dev/null 2>&1; then
-        echo "drain api: deployment ${dep_id:0:8}… reports stopped"
-        return 0
-      fi
-      sleep 10
-      probe="$(
-        railway_gql '
-          query($id: String!) {
-            deployment(id: $id) { deploymentStopped }
-          }
-        ' "$(jq -n --arg id "$dep_id" '{id:$id}')" 2>/dev/null
-      )" || probe=""
-      [[ -z "$probe" ]] && break
-    done
-    if [[ -n "$probe" ]]; then
-      die "drain api: deployment ${dep_id:0:8}… did not report stopped within 180s — old writers may still be live; refusing to roll migration-bearing images past them"
+  deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    probe="$(
+      railway_gql '
+        query($id: String!) {
+          deployment(id: $id) { deploymentStopped }
+        }
+      ' "$(jq -n --arg id "$dep_id" '{id:$id}')" 2>/dev/null
+    )" || probe=""
+    if [[ -n "$probe" ]] && echo "$probe" | jq -e '.data.deployment.deploymentStopped == true' >/dev/null 2>&1; then
+      echo "drain api: deployment ${dep_id:0:8}… reports stopped"
+      return 0
     fi
-  fi
-  echo "drain api: no termination signal exposed — settling 15s for in-flight writers to finish" >&2
-  sleep 15
+    sleep 10
+  done
+  die "drain api: deployment ${dep_id:0:8}… did not report stopped within 180s — old writers may still be live; refusing to roll migration-bearing images past them"
 }
 
 update_service_image() {
