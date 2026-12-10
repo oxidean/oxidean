@@ -98,6 +98,7 @@ List all Make targets with `make help`.
 - [CONFIGURATION.md](CONFIGURATION.md) — environment variables and Compose overlays
 - [SELF-HOSTING.md](SELF-HOSTING.md) — self-host a real instance from published images (`deploy/selfhost/`)
 - [guides/administration.md](guides/administration.md) — administering users, sessions, and invites
+- [guides/collaboration.md](guides/collaboration.md) — org teams, CODEOWNERS, merge queue & auto-merge, suggested changes
 - [dev-auth.md](dev-auth.md) — Mailpit, OIDC mock, and Resend/WorkOS stubs (`make up-dev-auth`)
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system layout and request path
 - [database.md](database.md) — migrations and dialect switching
