@@ -146,14 +146,13 @@ pub async fn dismiss_stale_approvals(db: &Database, pull: &PullRow) -> Result<()
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
         for r in reviews {
-            let current_head = db
-                .find_pull_by_id(&pull.id)
-                .await
-                .ok()
-                .flatten()
-                .map(|current| current.head_sha)
-                .unwrap_or_else(|| pull.head_sha.clone());
-            if r.state == "approved" && r.commit_sha.as_deref() != Some(current_head.as_str()) {
+            // An unreadable current head is "unknown", not the snapshot
+            // `pull` was built from — dismissing on it could retire an
+            // approval that already matches the live head.
+            let Ok(Some(current)) = db.find_pull_by_id(&pull.id).await else {
+                continue;
+            };
+            if r.state == "approved" && r.commit_sha.as_deref() != Some(current.head_sha.as_str()) {
                 let _ = db
                     .dismiss_pull_review(&r.id, Some("New commits pushed to the head branch"), &now)
                     .await;
@@ -971,6 +970,42 @@ pub async fn resolve_ref_sha(
         .ok_or_else(|| AppError::new("pull.ref_not_found", format!("ref not found: {refname}")))
 }
 
+/// Resolve `pull.create`'s head input to the `(branch, sha)` pair to
+/// store. Head synchronization and publication only honor the literal
+/// `refs/heads/<name>` branch, so a `/`-suffixed alias (`topic` matching
+/// `aaa/topic`) must be stored under the real branch name or the pull
+/// could never synchronize. An exact `refs/heads/<name>` match keeps the
+/// input name; anything else falls back to [`resolve_ref_sha`].
+async fn resolve_head_branch(
+    ctx: &RpcCtx,
+    owner: &str,
+    repo_name: &str,
+    head_ref: &str,
+) -> Result<(String, String), AppError> {
+    let path = bare_repo_path(&ctx.repos_dir, owner, repo_name)?;
+    let refs =
+        ctx.git.list_refs(&path).await.map_err(|e| {
+            AppError::new("pull.ref_not_found", format!("could not list refs: {e}"))
+        })?;
+    let want = format!("refs/heads/{head_ref}");
+    if let Some(reference) = refs.iter().find(|r| r.name == want) {
+        return Ok((head_ref.to_string(), reference.oid.clone()));
+    }
+    if let Some(reference) = refs
+        .iter()
+        .find(|r| r.name.starts_with("refs/heads/") && r.name.ends_with(&format!("/{head_ref}")))
+    {
+        let branch = reference
+            .name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(reference.name.as_str())
+            .to_string();
+        return Ok((branch, reference.oid.clone()));
+    }
+    let sha = resolve_ref_sha(ctx, owner, repo_name, head_ref).await?;
+    Ok((head_ref.to_string(), sha))
+}
+
 pub struct PullEnrichment {
     usernames: std::collections::HashMap<String, String>,
     head_repos: std::collections::HashMap<String, oxidean_db::RepositoryRow>,
@@ -1396,7 +1431,8 @@ pub async fn create(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         &base_ref,
     )
     .await?;
-    let head_sha = resolve_ref_sha(ctx, &head_owner_slug, &head_repo_name, &head_ref).await?;
+    let (head_ref, head_sha) =
+        resolve_head_branch(ctx, &head_owner_slug, &head_repo_name, &head_ref).await?;
 
     if base_ref == head_ref && accessible.row.id == head_repo_id && base_sha == head_sha {
         return Err(AppError::new(
