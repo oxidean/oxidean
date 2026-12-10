@@ -1155,6 +1155,33 @@ async fn land_group_with_mode(
     Ok(())
 }
 
+/// Whether the group's tested head is already contained in the base — the
+/// same publication test [`land_group_with_mode`] runs under the fence, used
+/// here to decide if a suite completion must recover instead of resolve.
+async fn group_head_published(
+    deps: &MqDeps,
+    scope: &QueueScope,
+    group: &MergeGroupRow,
+) -> Result<bool, AppError> {
+    let bare = bare_repo_path(&deps.repos_dir, &scope.owner, &scope.name)?;
+    let base_ref = format!("refs/heads/{}", group.base_ref);
+    let base_tip = deps
+        .git
+        .rev_parse(&bare, &base_ref)
+        .await
+        .map_err(|error| invalid(&format!("read queue base before suite resolution: {error}")))?;
+    if base_tip == group.head_sha {
+        return Ok(true);
+    }
+    if base_tip == group.base_sha {
+        return Ok(false);
+    }
+    deps.git
+        .is_ancestor(&bare, &group.head_sha, &base_tip)
+        .await
+        .map_err(|error| invalid(&format!("check queue landing ancestry: {error}")))
+}
+
 /// Check-suite completion seam — [`crate::check`] calls this whenever a
 /// suite rolls `completed`. A `checking` group resolves only once *every*
 /// suite on its head finishes (GitHub requires the whole group check set):
@@ -1179,6 +1206,32 @@ pub async fn after_suite_completed(
     let Some(scope) = repo_coords(&deps.db, suite_repo_id).await else {
         return;
     };
+    // A group whose tested head already landed (Git published but the DB
+    // finalization failed) must finalize, not tear down — even when the
+    // newest suite summary is no longer green. Only run the recovery pass
+    // when the base actually contains the group head; the unpublished path
+    // keeps its suite-driven land/destroy decision below.
+    match group_head_published(deps, &scope, &group).await {
+        Ok(true) => {
+            if let Err(error) = resolve_group_after_base_push(deps, &scope, &group).await {
+                tracing::warn!(
+                    error = %error.message,
+                    head_sha = suite_head_sha,
+                    "merge queue published-group recovery failed (soft-fail)"
+                );
+            }
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error.message,
+                head_sha = suite_head_sha,
+                "merge queue published-group check failed (soft-fail)"
+            );
+            return;
+        }
+    }
     let (total, incomplete, unsuccessful) = match deps
         .db
         .summarize_check_suites(suite_repo_id, suite_head_sha)
