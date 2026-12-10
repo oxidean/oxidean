@@ -64,11 +64,14 @@ railway_gql() {
   auth_line="$(railway_auth_header)" || return 1
   payload="$(jq -n --arg q "$query" --argjson v "$variables_json" '{query: $q, variables: $v}')"
   local raw
+  local -a curl_args=(-sS "$(railway_api_url)" -H "Content-Type: application/json" --config <(printf '%s' "$auth_line") -d @-)
+  # Optional per-call bound (seconds) — callers with a deadline set
+  # RAILWAY_GQL_TIMEOUT so a stalled request cannot outlive it.
+  if [[ -n "${RAILWAY_GQL_TIMEOUT:-}" ]]; then
+    curl_args+=(--max-time "$RAILWAY_GQL_TIMEOUT")
+  fi
   raw="$(
-    printf '%s' "$payload" | curl -sS "$(railway_api_url)" \
-      -H "Content-Type: application/json" \
-      --config <(printf '%s' "$auth_line") \
-      -d @-
+    printf '%s' "$payload" | curl "${curl_args[@]}"
   )" || { echo "error: Railway GraphQL request failed" >&2; return 1; }
   if echo "$raw" | jq -e '.errors? | select(length > 0)' >/dev/null 2>&1; then
     echo "$raw" | jq '.' >&2

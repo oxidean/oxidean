@@ -18,8 +18,8 @@
 #                       `Project-Access-Token` header (scoped to one
 #                       environment; recommended for CI).
 #   RAILWAY_API_TOKEN   Railway *account/workspace* token — sent via
-#                       `Authorization: Bearer`.
-#   ~/.railway/config.json  CLI login access token — `Authorization: Bearer`.
+#                       `Authorization: ***
+#   ~/.railway/config.json  CLI login access token — `Authorization: ***
 #
 # Env overrides (defaults = Oxidean Cloud production):
 #   RAILWAY_PROJECT_ID, RAILWAY_ENVIRONMENT_ID
@@ -183,13 +183,16 @@ current_api_deployed_commit() {
 
 release_requires_api_writer_drain() {
   local target="$1" current
-  command -v git >/dev/null 2>&1 || return 1
+  if ! command -v git >/dev/null 2>&1; then
+    echo "promote: git unavailable — cannot verify drain-requiring migrations; enabling --drain-api" >&2
+    return 0
+  fi
   if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
     git fetch --quiet origin main >/dev/null 2>&1 || true
   fi
   if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
-    echo "promote: cannot inspect ${target:0:12} for drain-requiring migrations — pass --drain-api if this release needs it" >&2
-    return 1
+    echo "promote: cannot inspect ${target:0:12} for drain-requiring migrations — enabling --drain-api" >&2
+    return 0
   fi
   commit_has_drain_migration "$target" || return 1
   current="$(current_api_deployed_commit)" || current=""

@@ -1682,7 +1682,7 @@ pub async fn update_base_sha_if_ref(
 ) -> Result<bool, String> {
     let affected = match pool {
         DbPool::Sqlite(p) => sqlx::query(
-            "UPDATE pull_requests SET base_sha = ?1, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?2 AND base_ref = ?3 AND merge_claim_id IS NULL",
+            "UPDATE pull_requests SET base_sha = ?1, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ?2 AND base_ref = ?3 AND merge_claim_id IS NULL AND state = 'open'",
         )
         .bind(base_sha)
         .bind(id)
@@ -1692,7 +1692,7 @@ pub async fn update_base_sha_if_ref(
         .map_err(|e| format!("refresh pull base SHA failed: {e}"))?
         .rows_affected(),
         DbPool::Postgres(p) => sqlx::query(
-            "UPDATE pull_requests SET base_sha = $1, updated_at = now() WHERE id = $2 AND base_ref = $3 AND merge_claim_id IS NULL",
+            "UPDATE pull_requests SET base_sha = $1, updated_at = now() WHERE id = $2 AND base_ref = $3 AND merge_claim_id IS NULL AND state = 'open'",
         )
         .bind(base_sha)
         .bind(id)
@@ -1702,7 +1702,7 @@ pub async fn update_base_sha_if_ref(
         .map_err(|e| format!("refresh pull base SHA failed: {e}"))?
         .rows_affected(),
         DbPool::MySql(p) => sqlx::query(
-            "UPDATE pull_requests SET base_sha = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND base_ref = ? AND merge_claim_id IS NULL",
+            "UPDATE pull_requests SET base_sha = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND base_ref = ? AND merge_claim_id IS NULL AND state = 'open'",
         )
         .bind(base_sha)
         .bind(id)
@@ -1715,36 +1715,36 @@ pub async fn update_base_sha_if_ref(
     if affected > 0 {
         return Ok(true);
     }
-    let current = match pool {
-        DbPool::Sqlite(p) => {
-            sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT base_ref, base_sha, merge_claim_id FROM pull_requests WHERE id = ?1",
+    let current =
+        match pool {
+            DbPool::Sqlite(p) => sqlx::query_as::<_, (String, String, Option<String>, String)>(
+                "SELECT base_ref, base_sha, merge_claim_id, state FROM pull_requests WHERE id = ?1",
             )
             .bind(id)
             .fetch_optional(p)
-            .await
-        }
-        DbPool::Postgres(p) => {
-            sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT base_ref, base_sha, merge_claim_id FROM pull_requests WHERE id = $1",
+            .await,
+            DbPool::Postgres(p) => sqlx::query_as::<_, (String, String, Option<String>, String)>(
+                "SELECT base_ref, base_sha, merge_claim_id, state FROM pull_requests WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(p)
-            .await
-        }
-        DbPool::MySql(p) => {
-            sqlx::query_as::<_, (String, String, Option<String>)>(
-                "SELECT base_ref, base_sha, merge_claim_id FROM pull_requests WHERE id = ?",
+            .await,
+            DbPool::MySql(p) => sqlx::query_as::<_, (String, String, Option<String>, String)>(
+                "SELECT base_ref, base_sha, merge_claim_id, state FROM pull_requests WHERE id = ?",
             )
             .bind(id)
             .fetch_optional(p)
-            .await
+            .await,
         }
-    }
-    .map_err(|e| format!("read pull after base SHA refresh failed: {e}"))?;
-    Ok(current.is_some_and(|(base_ref, current_sha, claim_id)| {
-        base_ref == expected_base_ref && current_sha == base_sha && claim_id.is_none()
-    }))
+        .map_err(|e| format!("read pull after base SHA refresh failed: {e}"))?;
+    Ok(
+        current.is_some_and(|(base_ref, current_sha, claim_id, state)| {
+            base_ref == expected_base_ref
+                && current_sha == base_sha
+                && claim_id.is_none()
+                && state == "open"
+        }),
+    )
 }
 
 /// `draft = None` preserves the stored value — callers that never saw the

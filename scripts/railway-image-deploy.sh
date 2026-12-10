@@ -291,11 +291,13 @@ drain_api_service() {
   # on the deployment, so the drain is only complete once that field reports
   # true. Query failures are retried inside the same deadline — a transient
   # API error must not be mistaken for a confirmed stop.
-  local probe deadline
+  local probe deadline remaining
   deadline=$((SECONDS + 180))
   while (( SECONDS < deadline )); do
+    remaining=$((deadline - SECONDS))
+    (( remaining < 1 )) && break
     probe="$(
-      railway_gql '
+      RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
         query($id: String!) {
           deployment(id: $id) { deploymentStopped }
         }
@@ -305,7 +307,7 @@ drain_api_service() {
       echo "drain api: deployment ${dep_id:0:8}… reports stopped"
       return 0
     fi
-    sleep 10
+    sleep "$(( remaining < 10 ? remaining : 10 ))"
   done
   die "drain api: deployment ${dep_id:0:8}… did not report stopped within 180s — old writers may still be live; refusing to roll migration-bearing images past them"
 }

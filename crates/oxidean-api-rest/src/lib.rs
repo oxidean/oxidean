@@ -12,7 +12,7 @@
 //! - Failure → the `AppError` object (`{code, message, data?}`) with a mapped
 //!   HTTP status (see `status_for_error`).
 //!
-//! Auth: the `oxidean_session` cookie wins; `Authorization: Bearer ***
+//! Auth: the `oxidean_session` cookie wins; `Authorization: Bearer <pat>`
 //! applies when no cookie is present — same as `/api/rpc` (API-02).
 
 pub mod action_downloads;

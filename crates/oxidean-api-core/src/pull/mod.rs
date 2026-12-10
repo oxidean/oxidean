@@ -972,10 +972,11 @@ pub async fn resolve_ref_sha(
 
 /// Resolve `pull.create`'s head input to the `(branch, sha)` pair to
 /// store. Head synchronization and publication only honor the literal
-/// `refs/heads/<name>` branch, so a `/`-suffixed alias (`topic` matching
-/// `aaa/topic`) must be stored under the real branch name or the pull
-/// could never synchronize. An exact `refs/heads/<name>` match keeps the
-/// input name; anything else falls back to [`resolve_ref_sha`].
+/// `refs/heads/<name>` branch, so the input must resolve to a branch:
+/// an exact `refs/heads/<name>` match keeps the input name, a
+/// `/`-suffixed alias (`topic` matching `aaa/topic`) is stored under
+/// the real branch name, and anything else — tags, commit OIDs, missing
+/// refs — is rejected because publication could never resolve it.
 async fn resolve_head_branch(
     ctx: &RpcCtx,
     owner: &str,
@@ -1002,8 +1003,10 @@ async fn resolve_head_branch(
             .to_string();
         return Ok((branch, reference.oid.clone()));
     }
-    let sha = resolve_ref_sha(ctx, owner, repo_name, head_ref).await?;
-    Ok((head_ref.to_string(), sha))
+    Err(AppError::new(
+        "pull.ref_not_found",
+        format!("head ref not found: {head_ref}"),
+    ))
 }
 
 pub struct PullEnrichment {
