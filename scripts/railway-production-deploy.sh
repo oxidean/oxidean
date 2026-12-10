@@ -153,8 +153,13 @@ commit_has_drain_migration() {
   return 1
 }
 
-current_api_deployed_commit() {
-  local raw blob commit tag active
+# Prints every distinct commit the active api deployments report, one per
+# line. Only active-deployment metadata identifies running images —
+# source.image is the desired pin and can be ahead of what is actually
+# serving after an interrupted promote, and overlapping deployments can
+# straddle the 0112 boundary, so every entry matters.
+current_api_deployed_commits() {
+  local raw blob active
   raw="$(
     railway_gql '
       query($serviceId: String!, $environmentId: String!) {
@@ -170,23 +175,24 @@ current_api_deployed_commit() {
   )" || return 1
   blob="$(echo "$raw" | jq -c '.data.serviceInstance // empty')"
   [[ -n "$blob" && "$blob" != "null" ]] || return 1
-  # Only the active deployment's metadata identifies the running image —
-  # source.image is the desired pin and can be ahead of what is actually
-  # serving after an interrupted promote.
   active="$(echo "$blob" | jq -c '.activeDeployments // empty')"
-  commit="$(echo "$active" | jq -r '[.[]?.meta.commitHash? // empty] | .[0] // empty' 2>/dev/null || true)"
-  if [[ -n "$commit" ]]; then
-    echo "$commit"
-    return 0
-  fi
-  tag="$(printf '%s' "$active" | grep -oE 'sha-[0-9a-fA-F]{7,40}' | head -n1 || true)"
-  tag="${tag#sha-}"
-  [[ -n "$tag" ]] || return 1
-  echo "$tag"
+  [[ -n "$active" && "$active" != "null" && "$active" != "[]" ]] || return 1
+  # commitHash first; deployments whose meta only carries a sha- image tag
+  # fall back to scanning that deployment's own meta — never the
+  # service-level source.image.
+  echo "$active" | jq -r '
+    [.[]?.meta | objects
+      | (.commitHash? // "") as $h
+      | if ($h | type) == "string" and $h != ""
+        then $h
+        else (tostring | [scan("sha-[0-9a-fA-F]{7,40}")] | .[0] // empty | sub("^sha-"; ""))
+        end
+    ] | map(select(. != "" and . != null)) | unique | .[]
+  ' 2>/dev/null || true
 }
 
 release_requires_api_writer_drain() {
-  local target="$1" current
+  local target="$1" commits c all_migrated=1
   if ! command -v git >/dev/null 2>&1; then
     echo "promote: git unavailable — cannot verify drain-requiring migrations; enabling --drain-api" >&2
     return 0
@@ -199,23 +205,30 @@ release_requires_api_writer_drain() {
     return 0
   fi
   commit_has_drain_migration "$target" || return 1
-  current="$(current_api_deployed_commit)" || current=""
-  if [[ -z "$current" ]]; then
+  commits="$(current_api_deployed_commits)" || commits=""
+  if [[ -z "$commits" ]]; then
     echo "promote: cannot prove the live api image predates 0112 — enabling --drain-api" >&2
     return 0
   fi
-  if ! git cat-file -e "${current}^{commit}" 2>/dev/null; then
-    git fetch --quiet origin main >/dev/null 2>&1 || true
-  fi
-  if ! git cat-file -e "${current}^{commit}" 2>/dev/null; then
-    echo "promote: cannot inspect live api commit ${current:0:12} — enabling --drain-api" >&2
-    return 0
-  fi
-  if commit_has_drain_migration "$current"; then
-    echo "promote: live api commit ${current:0:12} already contains 0112 — no drain needed" >&2
+  # Drain is skipped only when EVERY active deployment already contains
+  # 0112 — any unresolvable or pre-0112 writer keeps the drain.
+  for c in $commits; do
+    if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
+      git fetch --quiet origin main >/dev/null 2>&1 || true
+    fi
+    if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
+      echo "promote: cannot inspect live api commit ${c:0:12} — enabling --drain-api" >&2
+      return 0
+    fi
+    if ! commit_has_drain_migration "$c"; then
+      all_migrated=0
+    fi
+  done
+  if [[ "$all_migrated" == "1" ]]; then
+    echo "promote: all live api deployments already contain 0112 — no drain needed" >&2
     return 1
   fi
-  echo "promote: release adds drain-requiring migration 0112 and live api commit ${current:0:12} predates it — enabling --drain-api" >&2
+  echo "promote: release adds drain-requiring migration 0112 and a live api deployment predates it — enabling --drain-api" >&2
   return 0
 }
 

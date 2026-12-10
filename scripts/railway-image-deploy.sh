@@ -281,7 +281,10 @@ drain_api_service() {
       --arg serviceId "$SERVICE_API_ID" \
       '{input:{projectId:$projectId, environmentId:$environmentId, serviceId:$serviceId, status:{in:["SUCCESS"]}}, first:5}')"
   )" || die "drain api: could not list api deployments"
-  dep_id="$(echo "$raw" | jq -r '.data.deployments.edges[0].node.id // empty')"
+  # Edge order is not contractual — pick the newest SUCCESS deployment,
+  # which is the one Railway is serving (a rollout in flight is not yet
+  # SUCCESS, so the previous success remains the live writer).
+  dep_id="$(echo "$raw" | jq -r '[.data.deployments.edges[]?.node] | max_by(.createdAt) | .id // empty')"
   if [[ -z "$dep_id" ]]; then
     echo "drain api: no successful api deployment to stop — nothing to drain"
     return 0
