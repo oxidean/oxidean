@@ -155,6 +155,11 @@ pub enum GitError {
     Denied(String),
 }
 
+/// Cross-process lock held while checking ownership and publishing or
+/// releasing a prepared merge. The lock lives with the bare repository so
+/// workers sharing that repository serialize the publication fence.
+pub trait MergePublicationLock: Send + Sync {}
+
 /// Kind of a tree entry (`git ls-tree` object type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeEntryKind {
@@ -758,6 +763,15 @@ pub trait GitBackend: Send + Sync {
     /// Delete local branch `name` (`git branch -D`).
     async fn branch_delete(&self, repo: &Path, name: &str) -> Result<(), GitError>;
 
+    /// Atomically delete `refs/heads/{name}` only when it still points at
+    /// `expected_sha`.
+    async fn branch_delete_if_matches(
+        &self,
+        repo: &Path,
+        name: &str,
+        expected_sha: &str,
+    ) -> Result<(), GitError>;
+
     /// Build a source archive (`git archive`) for `treeish` with `--prefix={prefix}/`.
     /// Empty / unborn refs → [`GitError::NotFound`] (not a panic).
     async fn archive(
@@ -781,6 +795,58 @@ pub trait GitBackend: Send + Sync {
         message: &str,
     ) -> Result<String, GitError>;
 
+    async fn merge_commit_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.merge_commit(repo, base_ref, head_sha, message).await
+    }
+
+    async fn prepare_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+        method: &str,
+        claim_id: &str,
+    ) -> Result<String, GitError>;
+
+    /// Publish the prepared result with a base-ref compare-and-swap. Callers
+    /// coordinating durable merge claims must hold `lock_merge_publications`
+    /// across claim revalidation and this operation.
+    async fn publish_prepared_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        merge_sha: &str,
+        claim_id: &str,
+    ) -> Result<(), GitError>;
+
+    /// Acquire the repository-wide publication fence. Callers hold it while
+    /// verifying the durable claim and through Git publication or claim
+    /// release.
+    async fn lock_merge_publications(
+        &self,
+        repo: &Path,
+    ) -> Result<Box<dyn MergePublicationLock>, GitError>;
+
+    /// Resolve an exact branch ref. `Ok(None)` means the ref is absent;
+    /// infrastructure and repository errors remain `Err`.
+    async fn branch_tip(&self, repo: &Path, name: &str) -> Result<Option<String>, GitError>;
+
+    async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError>;
+
     /// Build a test-merge commit of `head_sha` into `base_sha` inside `repo`
     /// without moving any branch — `merge-tree --write-tree` + `commit-tree`
     /// with parents `(base_sha, head_sha)`. Conflicts → [`GitError::Process`].
@@ -803,6 +869,21 @@ pub trait GitBackend: Send + Sync {
         message: &str,
     ) -> Result<String, GitError>;
 
+    async fn squash_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.squash_merge(repo, base_ref, head_sha, message).await
+    }
+
     /// Rebase commits reachable from `head_sha` (not in `base_ref`) onto `base_ref`,
     /// then fast-forward `base_ref` to the rebased tip.
     async fn rebase_merge(
@@ -811,6 +892,20 @@ pub trait GitBackend: Send + Sync {
         base_ref: &str,
         head_sha: &str,
     ) -> Result<String, GitError>;
+
+    async fn rebase_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<String, GitError> {
+        let actual = self.rev_parse(repo, base_ref).await?;
+        if actual != expected_base_sha {
+            return Err(GitError::Process("base branch moved before merge".into()));
+        }
+        self.rebase_merge(repo, base_ref, head_sha).await
+    }
 
     /// Fetch objects for `refname` from another bare repo into `dest` (fork heads).
     async fn fetch_ref_from(
@@ -1029,6 +1124,20 @@ pub trait GitBackend: Send + Sync {
     /// (e.g. `refs/pull/*` in API-06) that no push path may write; callers must
     /// ensure `sha` resolves to an object already present in `repo`.
     async fn update_ref(&self, repo: &Path, refname: &str, sha: &str) -> Result<(), GitError>;
+
+    async fn update_ref_if_matches(
+        &self,
+        repo: &Path,
+        refname: &str,
+        expected_old_sha: &str,
+        new_sha: &str,
+    ) -> Result<(), GitError> {
+        let actual = self.rev_parse(repo, refname).await?;
+        if actual != expected_old_sha {
+            return Err(GitError::Process("ref moved before update".into()));
+        }
+        self.update_ref(repo, refname, new_sha).await
+    }
 
     /// Repoint the bare `HEAD` symref at `refs/heads/<branch>`
     /// (`git symbolic-ref HEAD …`) — used when a migration discovers the

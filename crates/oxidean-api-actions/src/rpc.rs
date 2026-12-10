@@ -45,7 +45,7 @@ use oxidean_core::{
 use oxidean_db::{ActionJobRow, ActionRunFilter, ActionRunRow};
 
 use oxidean_api_core::actions::discover_workflows;
-use oxidean_api_core::actions::dispatch::{bare_repo_path, enqueue_run};
+use oxidean_api_core::actions::dispatch::bare_repo_path;
 use oxidean_api_core::actions::logs::read_job_log;
 use oxidean_api_core::actions::secrets::{encrypt_secret, validate_secret_name};
 use oxidean_api_core::actions::tokens::mint_registration_token;
@@ -71,6 +71,26 @@ fn db_err(e: String) -> AppError {
     } else {
         tracing::error!(error = %e, "actions rpc db error");
         AppError::new("repo.internal", "repository operation failed")
+    }
+}
+
+async fn recheck_auto_merge_for_run(ctx: &RpcCtx, run_id: &str) {
+    match ctx.db.find_action_run_by_id(run_id).await {
+        Ok(Some(run)) => {
+            let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+            let head_sha = oxidean_api_core::auto_merge::source_head_sha(
+                &run.event,
+                run.event_payload_json.as_deref(),
+                &run.head_sha,
+            );
+            oxidean_api_core::auto_merge::spawn_maybe_fire_for_head(
+                deps,
+                run.repository_id,
+                head_sha,
+            );
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(error = %error, run_id, "auto-merge run lookup failed"),
     }
 }
 
@@ -1707,6 +1727,7 @@ async fn review_held_job(
     if let Err(e) = ctx.db.recompute_action_run_status(&job.run_id).await {
         tracing::warn!(error = %e, run_id = %job.run_id, "post-review rollup failed");
     }
+    recheck_auto_merge_for_run(ctx, &job.run_id).await;
     oxidean_api_core::actions::task_wake::wake();
     let job = ctx
         .db
@@ -2479,8 +2500,8 @@ pub async fn dispatch_workflow(
     let default_title =
         oxidean_api_core::actions::dispatch::head_commit_subject(ctx.git.as_ref(), &bare, &treeish)
             .await;
-    let (run_id, _jobs) = enqueue_run(
-        &ctx.db,
+    let (run_id, _jobs) = oxidean_api_core::actions::dispatch::enqueue_run_with_auto_merge(
+        oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
         &accessible.row.id,
         &wf.path,
         &wf.document,
@@ -2744,6 +2765,7 @@ pub async fn approve_run(
     if let Err(e) = ctx.db.recompute_action_run_status(&run.id).await {
         tracing::warn!(error = %e, run_id = %run.id, "post-approval rollup failed");
     }
+    recheck_auto_merge_for_run(ctx, &run.id).await;
     oxidean_api_core::actions::task_wake::wake();
     run_mutation_response(ctx, &accessible, &req.run_id).await
 }
@@ -2783,16 +2805,36 @@ pub async fn rerun_run(
             ));
         }
     }
-    let reset_jobs = ctx
-        .db
-        .requeue_action_run(
-            &req.run_id,
-            req.failed_only.unwrap_or(false),
-            req.job_id.as_deref(),
-            req.debug.unwrap_or(false),
-        )
-        .await
-        .map_err(db_err)?;
+    // Serialize the status reset with in-flight merge publications: a
+    // rerun flips the run's commit statuses back to pending, which could
+    // land after the merge gate read them green but before the prepared
+    // push. The publisher re-reads the full gate under this same
+    // repository-id fence immediately before pushing, so holding it across
+    // the requeue makes that read authoritative — either the reset commits
+    // first (the gate sees pending and blocks) or the merge lands first.
+    let reset_jobs = {
+        let fence =
+            oxidean_api_core::git::merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
+        let _publication_lock = ctx
+            .git
+            .lock_merge_publications(&fence)
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "repo.actions.internal",
+                    format!("merge publication fence failed: {error}"),
+                )
+            })?;
+        ctx.db
+            .requeue_action_run(
+                &req.run_id,
+                req.failed_only.unwrap_or(false),
+                req.job_id.as_deref(),
+                req.debug.unwrap_or(false),
+            )
+            .await
+            .map_err(db_err)?
+    };
     // Rerun replaces the prior attempt's state: drop each reset job's stored
     // log (plain + compressed-at-rest) so the new attempt starts empty, and
     // revoke the dead attempt's job tokens so a lingering runner cannot
@@ -2869,6 +2911,7 @@ pub async fn rerun_run(
             oxidean_api_core::webhook::dispatch::notify_deployment_job_status(&ctx.db, &job.id)
                 .await;
         }
+        recheck_auto_merge_for_run(ctx, &req.run_id).await;
     }
     // API-04: a requeued run is a new `workflow_run` `requested` delivery.
     oxidean_api_core::webhook::dispatch::notify_workflow_run(

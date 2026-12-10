@@ -17,6 +17,11 @@ fn db_err(e: String) -> AppError {
             "db.not_configured",
             "no database configured for this instance",
         )
+    } else if e == oxidean_db::PULL_MERGE_IN_PROGRESS {
+        AppError::new(
+            "pull.merge_in_progress",
+            "merge publication is in progress; retry",
+        )
     } else {
         tracing::error!(error = %e, "commit status db error");
         AppError::new("repo.internal", "repository operation failed")
@@ -80,9 +85,8 @@ pub async fn create(
     // GIT-20: commit statuses are writes — frozen while archived.
     acl::ensure_not_archived(&accessible)?;
     let id = Uuid::new_v4().to_string();
-    let row = ctx
-        .db
-        .upsert_commit_status(
+    let row = oxidean_api_core::pull::retry_merge_gate_write(|| {
+        ctx.db.upsert_commit_status(
             &id,
             &accessible.row.id,
             req.sha.trim(),
@@ -92,8 +96,9 @@ pub async fn create(
             req.target_url.as_deref(),
             Some(user.id.as_str()),
         )
-        .await
-        .map_err(db_err)?;
+    })
+    .await
+    .map_err(db_err)?;
     // `on: status` — a commit status was posted through the API. Actions'
     // own status publisher writes rows directly (never through this RPC), so
     // job-token recursion can't occur here.
@@ -128,6 +133,14 @@ pub async fn create(
         oxidean_api_core::actions::events::notify_lifecycle_actions(&ctx.db, ctx.git.as_ref(), &ev)
             .await;
     }
+    // COL-07: an external status may be the last required check greening
+    // an armed pull on this sha — re-evaluate and merge.
+    oxidean_api_core::auto_merge::maybe_fire_for_head(
+        &oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx),
+        &accessible.row.id,
+        req.sha.trim(),
+    )
+    .await;
     row_public(&row)
 }
 

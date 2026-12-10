@@ -3769,6 +3769,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.3",
+ "sqlx",
  "ssh-key",
  "tar",
  "tempfile",
@@ -4240,6 +4241,7 @@ name = "oxidean-git"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

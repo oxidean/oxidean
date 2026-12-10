@@ -24,6 +24,17 @@
 #                                       fail) — makes "redeploy done"
 #                                       observable instead of returning at
 #                                       mutation-accepted
+#   --drain-api                         before pinning, stop the api
+#                                       service's live deployment so no old
+#                                       writer can land writes while the new
+#                                       binary applies migrations that
+#                                       require a writer drain (e.g.
+#                                       0112_actions_check_projection_attempt
+#                                       — see docs/database.md). Required
+#                                       for releases containing such
+#                                       migrations; the api is down between
+#                                       the stop and the new deploy going
+#                                       healthy.
 #   --timeout <secs>                    --pr environment wait + --wait bound
 #                                       (default 600)
 #   --dry-run                           print mutations without applying
@@ -240,6 +251,77 @@ wait_for_deployments() {
   die "deployments did not reach a terminal state within ${timeout}s"
 }
 
+# Stop the api service's live deployment so old writers cannot land writes
+# while the new binary applies drain-requiring migrations (docs/database.md).
+# `deploymentStop` delivers SIGTERM immediately but is asynchronous and
+# Railway documents no termination signal for it, so after the mutation we
+# poll `deploymentStopped` when the field is exposed and otherwise settle
+# for a fixed window before letting the rollout continue. A failed stop
+# aborts the deploy — rolling a migration-bearing image past live old
+# writers is exactly what the drain exists to prevent.
+drain_api_service() {
+  local env_id="$1" raw dep_id
+  # One 180s budget covers the deployment lookup, the stop mutation, and
+  # the stopped-poll — each request is bounded by the time remaining so a
+  # stalled call cannot outlive the drain deadline.
+  local deadline remaining probe
+  deadline=$((SECONDS + 180))
+  remaining=$((deadline - SECONDS))
+  (( remaining < 1 )) && remaining=1
+  raw="$(
+    RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
+      query($input: DeploymentListInput!, $first: Int) {
+        deployments(input: $input, first: $first) {
+          edges { node { id status createdAt } }
+        }
+      }
+    ' "$(jq -n \
+      --arg projectId "$PROJECT_ID" \
+      --arg environmentId "$env_id" \
+      --arg serviceId "$SERVICE_API_ID" \
+      '{input:{projectId:$projectId, environmentId:$environmentId, serviceId:$serviceId, status:{in:["SUCCESS"]}}, first:5}')"
+  )" || die "drain api: could not list api deployments"
+  # Edge order is not contractual — pick the newest SUCCESS deployment,
+  # which is the one Railway is serving (a rollout in flight is not yet
+  # SUCCESS, so the previous success remains the live writer).
+  dep_id="$(echo "$raw" | jq -r '[.data.deployments.edges[]?.node] | max_by(.createdAt) | .id // empty')"
+  if [[ -z "$dep_id" ]]; then
+    echo "drain api: no successful api deployment to stop — nothing to drain"
+    return 0
+  fi
+  echo "drain api: stopping live api deployment ${dep_id:0:8}… (writer drain before migrations)"
+  remaining=$((deadline - SECONDS))
+  (( remaining < 1 )) && die "drain api: drain deadline exhausted before deploymentStop for ${dep_id:0:8}…"
+  RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
+    mutation($id: String!) {
+      deploymentStop(id: $id)
+    }
+  ' "$(jq -n --arg id "$dep_id" '{id:$id}')" >/dev/null \
+    || die "drain api: deploymentStop failed for ${dep_id:0:8}…"
+
+  # `deploymentStop` is asynchronous; Railway exposes `deploymentStopped`
+  # on the deployment, so the drain is only complete once that field reports
+  # true. Query failures are retried inside the same deadline — a transient
+  # API error must not be mistaken for a confirmed stop.
+  while (( SECONDS < deadline )); do
+    remaining=$((deadline - SECONDS))
+    (( remaining < 1 )) && break
+    probe="$(
+      RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
+        query($id: String!) {
+          deployment(id: $id) { deploymentStopped }
+        }
+      ' "$(jq -n --arg id "$dep_id" '{id:$id}')" 2>/dev/null
+    )" || probe=""
+    if [[ -n "$probe" ]] && echo "$probe" | jq -e '.data.deployment.deploymentStopped == true' >/dev/null 2>&1; then
+      echo "drain api: deployment ${dep_id:0:8}… reports stopped"
+      return 0
+    fi
+    sleep "$(( remaining < 10 ? remaining : 10 ))"
+  done
+  die "drain api: deployment ${dep_id:0:8}… did not report stopped within 180s — old writers may still be live; refusing to roll migration-bearing images past them"
+}
+
 update_service_image() {
   local env_id="$1" name="$2" sid="$3" ref="$4"
   echo "pin ${name}: ${ref}"
@@ -302,7 +384,7 @@ usage() {
 main() {
   need_jq
   local env_name="" env_id_arg="" pr="" tag="" services="api,web,runner,gateway"
-  local channel_tag="" timeout=600 wait=0
+  local channel_tag="" timeout=600 wait=0 drain_api=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --environment) env_name="$2"; shift ;;
@@ -312,6 +394,7 @@ main() {
       --services) services="$2"; shift ;;
       --channel-tag) channel_tag="$2"; shift ;;
       --wait) wait=1 ;;
+      --drain-api) drain_api=1 ;;
       --timeout) timeout="$2"; shift ;;
       --dry-run) DRY_RUN=1 ;;
       -h | --help)
@@ -398,6 +481,20 @@ main() {
     done < <(service_pairs)
     if [[ -n "$missing_names" ]]; then
       die "no service instance in environment ${env_id} for:${missing_names}— bootstrap the service in this environment first (fork or Railway dashboard), then re-run"
+    fi
+  fi
+
+  # Writer drain (docs/database.md): releases whose migrations assume every
+  # writer understands new columns — e.g. 0112's DELETE + CREATE UNIQUE
+  # INDEX pair — must not run while an old api replica can still write.
+  # Stop the live api deployment before any pin so the new binary is the
+  # only writer when migrations apply. Runs before Phase 1 so a failed stop
+  # leaves every service on its current image.
+  if [[ "$drain_api" == "1" && "$want" == *" api "* ]]; then
+    if [[ "$DRY_RUN" == "1" ]]; then
+      echo "  dry-run: would stop the api service's live deployment (writer drain)"
+    else
+      drain_api_service "$env_id"
     fi
   fi
 

@@ -4,15 +4,19 @@
 //! `pull.*` RPC handlers live in `oxidean-api-pulls` (issue #162).
 
 pub mod acl;
+pub mod closing_refs;
 pub mod codeowners;
 pub mod codeowners_rules;
+pub mod merge_exec;
 pub mod merge_ops;
 pub mod refs;
 mod review_order;
 pub use review_order::latest_unambiguous_reviews_by_author;
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
 use oxidean_core::{
     AppError, CreatePullRequest, IssueAssigneePublic, LabelPublic, MergeMethod,
@@ -32,6 +36,7 @@ use crate::webhook::payloads;
 
 const TITLE_MAX_CHARS: usize = 1_024;
 const BODY_MAX_CHARS: usize = 65_536;
+pub const PULL_MERGE_IN_PROGRESS: &str = oxidean_db::PULL_MERGE_IN_PROGRESS;
 
 pub fn db_err(e: String) -> AppError {
     if e == "database not configured" {
@@ -39,9 +44,33 @@ pub fn db_err(e: String) -> AppError {
             "db.not_configured",
             "no database configured for this instance",
         )
+    } else if e == PULL_MERGE_IN_PROGRESS {
+        AppError::new(
+            "pull.merge_in_progress",
+            "merge publication is in progress; retry",
+        )
     } else {
         tracing::error!("pull db error: {e}");
         AppError::new("pull.internal", "pull operation failed")
+    }
+}
+
+/// Retry gate writes after an in-flight merge publication releases its claim.
+pub async fn retry_merge_gate_write<T, F, Fut>(mut write: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        match write().await {
+            Err(error)
+                if error == PULL_MERGE_IN_PROGRESS && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -99,6 +128,38 @@ pub async fn notify_actions_for_pull(
         actions_enabled_instance: crate::actions::env_actions_enabled(),
     };
     crate::actions::notify_pull_request_actions(db, git, &event).await;
+}
+
+/// Dismiss approvals recorded against a different head when the base
+/// branch protection requires it. Shared by the push synchronize path and
+/// `pull.update`'s head move so every head writer completes the same
+/// stale-review bookkeeping. Each approval is compared against the pull's
+/// *current* stored head — re-read per review so a delayed caller cannot
+/// dismiss a newer head's approval.
+pub async fn dismiss_stale_approvals(db: &Database, pull: &PullRow) -> Result<(), String> {
+    let eff = protection::effective_for_branch(db, &pull.repo_id, &pull.base_ref)
+        .await
+        .map_err(|e| e.message)?;
+    if !eff.dismiss_stale_reviews {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
+        for r in reviews {
+            // An unreadable current head is "unknown", not the snapshot
+            // `pull` was built from — dismissing on it could retire an
+            // approval that already matches the live head.
+            let Ok(Some(current)) = db.find_pull_by_id(&pull.id).await else {
+                continue;
+            };
+            if r.state == "approved" && r.commit_sha.as_deref() != Some(current.head_sha.as_str()) {
+                let _ = db
+                    .dismiss_pull_review(&r.id, Some("New commits pushed to the head branch"), &now)
+                    .await;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn emit_pull_event(
@@ -229,6 +290,20 @@ pub async fn ensure_head_objects_in_base(
     Ok(())
 }
 
+/// Pick the oid a refname resolves to: exact `want` match first, then a
+/// `/`-suffixed branch name, then a raw oid. Exact-first keeps `topic`
+/// from being shadowed by `aaa/topic` when both exist.
+fn pick_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str, refname: &str) -> Option<&'a str> {
+    refs.iter()
+        .find(|r| r.name == want)
+        .or_else(|| {
+            refs.iter()
+                .find(|r| r.name.ends_with(&format!("/{refname}")))
+        })
+        .or_else(|| refs.iter().find(|r| r.oid == refname))
+        .map(|r| r.oid.as_str())
+}
+
 pub async fn resolve_ref_sha_at(
     git: &dyn GitBackend,
     repos_dir: &Path,
@@ -243,9 +318,46 @@ pub async fn resolve_ref_sha_at(
     } else {
         format!("refs/heads/{refname}")
     };
-    refs.iter()
-        .find(|r| r.name == want || r.name.ends_with(&format!("/{refname}")) || r.oid == refname)
-        .map(|r| r.oid.clone())
+    pick_ref_oid(&refs, &want, refname).map(str::to_string)
+}
+
+/// Literal `want` match only — unlike [`pick_ref_oid`] there is no
+/// `/`-suffixed branch, tag, or raw-oid fallback.
+fn pick_exact_ref_oid<'a>(refs: &'a [oxidean_git::GitRef], want: &str) -> Option<&'a str> {
+    refs.iter().find(|r| r.name == want).map(|r| r.oid.as_str())
+}
+
+/// Exact branch-tip resolution for head synchronization: `refname` is a
+/// short branch name and only the literal `refs/heads/<refname>` counts —
+/// `refs/heads/` is prepended unconditionally, so a branch literally named
+/// `refs/topic` resolves to `refs/heads/refs/topic` and one named
+/// `refs/heads/topic` to `refs/heads/refs/heads/topic`. No `/`-suffixed
+/// branch, tag, or raw-oid fallback. `None` means the branch is absent or
+/// the ref listing failed; callers must treat that as "unknown" rather
+/// than substituting a stale event sha.
+pub async fn resolve_branch_sha_at(
+    git: &dyn GitBackend,
+    repos_dir: &Path,
+    owner: &str,
+    repo_name: &str,
+    refname: &str,
+) -> Option<String> {
+    let path = bare_repo_path(repos_dir, owner, repo_name).ok()?;
+    let refs = git.list_refs(&path).await.ok()?;
+    let want = format!("refs/heads/{refname}");
+    pick_exact_ref_oid(&refs, &want)
+        .or_else(|| {
+            // Rows written before qualified input was rejected at creation
+            // can store a full `refs/…` value that was resolved literally
+            // back then. Resolve it literally only when no
+            // `refs/heads/`-nested branch claims the name first, so new
+            // short-name semantics always win.
+            refname
+                .starts_with("refs/")
+                .then(|| pick_exact_ref_oid(&refs, refname))
+                .flatten()
+        })
+        .map(str::to_string)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,7 +402,7 @@ pub async fn synchronize_after_push(
         };
         for pull in open.into_iter().filter(|p| p.head_repo_id == repository_id) {
             if let Some(sha) =
-                resolve_ref_sha_at(&git, repos_dir, owner, repo_name, &pull.head_ref).await
+                resolve_branch_sha_at(&git, repos_dir, owner, repo_name, &pull.head_ref).await
             {
                 if sha != pull.head_sha {
                     branch_after.push((pull.head_ref.clone(), sha));
@@ -405,6 +517,77 @@ pub async fn sync_open_pulls_for_head_branch(
     Ok(())
 }
 
+/// Detached retry for a head-move synchronize whose gate write timed out
+/// behind a live merge publication. Re-runs the full synchronize once the
+/// claim clears; bounded by the stale-claim horizon so a dead claim cannot
+/// retry forever. Uses a fresh `CliGitBackend` — production callers all run
+/// on the CLI backend, and this path only fires after a real 300s timeout.
+///
+/// This worker is the sole retry owner: it reuses its original deadline and
+/// the inner synchronize runs with `detached = true`, so a timed-out retry
+/// never spawns a successor worker.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_head_move_synchronize_retry(
+    db: Database,
+    repos_dir: std::path::PathBuf,
+    pull: PullRow,
+    base_owner: String,
+    base_name: String,
+    head_owner: String,
+    head_name: String,
+    new_head_sha: String,
+    actor_login: String,
+    actor_id: String,
+    env_name: String,
+    job_token_actor: bool,
+) {
+    tokio::spawn(async move {
+        // Stale merge claims are discarded after 15 minutes without
+        // activity; give live publications a margin past that horizon.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Ok(Some(current)) = db.find_pull_by_id(&pull.id).await else {
+                return;
+            };
+            if current.state != "open" {
+                return;
+            }
+            let git = CliGitBackend::new();
+            match synchronize_pull_after_head_move_inner(
+                &db,
+                &repos_dir,
+                &git,
+                &current,
+                &base_owner,
+                &base_name,
+                &head_owner,
+                &head_name,
+                &new_head_sha,
+                &actor_login,
+                &actor_id,
+                &env_name,
+                job_token_actor,
+                true,
+            )
+            .await
+            {
+                Ok(_) => return,
+                Err(error)
+                    if error == PULL_MERGE_IN_PROGRESS
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(pull = %pull.id, error = %error, "head-move synchronize retry failed");
+                    return;
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 /// After a pull's head moved to `new_head_sha` — either via a same-repo push
 /// (`sync_open_pulls_for_branch`) or via `pull.updateBranch` / `repo.syncFork`
@@ -431,29 +614,212 @@ pub async fn synchronize_pull_after_head_move(
     // GITHUB_TOKEN parity — token-caused head moves never start runs.
     job_token_actor: bool,
 ) -> Result<PullRow, String> {
+    synchronize_pull_after_head_move_inner(
+        db,
+        repos_dir,
+        git,
+        pull,
+        base_owner,
+        base_name,
+        head_owner,
+        head_name,
+        new_head_sha,
+        actor_login,
+        actor_id,
+        env_name,
+        job_token_actor,
+        false,
+    )
+    .await
+}
+
+/// `detached` marks the retry worker's own invocation: it is the sole retry
+/// owner, so claim-blocked outcomes return `PULL_MERGE_IN_PROGRESS` for the
+/// worker's loop to retry under its original deadline instead of scheduling
+/// a successor worker.
+#[allow(clippy::too_many_arguments)]
+async fn synchronize_pull_after_head_move_inner(
+    db: &Database,
+    repos_dir: &Path,
+    git: &dyn GitBackend,
+    pull: &PullRow,
+    base_owner: &str,
+    base_name: &str,
+    head_owner: &str,
+    head_name: &str,
+    new_head_sha: &str,
+    actor_login: &str,
+    actor_id: &str,
+    env_name: &str,
+    // GITHUB_TOKEN parity — token-caused head moves never start runs.
+    job_token_actor: bool,
+    detached: bool,
+) -> Result<PullRow, String> {
+    let mut pull = pull.clone();
     if pull.head_sha == new_head_sha {
-        return Ok(pull.clone());
+        return Ok(pull);
     }
-    let base_sha = resolve_ref_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
-        .await
-        .unwrap_or_else(|| pull.base_sha.clone());
-    if base_sha != pull.base_sha {
-        db.update_pull_fields(
-            &pull.id,
-            &pull.title,
-            &pull.body,
-            pull.draft,
-            &pull.base_ref,
-            &base_sha,
-        )
-        .await?;
+    let mut base_sha = pull.base_sha.clone();
+    let base_refresh_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let observed_base_sha =
+            resolve_branch_sha_at(git, repos_dir, base_owner, base_name, &pull.base_ref)
+                .await
+                .unwrap_or_else(|| base_sha.clone());
+        if observed_base_sha == base_sha {
+            break;
+        }
+        if db
+            .update_pull_base_sha_if_ref(&pull.id, &pull.base_ref, &observed_base_sha)
+            .await?
+        {
+            base_sha = observed_base_sha;
+            break;
+        }
+        // A merge claim deliberately blocks base-refresh writes. Do not emit
+        // synchronize Actions against the stale base; wait for the claim to
+        // finish and re-read the ref before retrying.
+        let Some(current) = db.find_pull_by_id(&pull.id).await? else {
+            return Err("pull missing while refreshing base SHA".into());
+        };
+        if current.state != "open" {
+            return Ok(current);
+        }
+        if current.base_ref != pull.base_ref {
+            pull = current;
+            base_sha = pull.base_sha.clone();
+            continue;
+        }
+        if current.base_sha == observed_base_sha {
+            base_sha = observed_base_sha;
+            break;
+        }
+        if tokio::time::Instant::now() >= base_refresh_deadline {
+            // Same recovery as the head-write timeout below: a merge claim
+            // blocked the base refresh for the whole budget. Foreground
+            // callers hand off to the detached retry worker; the worker
+            // itself just reports the in-progress outcome so its own loop
+            // retries under the original deadline.
+            if !detached {
+                schedule_head_move_synchronize_retry(
+                    db.clone(),
+                    repos_dir.to_path_buf(),
+                    pull.clone(),
+                    base_owner.to_string(),
+                    base_name.to_string(),
+                    head_owner.to_string(),
+                    head_name.to_string(),
+                    new_head_sha.to_string(),
+                    actor_login.to_string(),
+                    actor_id.to_string(),
+                    env_name.to_string(),
+                    job_token_actor,
+                );
+            }
+            return Err(PULL_MERGE_IN_PROGRESS.to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    db.update_pull_head_sha(&pull.id, new_head_sha).await?;
+    // Resolve the exact source branch for the head write. A missing or
+    // unreadable ref is "unknown", not the event's sha — a delayed sync
+    // must never write a stale push sha over a newer synchronized head.
+    let gate_write = retry_merge_gate_write(|| async {
+        let Some(resolved) =
+            resolve_branch_sha_at(git, repos_dir, head_owner, head_name, &pull.head_ref).await
+        else {
+            let stored = db
+                .find_pull_by_id(&pull.id)
+                .await?
+                .map(|current| current.head_sha)
+                .unwrap_or_else(|| pull.head_sha.clone());
+            return Ok((false, stored, false));
+        };
+        // This synchronize is tied to the head move that produced
+        // `new_head_sha`: if the live tip already moved past it, a newer
+        // push owns the head write and its effects — writing `resolved`
+        // here would emit synchronize bookkeeping for a head this
+        // callback did not produce.
+        if resolved != new_head_sha {
+            return Ok((false, resolved, false));
+        }
+        match db.update_pull_head_sha(&pull.id, &resolved).await? {
+            oxidean_db::PullHeadUpdate::Committed { disarmed } => Ok((disarmed, resolved, true)),
+            // The stored head already equals the live tip (a delayed
+            // callback for an older push) — this callback did not
+            // advance the head, so head-move effects must not run.
+            oxidean_db::PullHeadUpdate::Unchanged => Ok((false, resolved, false)),
+        }
+    })
+    .await;
+    let (auto_merge_disarmed, latest_head_sha, head_committed) = match gate_write {
+        Ok(written) => written,
+        Err(error) if error == PULL_MERGE_IN_PROGRESS => {
+            // A live merge publication can hold the claim far longer than
+            // the gate-write budget (large repos, no overall publish
+            // timeout). Failing here would leave `head_sha` stale until
+            // the next push — a foreground caller schedules the detached
+            // retry that re-runs the synchronize once the claim clears;
+            // the retry worker itself is the sole owner and just reports
+            // the outcome for its own loop to retry under its deadline.
+            if !detached {
+                schedule_head_move_synchronize_retry(
+                    db.clone(),
+                    repos_dir.to_path_buf(),
+                    pull.clone(),
+                    base_owner.to_string(),
+                    base_name.to_string(),
+                    head_owner.to_string(),
+                    head_name.to_string(),
+                    new_head_sha.to_string(),
+                    actor_login.to_string(),
+                    actor_id.to_string(),
+                    env_name.to_string(),
+                    job_token_actor,
+                );
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let current = db
+        .find_pull_by_id(&pull.id)
+        .await?
+        .ok_or_else(|| "pull missing after head update".to_string())?;
+    if current.state != "open" {
+        return Ok(current);
+    }
+    if !head_committed {
+        return Ok(current);
+    }
+    if auto_merge_disarmed {
+        if let Some(scope) = crate::merge_queue::repo_coords(db, &pull.repo_id).await {
+            match db.find_pull_by_id(&pull.id).await {
+                Ok(Some(updated)) => {
+                    crate::auto_merge::emit_disabled_for_pull(
+                        db,
+                        git,
+                        repos_dir,
+                        env_name,
+                        job_token_actor,
+                        &scope,
+                        &updated,
+                        actor_login,
+                        actor_id,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, pull = %pull.id, "auto-merge disabled event lookup failed");
+                }
+                Ok(None) => {}
+            }
+        }
+    }
     // API-06: keep refs/pull/{N}/head tracking the new head tip. The ref lives
     // in the PR's *base* repo — for fork heads `sync_head_ref` fetches the
     // object in first (the head tip may belong to a fork bare).
     let mut pull_for_ref = pull.clone();
-    pull_for_ref.head_sha = new_head_sha.to_string();
+    pull_for_ref.head_sha = latest_head_sha.clone();
     pull_for_ref.base_sha = base_sha.clone();
     refs::sync_head_ref(git, repos_dir, db, base_owner, base_name, &pull_for_ref).await;
     if let Ok(Some(repository)) = db.find_repository_by_id(&pull.repo_id).await {
@@ -472,26 +838,7 @@ pub async fn synchronize_pull_after_head_move(
         }
     }
     let _ = db.mark_pull_line_comments_outdated(&pull.id).await;
-
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let eff = protection::effective_for_branch(db, &pull.repo_id, &pull.base_ref)
-        .await
-        .map_err(|e| e.message)?;
-    if eff.dismiss_stale_reviews {
-        if let Ok(reviews) = db.list_pull_reviews(&pull.id).await {
-            for r in reviews {
-                if r.state == "approved" && r.commit_sha.as_deref() != Some(new_head_sha) {
-                    let _ = db
-                        .dismiss_pull_review(
-                            &r.id,
-                            Some("New commits pushed to the head branch"),
-                            &now,
-                        )
-                        .await;
-                }
-            }
-        }
-    }
+    dismiss_stale_approvals(db, &pull).await?;
 
     let updated = db
         .find_pull_by_repo_number(&pull.repo_id, pull.number)
@@ -584,7 +931,11 @@ pub fn validate_ref_name(name: &str, field: &str) -> Result<String, AppError> {
             format!("{field} is required"),
         ));
     }
-    if t.contains('\0') || t.contains("..") {
+    if t.contains('\0') || t.contains("..") || t.starts_with("refs/") {
+        // `refs/`-qualified input is rejected: stored refs are always short
+        // branch names and every resolver prepends `refs/heads/`
+        // unconditionally, so a qualified value would resolve one branch
+        // at creation and a different (usually missing) one at sync.
         return Err(AppError::new("rpc.bad_input", format!("invalid {field}")));
     }
     Ok(t.to_string())
@@ -606,9 +957,8 @@ pub async fn resolve_ref_sha(
     } else {
         format!("refs/heads/{refname}")
     };
-    refs.iter()
-        .find(|r| r.name == want || r.name.ends_with(&format!("/{refname}")) || r.oid == refname)
-        .map(|r| r.oid.clone())
+    pick_ref_oid(&refs, &want, refname)
+        .map(str::to_string)
         .or_else(|| {
             // Allow full SHA if present via show_commit later — try exact oid match length.
             if refname.len() >= 7 && refname.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -618,6 +968,45 @@ pub async fn resolve_ref_sha(
             }
         })
         .ok_or_else(|| AppError::new("pull.ref_not_found", format!("ref not found: {refname}")))
+}
+
+/// Resolve `pull.create`'s head input to the `(branch, sha)` pair to
+/// store. Head synchronization and publication only honor the literal
+/// `refs/heads/<name>` branch, so the input must resolve to a branch:
+/// an exact `refs/heads/<name>` match keeps the input name, a
+/// `/`-suffixed alias (`topic` matching `aaa/topic`) is stored under
+/// the real branch name, and anything else — tags, commit OIDs, missing
+/// refs — is rejected because publication could never resolve it.
+async fn resolve_head_branch(
+    ctx: &RpcCtx,
+    owner: &str,
+    repo_name: &str,
+    head_ref: &str,
+) -> Result<(String, String), AppError> {
+    let path = bare_repo_path(&ctx.repos_dir, owner, repo_name)?;
+    let refs =
+        ctx.git.list_refs(&path).await.map_err(|e| {
+            AppError::new("pull.ref_not_found", format!("could not list refs: {e}"))
+        })?;
+    let want = format!("refs/heads/{head_ref}");
+    if let Some(reference) = refs.iter().find(|r| r.name == want) {
+        return Ok((head_ref.to_string(), reference.oid.clone()));
+    }
+    if let Some(reference) = refs
+        .iter()
+        .find(|r| r.name.starts_with("refs/heads/") && r.name.ends_with(&format!("/{head_ref}")))
+    {
+        let branch = reference
+            .name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(reference.name.as_str())
+            .to_string();
+        return Ok((branch, reference.oid.clone()));
+    }
+    Err(AppError::new(
+        "pull.ref_not_found",
+        format!("head ref not found: {head_ref}"),
+    ))
 }
 
 pub struct PullEnrichment {
@@ -669,6 +1058,7 @@ pub async fn load_pull_enrichment(
     // Authors + user-type head owners share one users lookup; org owners get their own.
     let mut user_ids: Vec<String> = rows.iter().map(|r| r.author_id.clone()).collect();
     user_ids.extend(milestone_rows.iter().filter_map(|m| m.creator_id.clone()));
+    user_ids.extend(rows.iter().filter_map(|r| r.auto_merge_set_by.clone()));
     let mut org_ids: Vec<String> = Vec::new();
     for repo in &head_repos {
         match repo.owner_type.as_str() {
@@ -813,6 +1203,24 @@ pub fn pull_row_to_public(row: &PullRow, enr: &PullEnrichment) -> Result<PullPub
             .cloned()
             .map(Box::new),
         codeowners_status: None,
+        auto_merge: match row.auto_merge_method.as_deref() {
+            Some(method) => Some(oxidean_core::PullAutoMergePublic {
+                method: MergeMethod::parse(method).map_err(|error| {
+                    tracing::error!(error = %error, "invalid auto_merge_method in db");
+                    AppError::new("pull.internal", "pull operation failed")
+                })?,
+                set_by: row.auto_merge_set_by.clone().unwrap_or_default(),
+                set_by_username: row
+                    .auto_merge_set_by
+                    .as_ref()
+                    .and_then(|id| enr.usernames.get(id))
+                    .cloned()
+                    .unwrap_or_default(),
+                commit_title: row.auto_merge_commit_title.clone(),
+                commit_message: row.auto_merge_commit_message.clone(),
+            }),
+            None => None,
+        },
     })
 }
 
@@ -1026,7 +1434,8 @@ pub async fn create(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
         &base_ref,
     )
     .await?;
-    let head_sha = resolve_ref_sha(ctx, &head_owner_slug, &head_repo_name, &head_ref).await?;
+    let (head_ref, head_sha) =
+        resolve_head_branch(ctx, &head_owner_slug, &head_repo_name, &head_ref).await?;
 
     if base_ref == head_ref && accessible.row.id == head_repo_id && base_sha == head_sha {
         return Err(AppError::new(
@@ -1153,4 +1562,73 @@ pub async fn create(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     )
     .await;
     to_public_with_codeowners_status(ctx, &row).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_exact_ref_oid, pick_ref_oid};
+    use oxidean_git::GitRef;
+
+    fn git_ref(name: &str, oid: &str) -> GitRef {
+        GitRef {
+            name: name.to_string(),
+            oid: oid.to_string(),
+            tip_author_name: None,
+            tip_committed_at: None,
+        }
+    }
+
+    #[test]
+    fn exact_branch_wins_over_nested_suffix_match() {
+        // `aaa/topic` sorts/lists before `topic` in some ref orders — the
+        // exact `refs/heads/topic` must still win for a `topic` lookup.
+        let refs = vec![
+            git_ref("refs/heads/aaa/topic", "aaa-sha"),
+            git_ref("refs/heads/topic", "topic-sha"),
+        ];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/topic", "topic"),
+            Some("topic-sha")
+        );
+        // The nested branch still resolves through the suffix pass.
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/aaa/topic", "aaa/topic"),
+            Some("aaa-sha")
+        );
+    }
+
+    #[test]
+    fn suffix_match_resolves_nested_branch_names() {
+        let refs = vec![git_ref("refs/heads/feature/topic", "nested-sha")];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/topic", "topic"),
+            Some("nested-sha")
+        );
+    }
+
+    #[test]
+    fn oid_match_is_the_last_resort() {
+        let refs = vec![git_ref("refs/heads/other", "deadbeef")];
+        assert_eq!(
+            pick_ref_oid(&refs, "refs/heads/deadbeef", "deadbeef"),
+            Some("deadbeef")
+        );
+        assert_eq!(pick_ref_oid(&refs, "refs/heads/missing", "missing"), None);
+    }
+
+    #[test]
+    fn exact_ref_oid_rejects_suffix_tag_and_oid_fallbacks() {
+        // A deleted source branch must not resolve through a nested branch,
+        // a tag, or a raw oid — head sync treats `None` as "unknown".
+        let refs = vec![
+            git_ref("refs/heads/feature/topic", "nested-sha"),
+            git_ref("refs/tags/topic", "tag-sha"),
+            git_ref("refs/heads/other", "deadbeef"),
+        ];
+        assert_eq!(pick_exact_ref_oid(&refs, "refs/heads/topic"), None);
+        assert_eq!(
+            pick_exact_ref_oid(&refs, "refs/heads/feature/topic"),
+            Some("nested-sha")
+        );
+    }
 }

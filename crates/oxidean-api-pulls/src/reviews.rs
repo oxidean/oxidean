@@ -139,18 +139,15 @@ pub async fn reviews_submit(
     let id = Uuid::new_v4().to_string();
     let row = ctx
         .db
-        .insert_pull_review(
+        .insert_pull_review_with_comments(
             &id,
             &pull.id,
             &user.id,
             state.as_str(),
             &body,
             Some(pull.head_sha.as_str()),
+            &comment_ids,
         )
-        .await
-        .map_err(db_err)?;
-    ctx.db
-        .link_pull_comments_to_review(&pull.id, &row.id, &user.id, &comment_ids)
         .await
         .map_err(db_err)?;
     let subject = notify::subject_for_pull(&pull);
@@ -194,6 +191,15 @@ pub async fn reviews_submit(
     ) {
         oxidean_api_core::actions::events::notify_lifecycle_actions(&ctx.db, ctx.git.as_ref(), &ev)
             .await;
+    }
+    // COL-07: this signal may be the last gate greening an armed pull —
+    // re-evaluate and merge if it now passes.
+    {
+        let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+        let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
+        if let Err(e) = oxidean_api_core::auto_merge::maybe_fire_pull(&deps, &scope, &pull).await {
+            tracing::warn!(pull = %pull.id, error = %e.message, "auto-merge fire failed");
+        }
     }
     review_to_public(ctx, &row).await
 }
@@ -267,6 +273,15 @@ pub async fn reviews_dismiss(
     ) {
         oxidean_api_core::actions::events::notify_lifecycle_actions(&ctx.db, ctx.git.as_ref(), &ev)
             .await;
+    }
+    // COL-07: this signal may be the last gate greening an armed pull —
+    // re-evaluate and merge if it now passes.
+    {
+        let deps = oxidean_api_core::merge_queue::MqDeps::from_ctx(ctx);
+        let scope = oxidean_api_core::merge_queue::QueueScope::of(&accessible);
+        if let Err(e) = oxidean_api_core::auto_merge::maybe_fire_pull(&deps, &scope, &pull).await {
+            tracing::warn!(pull = %pull.id, error = %e.message, "auto-merge fire failed");
+        }
     }
     review_to_public(ctx, &row).await
 }

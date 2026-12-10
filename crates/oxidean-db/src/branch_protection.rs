@@ -663,6 +663,11 @@ pub async fn upsert_status(
 ) -> Result<CommitStatusRow, String> {
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin commit status transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_postgres(&mut tx, repo_id, sha).await?;
             sqlx::query(
                 "INSERT INTO commit_statuses (id, repo_id, sha, context, state, description, target_url, creator_id) \
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
@@ -679,11 +684,19 @@ pub async fn upsert_status(
             .bind(description)
             .bind(target_url)
             .bind(creator_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("upsert commit_status: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit commit status transaction failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin commit status transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_sqlite(&mut tx, repo_id, sha).await?;
             sqlx::query(
                 "INSERT INTO commit_statuses (id, repo_id, sha, context, state, description, target_url, creator_id) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8) \
@@ -700,11 +713,19 @@ pub async fn upsert_status(
             .bind(description)
             .bind(target_url)
             .bind(creator_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("upsert commit_status: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit commit status transaction failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin commit status transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_mysql(&mut tx, repo_id, sha).await?;
             sqlx::query(
                 "INSERT INTO commit_statuses (id, repo_id, sha, context, state, description, target_url, creator_id) \
                  VALUES (?,?,?,?,?,?,?,?) \
@@ -721,9 +742,12 @@ pub async fn upsert_status(
             .bind(description)
             .bind(target_url)
             .bind(creator_id)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("upsert commit_status: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit commit status transaction failed: {e}"))?;
         }
     }
     let rows = list_statuses_for_sha(pool, repo_id, sha).await?;

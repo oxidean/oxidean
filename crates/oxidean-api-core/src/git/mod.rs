@@ -34,6 +34,18 @@ pub fn bare_repo_path(repos_dir: &Path, owner: &str, name: &str) -> Result<PathB
     Ok(repos_dir.join(owner).join(format!("{name}.git")))
 }
 
+/// Merge-publication fence directory keyed by the stable repository id —
+/// never the bare path. A rename or transfer moves `{owner}/{name}.git`
+/// while the repo id stays fixed, so a path-keyed flock would let a writer
+/// holding stale coordinates and a publisher on the new path exclude
+/// different files. `lock_merge_publications` creates
+/// `<dir>/oxidean/merge-publication.lock` under whatever path it is given;
+/// every publication-fence caller must pass this directory so all parties
+/// share one lock per repository.
+pub fn merge_publication_fence_dir(repos_dir: &Path, repo_id: &str) -> PathBuf {
+    repos_dir.join(".merge-publication-locks").join(repo_id)
+}
+
 /// Split a git-transport repo name into `(base_name, is_wiki)` — GitHub
 /// wikis clone as `{owner}/{name}.wiki.git`, so a request for `name.wiki`
 /// targets the wiki bare (`{name}.wiki.git` on disk) of repository `name`.

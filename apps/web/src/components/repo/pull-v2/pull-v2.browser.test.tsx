@@ -14,6 +14,9 @@ import {
 import { trackDomErrors } from "@/test/dom-errors";
 import { act } from "octane";
 
+const pullGetMock = vi.fn();
+const autoMergeEnableMock = vi.fn();
+const autoMergeDisableMock = vi.fn();
 const commitsMock = vi.fn();
 const filesMock = vi.fn();
 const filesListViewedMock = vi.fn();
@@ -34,6 +37,11 @@ const labelsForRepoMock = vi.fn();
 vi.mock("@/lib/api-client", () => ({
   apiClient: {
     pull: {
+      get: (...args: unknown[]) => pullGetMock(...args),
+      autoMerge: {
+        enable: (...args: unknown[]) => autoMergeEnableMock(...args),
+        disable: (...args: unknown[]) => autoMergeDisableMock(...args),
+      },
       commits: (...args: unknown[]) => commitsMock(...args),
       files: (...args: unknown[]) => filesMock(...args),
       filesViewed: {
@@ -100,6 +108,12 @@ async function settle(ms = 250) {
 }
 
 beforeEach(() => {
+  pullGetMock.mockResolvedValue({
+    ok: true,
+    data: { ...PULL, auto_merge: null },
+  });
+  autoMergeEnableMock.mockResolvedValue({ ok: true, data: {} });
+  autoMergeDisableMock.mockResolvedValue({ ok: true, data: {} });
   commitsMock.mockResolvedValue({
     ok: true,
     data: {
@@ -157,6 +171,7 @@ beforeEach(() => {
       allow_merge_commit: true,
       allow_squash_merge: true,
       allow_rebase_merge: true,
+      allow_auto_merge: true,
     },
   });
   mergeQueueGetMock.mockResolvedValue({ ok: true, data: { required: false } });
@@ -164,7 +179,7 @@ beforeEach(() => {
   labelsForRepoMock.mockResolvedValue({ ok: true, data: { labels: [] } });
 });
 
-async function mount() {
+async function mount(overrides: Record<string, unknown> = {}) {
   await mountWithQueryClient(PullDetailV2, {
     owner: "ada",
     repoName: "hello",
@@ -176,11 +191,58 @@ async function mount() {
     isAuthor: true,
     currentUserId: "u1",
     tab: "overview",
+    ...overrides,
   });
   await settle();
 }
 
 describe("pull-v2 detail chrome browser DOM races", () => {
+  it("lets the pull author cancel an armed auto-merge without write access", async () => {
+    const tracker = trackDomErrors();
+    try {
+      pullGetMock.mockResolvedValue({
+        ok: true,
+        data: {
+          ...PULL,
+          auto_merge: {
+            method: "squash",
+            set_by: "u2",
+            set_by_username: "grace",
+          },
+        },
+      });
+      await mount({ canWrite: false });
+      expect(document.querySelector('[data-testid="pull-v2-auto-merge-disable"]')).not.toBeNull();
+      await clickTestId("pull-v2-auto-merge-disable");
+      expect(autoMergeDisableMock).toHaveBeenCalledWith({
+        owner: "ada",
+        name: "hello",
+        number: 42,
+      });
+      expectNoOctaneOverlayInDocument();
+    } finally {
+      tracker.dispose();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("allows a draft pull to arm auto-merge", async () => {
+    const tracker = trackDomErrors();
+    try {
+      await mount({ pull: { ...PULL, draft: true } });
+      await clickTestId("pull-v2-auto-merge-enable");
+      expect(autoMergeEnableMock).toHaveBeenCalledWith({
+        owner: "ada",
+        name: "hello",
+        number: 42,
+        method: "merge",
+      });
+      expectNoOctaneOverlayInDocument();
+    } finally {
+      tracker.dispose();
+      window.history.replaceState(null, "", "/");
+    }
+  });
   it("comments-panel toggle mounts/unmounts beside the tab body cleanly", async () => {
     const tracker = trackDomErrors();
     try {

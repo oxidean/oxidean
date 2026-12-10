@@ -28,7 +28,9 @@ pub fn current_head_approved_user_ids(
     super::latest_unambiguous_reviews_by_author(reviews.iter())
         .into_iter()
         .filter(|review| {
-            review.state == "approved" && review.commit_sha.as_deref() == Some(head_sha)
+            review.state == "approved"
+                && review.dismissed_at.is_none()
+                && review.commit_sha.as_deref() == Some(head_sha)
         })
         .map(|review| review.author_id.clone())
         .collect()
@@ -458,6 +460,14 @@ mod tests {
             ),
         ];
         assert!(current_head_approved_user_ids(&reviews, "head").is_empty());
+    }
+
+    #[test]
+    fn dismissed_approval_does_not_satisfy_codeowners() {
+        let mut dismissed = review("approval", "approved", Some(1));
+        dismissed.dismissed_at = Some("2026-11-22T12:01:00Z".into());
+
+        assert!(current_head_approved_user_ids(&[dismissed], "head").is_empty());
     }
 
     #[test]

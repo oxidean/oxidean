@@ -17887,6 +17887,15 @@ components:
             Milestone this pull belongs to (embedded object, GitHub parity with
             issues — PRs share the repo milestone set).
           nullable: true
+        auto_merge:
+          anyOf:
+          - $ref: '#/components/schemas/PullAutoMergePublic'
+          - enum:
+            - null
+          description: |-
+            Armed auto-merge state (COL-07); `None` = auto-merge not enabled.
+            GitHub's PR `autoMergeRequest` embed.
+          nullable: true
         codeowners_status:
           anyOf:
           - $ref: '#/components/schemas/PullCodeownersStatus'
@@ -17919,6 +17928,29 @@ components:
       - closed
       - merged
       description: 'PR lifecycle: open ↔ closed; merged is terminal for reopen-as-open of same merge.'
+    PullAutoMergePublic:
+      type: object
+      properties:
+        method:
+          $ref: '#/components/schemas/MergeMethod'
+          description: Merge method the merge will use when the gate greens.
+        set_by:
+          type: string
+          description: User id that armed auto-merge.
+        set_by_username:
+          type: string
+          description: Username of the arming user (display + REST `enabled_by` fill).
+        commit_title:
+          type: string
+          nullable: true
+        commit_message:
+          type: string
+          nullable: true
+      required:
+      - method
+      - set_by
+      - set_by_username
+      description: Armed auto-merge state on a pull (COL-07).
     PullCodeownersStatus:
       type: object
       properties:

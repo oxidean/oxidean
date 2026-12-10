@@ -1,5 +1,7 @@
 //! Uniform database adapter boundary — the only place dialect branching is allowed (D-08).
 
+pub const PULL_MERGE_IN_PROGRESS: &str = "pull merge publication is in progress";
+
 pub mod actions;
 pub mod actions_cache;
 pub mod admin;
@@ -39,6 +41,7 @@ pub mod pinned_repos;
 pub mod pool;
 pub mod probe;
 pub mod projects;
+pub mod pull_merge_publications;
 pub mod pulls;
 pub mod redirects;
 pub mod releases;
@@ -98,7 +101,7 @@ pub use issues::{
 };
 pub use lfs::LfsObjectRow;
 pub use mcp_settings::McpSettingsRow;
-pub use merge_queue::{MergeGroupRow, MergeQueueEntryRow};
+pub use merge_queue::{MergeGroupRow, MergeQueueEntryRow, QueueMergeClaim, QueueMergeFinalization};
 pub use milestones::MilestoneRow;
 pub use mirrors::{RepositoryMirrorRefResultRow, RepositoryMirrorRow};
 pub use notifications::NotificationRow;
@@ -117,7 +120,9 @@ pub use pats::PatRow;
 pub use pool::DbPool;
 use pool::DbPool as Pool;
 pub use projects::{ProjectCardLinkRow, ProjectCardRow, ProjectColumnRow, ProjectRow};
-pub use pulls::{PullCommentRow, PullReviewRow, PullRow, PullSearchFilters, RepoMergeSettingsRow};
+pub use pulls::{
+    PullCommentRow, PullHeadUpdate, PullReviewRow, PullRow, PullSearchFilters, RepoMergeSettingsRow,
+};
 pub use redirects::RedirectRow;
 pub use releases::{ReleaseAssetRow, ReleaseRow};
 pub use repo_activity::RepoActivityRow;
@@ -1619,8 +1624,17 @@ impl Database {
         state: &str,
         closed_at: Option<&str>,
         closed_by: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::set_state(self.require_pool()?, id, state, closed_at, closed_by).await
+    }
+
+    pub async fn close_pull_and_clear_auto_merge(
+        &self,
+        id: &str,
+        closed_at: &str,
+        closed_by: &str,
+    ) -> Result<bool, String> {
+        pulls::close_and_clear_auto_merge(self.require_pool()?, id, closed_at, closed_by).await
     }
 
     pub async fn get_repo_merge_settings(
@@ -1630,12 +1644,32 @@ impl Database {
         pulls::get_merge_settings(self.require_pool()?, repo_id).await
     }
 
+    pub async fn patch_repo_merge_settings(
+        &self,
+        repo_id: &str,
+        allow_merge_commit: Option<bool>,
+        allow_squash_merge: Option<bool>,
+        allow_rebase_merge: Option<bool>,
+        allow_auto_merge: Option<bool>,
+    ) -> Result<(), String> {
+        pulls::patch_merge_settings(
+            self.require_pool()?,
+            repo_id,
+            allow_merge_commit,
+            allow_squash_merge,
+            allow_rebase_merge,
+            allow_auto_merge,
+        )
+        .await
+    }
+
     pub async fn set_repo_merge_settings(
         &self,
         repo_id: &str,
         allow_merge_commit: bool,
         allow_squash_merge: bool,
         allow_rebase_merge: bool,
+        allow_auto_merge: bool,
     ) -> Result<(), String> {
         pulls::set_merge_settings(
             self.require_pool()?,
@@ -1643,8 +1677,170 @@ impl Database {
             allow_merge_commit,
             allow_squash_merge,
             allow_rebase_merge,
+            allow_auto_merge,
         )
         .await
+    }
+
+    /// Arm auto-merge on a pull (COL-07).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_pull_auto_merge(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
+        method: &str,
+        set_by: &str,
+        commit_title: Option<&str>,
+        commit_message: Option<&str>,
+    ) -> Result<bool, String> {
+        pulls::set_pull_auto_merge(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            expected_base_ref,
+            method,
+            set_by,
+            commit_title,
+            commit_message,
+        )
+        .await
+    }
+
+    /// Disarm auto-merge — explicit disable, head push, retarget, close.
+    pub async fn clear_pull_auto_merge(&self, id: &str) -> Result<bool, String> {
+        pulls::clear_pull_auto_merge(self.require_pool()?, id).await
+    }
+
+    /// Claim a pull for the interval between final eligibility checks and publication.
+    pub async fn claim_pull_merge(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
+        expected_auto_merge_method: Option<&str>,
+        expected_auto_merge_set_by: Option<&str>,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pulls::claim_pull_merge(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            expected_base_ref,
+            expected_auto_merge_method,
+            expected_auto_merge_set_by,
+            claim_id,
+        )
+        .await
+    }
+
+    pub async fn claim_pull_merge_with_publication(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        expected_base_ref: &str,
+        expected_auto_merge_method: Option<&str>,
+        expected_auto_merge_set_by: Option<&str>,
+        publication: &pull_merge_publications::PullMergePublicationRow,
+    ) -> Result<bool, String> {
+        pulls::claim_pull_merge_with_publication(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            expected_base_ref,
+            expected_auto_merge_method,
+            expected_auto_merge_set_by,
+            publication,
+        )
+        .await
+    }
+
+    pub async fn release_pull_merge_claim(&self, id: &str, claim_id: &str) -> Result<bool, String> {
+        pulls::release_pull_merge_claim(self.require_pool()?, id, claim_id).await
+    }
+
+    pub async fn touch_pull_merge_publication(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::touch(self.require_pool()?, pull_id, claim_id).await
+    }
+
+    pub async fn set_pull_merge_publication_base_sha(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        base_sha: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::set_base_sha(self.require_pool()?, pull_id, claim_id, base_sha)
+            .await
+    }
+
+    pub async fn set_pull_merge_publication_sha(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        merge_sha: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::set_merge_sha(self.require_pool()?, pull_id, claim_id, merge_sha)
+            .await
+    }
+
+    pub async fn list_stale_pull_merge_publications(
+        &self,
+        cutoff: &str,
+        limit: i64,
+    ) -> Result<Vec<pull_merge_publications::PullMergePublicationRow>, String> {
+        pull_merge_publications::list_stale(self.require_pool()?, cutoff, limit).await
+    }
+
+    pub async fn find_pull_merge_publication(
+        &self,
+        pull_id: &str,
+    ) -> Result<Option<pull_merge_publications::PullMergePublicationRow>, String> {
+        pull_merge_publications::find(self.require_pool()?, pull_id).await
+    }
+
+    pub async fn delete_pull_merge_publication(&self, claim_id: &str) -> Result<(), String> {
+        pull_merge_publications::delete(self.require_pool()?, claim_id).await
+    }
+
+    pub async fn discard_stale_pull_merge_publication_and_release(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+        cutoff: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::discard_stale_and_release(
+            self.require_pool()?,
+            pull_id,
+            claim_id,
+            cutoff,
+        )
+        .await
+    }
+
+    pub async fn discard_pull_merge_publication_and_release(
+        &self,
+        pull_id: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pull_merge_publications::discard_and_release(self.require_pool()?, pull_id, claim_id).await
+    }
+
+    /// Open pulls armed for auto-merge whose head is `head_sha`.
+    pub async fn list_armed_pulls_for_head(
+        &self,
+        repo_id: &str,
+        head_sha: &str,
+    ) -> Result<Vec<PullRow>, String> {
+        pulls::list_armed_pulls_for_head(self.require_pool()?, repo_id, head_sha).await
+    }
+
+    /// Open pulls in a repository that are armed for auto-merge.
+    pub async fn list_armed_pulls_for_repo(&self, repo_id: &str) -> Result<Vec<PullRow>, String> {
+        pulls::list_armed_pulls_for_repo(self.require_pool()?, repo_id).await
     }
 
     pub async fn set_repo_forked_from(
@@ -1659,42 +1855,69 @@ impl Database {
         pulls::get_forked_from(self.require_pool()?, repo_id).await
     }
 
+    pub async fn update_pull_base_sha_if_ref(
+        &self,
+        id: &str,
+        expected_base_ref: &str,
+        base_sha: &str,
+    ) -> Result<bool, String> {
+        pulls::update_base_sha_if_ref(self.require_pool()?, id, expected_base_ref, base_sha).await
+    }
+
+    /// `base = None` preserves the stored base — a title/body/draft-only
+    /// edit must not overwrite a base changed after the caller's snapshot.
     pub async fn update_pull_fields(
         &self,
         id: &str,
         title: &str,
         body: &str,
-        draft: bool,
-        base_ref: &str,
-        base_sha: &str,
-    ) -> Result<(), String> {
-        pulls::update_fields(
-            self.require_pool()?,
-            id,
-            title,
-            body,
-            draft,
-            base_ref,
-            base_sha,
-        )
-        .await
+        draft: Option<bool>,
+        base: Option<(&str, &str)>,
+    ) -> Result<bool, String> {
+        pulls::update_fields(self.require_pool()?, id, title, body, draft, base).await
     }
 
     pub async fn mark_pull_merged(
         &self,
         id: &str,
+        expected_head_sha: &str,
         merged_by: &str,
         merge_commit_sha: &str,
         merge_method: &str,
         merged_at: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         pulls::mark_merged(
             self.require_pool()?,
             id,
+            expected_head_sha,
             merged_by,
             merge_commit_sha,
             merge_method,
             merged_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_claimed_pull_merged(
+        &self,
+        id: &str,
+        expected_head_sha: &str,
+        merged_by: &str,
+        merge_commit_sha: &str,
+        merge_method: &str,
+        merged_at: &str,
+        claim_id: &str,
+    ) -> Result<bool, String> {
+        pulls::mark_merged_claimed(
+            self.require_pool()?,
+            id,
+            expected_head_sha,
+            merged_by,
+            merge_commit_sha,
+            merge_method,
+            merged_at,
+            claim_id,
         )
         .await
     }
@@ -1801,7 +2024,11 @@ impl Database {
         pulls::mark_pull_line_comments_outdated(self.require_pool()?, pull_id).await
     }
 
-    pub async fn update_pull_head_sha(&self, id: &str, head_sha: &str) -> Result<(), String> {
+    pub async fn update_pull_head_sha(
+        &self,
+        id: &str,
+        head_sha: &str,
+    ) -> Result<PullHeadUpdate, String> {
         pulls::update_pull_head_sha(self.require_pool()?, id, head_sha).await
     }
 
@@ -2066,6 +2293,40 @@ impl Database {
             require_code_owner_reviews,
         )
         .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn insert_pull_review_with_comments(
+        &self,
+        id: &str,
+        pull_id: &str,
+        author_id: &str,
+        state: &str,
+        body: &str,
+        commit_sha: Option<&str>,
+        comment_ids: &[String],
+    ) -> Result<PullReviewRow, String> {
+        let row = pulls::insert_pull_review_with_comments(
+            self.require_pool()?,
+            id,
+            pull_id,
+            author_id,
+            state,
+            body,
+            commit_sha,
+            comment_ids,
+        )
+        .await?;
+        let _ = contribution_days::bump_for_pull(
+            self.require_pool()?,
+            author_id,
+            pull_id,
+            contribution_days::day_of(&row.submitted_at),
+            "review",
+            1,
+        )
+        .await;
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2987,6 +3248,38 @@ impl Database {
         merge_queue::list_merge_queue_entries_for_group(self.require_pool()?, group_id).await
     }
 
+    pub async fn dequeue_merge_queue_entry_for_draft_transition(
+        &self,
+        id: &str,
+        pull_id: &str,
+        dequeue_reason: &str,
+    ) -> Result<Option<MergeQueueEntryRow>, String> {
+        merge_queue::dequeue_merge_queue_entry_for_draft_transition(
+            self.require_pool()?,
+            id,
+            pull_id,
+            dequeue_reason,
+        )
+        .await
+    }
+
+    pub async fn dequeue_merge_queue_entry_for_group_member(
+        &self,
+        id: &str,
+        pull_id: &str,
+        group_id: &str,
+        dequeue_reason: &str,
+    ) -> Result<Option<MergeQueueEntryRow>, String> {
+        merge_queue::dequeue_merge_queue_entry_for_group_member(
+            self.require_pool()?,
+            id,
+            pull_id,
+            group_id,
+            dequeue_reason,
+        )
+        .await
+    }
+
     pub async fn set_merge_queue_entry_state(
         &self,
         id: &str,
@@ -3000,11 +3293,20 @@ impl Database {
     pub async fn set_entry_group_and_chain(
         &self,
         entry_id: &str,
+        expected_group_id: Option<&str>,
         group_id: Option<&str>,
         chain_sha: &str,
-    ) -> Result<(), String> {
-        merge_queue::set_entry_group_and_chain(self.require_pool()?, entry_id, group_id, chain_sha)
-            .await
+        tested_head_sha: &str,
+    ) -> Result<bool, String> {
+        merge_queue::set_entry_group_and_chain(
+            self.require_pool()?,
+            entry_id,
+            expected_group_id,
+            group_id,
+            chain_sha,
+            tested_head_sha,
+        )
+        .await
     }
 
     pub async fn insert_merge_group(
@@ -3034,6 +3336,33 @@ impl Database {
         state: &str,
     ) -> Result<Option<MergeGroupRow>, String> {
         merge_queue::set_merge_group_state(self.require_pool()?, id, state).await
+    }
+
+    pub async fn claim_merge_queue_group(
+        &self,
+        group_id: &str,
+        claims: &[QueueMergeClaim],
+    ) -> Result<bool, String> {
+        merge_queue::claim_merge_queue_group(self.require_pool()?, group_id, claims).await
+    }
+
+    pub async fn finalize_merge_queue_group(
+        &self,
+        group_id: &str,
+        finalizations: &[QueueMergeFinalization],
+        merged_at: &str,
+    ) -> Result<bool, String> {
+        merge_queue::finalize_merge_queue_group(
+            self.require_pool()?,
+            group_id,
+            finalizations,
+            merged_at,
+        )
+        .await
+    }
+
+    pub async fn destroy_merge_group_if_unclaimed(&self, group_id: &str) -> Result<bool, String> {
+        merge_queue::destroy_merge_group_if_unclaimed(self.require_pool()?, group_id).await
     }
 
     pub async fn find_merge_group(&self, id: &str) -> Result<Option<MergeGroupRow>, String> {
@@ -5232,6 +5561,14 @@ impl Database {
         checks::insert_check_suite(self.require_pool()?, s).await
     }
 
+    /// Get or create an Actions run's check suite under its unique run key.
+    pub async fn get_or_create_actions_check_suite(
+        &self,
+        s: &checks::NewCheckSuite<'_>,
+    ) -> Result<checks::ActionsCheckSuiteProjection, String> {
+        checks::get_or_create_actions_check_suite(self.require_pool()?, s).await
+    }
+
     pub async fn find_check_suite(
         &self,
         id: &str,
@@ -5268,6 +5605,14 @@ impl Database {
         checks::list_check_suites(self.require_pool()?, repository_id, head_sha, limit).await
     }
 
+    pub async fn summarize_check_suites(
+        &self,
+        repository_id: &str,
+        head_sha: &str,
+    ) -> Result<(i64, i64, i64), String> {
+        checks::summarize_check_suites(self.require_pool()?, repository_id, head_sha).await
+    }
+
     pub async fn update_check_suite_state(
         &self,
         id: &str,
@@ -5290,6 +5635,16 @@ impl Database {
         r: &checks::NewCheckRun<'_>,
     ) -> Result<checks::CheckRunRow, String> {
         checks::insert_check_run(self.require_pool()?, r).await
+    }
+
+    /// Apply one Actions job's check projection atomically with attempt
+    /// ordering and terminal-state protection.
+    pub async fn project_action_check_run(
+        &self,
+        r: &checks::NewCheckRun<'_>,
+        attempt: i64,
+    ) -> Result<checks::ActionsCheckRunProjection, String> {
+        checks::project_action_check_run(self.require_pool()?, r, attempt).await
     }
 
     pub async fn find_check_run(&self, id: &str) -> Result<Option<checks::CheckRunRow>, String> {
@@ -5336,11 +5691,20 @@ impl Database {
         .await
     }
 
+    pub async fn list_check_run_gate_rows(
+        &self,
+        repository_id: &str,
+        head_sha: &str,
+        limit: i64,
+    ) -> Result<Vec<checks::CheckRunGateRow>, String> {
+        checks::list_check_run_gate_rows(self.require_pool()?, repository_id, head_sha, limit).await
+    }
+
     pub async fn update_check_run(
         &self,
         id: &str,
         patch: &checks::CheckRunPatch<'_>,
-    ) -> Result<checks::CheckRunRow, String> {
+    ) -> Result<checks::CheckRunUpdate, String> {
         checks::update_check_run(self.require_pool()?, id, patch).await
     }
 

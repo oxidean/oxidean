@@ -821,6 +821,7 @@ export function PullV2Overview(props: PullV2OverviewProps) @{
       repoName={props.repoName}
       number={props.number}
       canWrite={props.canWrite}
+      currentUserId={props.currentUserId}
       pullState={(props.pull.state as string) ?? "open"}
       draft={props.pull.draft}
       headSha={props.pull.head_sha}

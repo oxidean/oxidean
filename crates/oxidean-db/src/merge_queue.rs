@@ -10,6 +10,27 @@ use sqlx::Row;
 use crate::pool::DbPool;
 
 #[derive(Debug, Clone)]
+pub struct QueueMergeClaim {
+    pub entry_id: String,
+    pub pull_id: String,
+    pub expected_head_sha: String,
+    pub base_ref: String,
+    pub claim_id: String,
+    pub publication_confirmed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueMergeFinalization {
+    pub entry_id: String,
+    pub pull_id: String,
+    pub expected_head_sha: String,
+    pub merge_commit_sha: String,
+    pub merged_by: String,
+    pub claim_id: String,
+    pub publication_confirmed: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MergeQueueEntryRow {
     pub id: String,
     pub repo_id: String,
@@ -21,6 +42,7 @@ pub struct MergeQueueEntryRow {
     pub state: String,
     pub group_id: Option<String>,
     pub enqueued_by: String,
+    pub tested_head_sha: String,
     /// The merge-commit link this PR produced in its group's chain — recorded
     /// on the PR as `merge_commit_sha` when the group lands.
     pub chain_sha: String,
@@ -80,6 +102,9 @@ macro_rules! map_entry {
             enqueued_by: row
                 .try_get("enqueued_by")
                 .map_err(|e| format!("mq entry row: {e}"))?,
+            tested_head_sha: row
+                .try_get("tested_head_sha")
+                .map_err(|e| format!("mq entry row: {e}"))?,
             chain_sha: row
                 .try_get("chain_sha")
                 .map_err(|e| format!("mq entry row: {e}"))?,
@@ -132,19 +157,19 @@ macro_rules! map_group {
 }
 
 const ENTRY_SELECT_PG: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
        to_char(e.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at \
 FROM merge_queue_entries e";
 
 const ENTRY_SELECT_MYSQL: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        DATE_FORMAT(e.created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at, \
        DATE_FORMAT(e.updated_at, '%Y-%m-%dT%H:%i:%sZ') AS updated_at \
 FROM merge_queue_entries e";
 
 const ENTRY_SELECT_SQLITE: &str = "SELECT e.id, e.repo_id, e.pull_id, e.pull_number, e.base_ref, \
-       e.position, e.state, e.group_id, e.enqueued_by, e.chain_sha, e.dequeue_reason, \
+       e.position, e.state, e.group_id, e.enqueued_by, e.tested_head_sha, e.chain_sha, e.dequeue_reason, \
        strftime('%Y-%m-%dT%H:%M:%SZ', e.created_at) AS created_at, \
        strftime('%Y-%m-%dT%H:%M:%SZ', e.updated_at) AS updated_at \
 FROM merge_queue_entries e";
@@ -193,6 +218,11 @@ pub async fn insert_merge_queue_entry(
 ) -> Result<MergeQueueEntryRow, String> {
     match pool {
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_pull_merge_gate_postgres(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO merge_queue_entries
                    (id, repo_id, pull_id, pull_number, base_ref, position, state, enqueued_by)
@@ -207,11 +237,19 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_number)
             .bind(base_ref)
             .bind(enqueued_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_pull_merge_gate_mysql(&mut tx, pull_id).await?;
             // MySQL bars the target table in the INSERT…SELECT source — the
             // derived table materializes it first. `queued_pull` is a
             // maintained (not generated) column: generated expressions cannot
@@ -232,11 +270,20 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_id)
             .bind(repo_id)
             .bind(base_ref)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin insert merge_queue_entry failed: {e}"))?;
+            crate::pulls::lock_repo_merge_gate_sqlite(&mut tx, repo_id).await?;
+            crate::pulls::lock_pull_merge_gate_sqlite(&mut tx, pull_id).await?;
             sqlx::query(
                 "INSERT INTO merge_queue_entries
                    (id, repo_id, pull_id, pull_number, base_ref, position, state, enqueued_by)
@@ -251,9 +298,12 @@ pub async fn insert_merge_queue_entry(
             .bind(pull_number)
             .bind(base_ref)
             .bind(enqueued_by)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("insert merge_queue_entry failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit insert merge_queue_entry failed: {e}"))?;
         }
     }
     find_merge_queue_entry(pool, id)
@@ -593,20 +643,323 @@ pub async fn list_merge_queue_entries_for_group(
     }
 }
 
+async fn dequeue_entry_if_unclaimed(
+    pool: &DbPool,
+    id: &str,
+    dequeue_reason: &str,
+    expected_pull_id: Option<&str>,
+    expected_group_id: Option<&str>,
+    expected_draft: Option<bool>,
+) -> Result<Option<MergeQueueEntryRow>, String> {
+    let now = now_expr(pool);
+    match pool {
+        DbPool::Postgres(conn) => {
+            let mut tx = conn
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq dequeue: {e}"))?;
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = $1 AND state = 'queued' FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock mq entry: {e}"))?;
+            let Some((pull_id, group_id)) = entry else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq dequeue: {e}"))?;
+                return Ok(None);
+            };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            let claim = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT merge_claim_id FROM pull_requests WHERE id = $1 FOR UPDATE",
+            )
+            .bind(&pull_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock pull for mq dequeue: {e}"))?;
+            if claim.flatten().is_some() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
+                return find_merge_queue_entry(pool, id).await;
+            }
+            if let Some(expected_draft) = expected_draft {
+                let draft = sqlx::query_scalar::<_, bool>(
+                    "SELECT draft FROM pull_requests WHERE id = $1 FOR UPDATE",
+                )
+                .bind(&pull_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = $3"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = $1, updated_at = {now} WHERE id = $2 AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq dequeue: {e}"))?;
+        }
+        DbPool::MySql(conn) => {
+            let mut tx = conn
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq dequeue: {e}"))?;
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = ? AND state = 'queued' FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock mq entry: {e}"))?;
+            let Some((pull_id, group_id)) = entry else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq dequeue: {e}"))?;
+                return Ok(None);
+            };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            let claim = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT merge_claim_id FROM pull_requests WHERE id = ? FOR UPDATE",
+            )
+            .bind(&pull_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock pull for mq dequeue: {e}"))?;
+            if claim.flatten().is_some() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
+                return find_merge_queue_entry(pool, id).await;
+            }
+            if let Some(expected_draft) = expected_draft {
+                let draft = sqlx::query_scalar::<_, bool>(
+                    "SELECT draft FROM pull_requests WHERE id = ? FOR UPDATE",
+                )
+                .bind(&pull_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = ?"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, queued_pull = NULL, updated_at = {now} WHERE id = ? AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq dequeue: {e}"))?;
+        }
+        DbPool::Sqlite(conn) => {
+            let mut tx = conn
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq dequeue: {e}"))?;
+            let locked = sqlx::query(
+                "UPDATE merge_queue_entries SET state = state WHERE id = ? AND state = 'queued'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("lock mq entry: {e}"))?;
+            if locked.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            let entry = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT pull_id, group_id FROM merge_queue_entries WHERE id = ? AND state = 'queued'",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read mq pull: {e}"))?;
+            let Some((pull_id, group_id)) = entry else {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq dequeue: {e}"))?;
+                return Ok(None);
+            };
+            if expected_pull_id.is_some_and(|expected| expected != pull_id)
+                || expected_group_id.is_some_and(|expected| group_id.as_deref() != Some(expected))
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            let claim = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT merge_claim_id FROM pull_requests WHERE id = ?",
+            )
+            .bind(&pull_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read pull claim: {e}"))?;
+            if claim.flatten().is_some() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback claimed mq dequeue: {e}"))?;
+                return find_merge_queue_entry(pool, id).await;
+            }
+            if let Some(expected_draft) = expected_draft {
+                let draft =
+                    sqlx::query_scalar::<_, bool>("SELECT draft FROM pull_requests WHERE id = ?")
+                        .bind(&pull_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| format!("read pull draft for mq dequeue: {e}"))?
+                        .unwrap_or(false);
+                if draft != expected_draft {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                    return Ok(None);
+                }
+            }
+            let group_clause = if expected_group_id.is_some() {
+                " AND group_id = ?"
+            } else {
+                ""
+            };
+            let mut update = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE merge_queue_entries SET state = 'dequeued', dequeue_reason = ?, updated_at = {now} WHERE id = ? AND state = 'queued'{group_clause}")))
+                .bind(dequeue_reason)
+                .bind(id);
+            if let Some(group_id) = expected_group_id {
+                update = update.bind(group_id);
+            }
+            if update
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("dequeue mq entry: {e}"))?
+                .rows_affected()
+                != 1
+            {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback stale mq dequeue: {e}"))?;
+                return Ok(None);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq dequeue: {e}"))?;
+        }
+    }
+    find_merge_queue_entry(pool, id).await
+}
+
 /// Terminal-state an entry — `merged` | `dequeued` (reason records why:
 /// `removed`, `failed_checks`, `head_moved`, `closed`).
+pub async fn dequeue_merge_queue_entry_for_draft_transition(
+    pool: &DbPool,
+    id: &str,
+    pull_id: &str,
+    dequeue_reason: &str,
+) -> Result<Option<MergeQueueEntryRow>, String> {
+    dequeue_entry_if_unclaimed(pool, id, dequeue_reason, Some(pull_id), None, Some(true)).await
+}
+
+pub async fn dequeue_merge_queue_entry_for_group_member(
+    pool: &DbPool,
+    id: &str,
+    pull_id: &str,
+    group_id: &str,
+    dequeue_reason: &str,
+) -> Result<Option<MergeQueueEntryRow>, String> {
+    dequeue_entry_if_unclaimed(
+        pool,
+        id,
+        dequeue_reason,
+        Some(pull_id),
+        Some(group_id),
+        None,
+    )
+    .await
+}
+
 pub async fn set_merge_queue_entry_state(
     pool: &DbPool,
     id: &str,
     state: &str,
     dequeue_reason: &str,
 ) -> Result<Option<MergeQueueEntryRow>, String> {
+    if state == "dequeued" {
+        return dequeue_entry_if_unclaimed(pool, id, dequeue_reason, None, None, None).await;
+    }
     let now = now_expr(pool);
     match pool {
         DbPool::Postgres(p) => {
             let sql = format!(
                 "UPDATE merge_queue_entries SET state = $1, dequeue_reason = $2, \
-                   updated_at = {now} WHERE id = $3"
+                   updated_at = {now} WHERE id = $3 \
+                   AND ($1 <> 'dequeued' OR NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = merge_queue_entries.pull_id AND p.merge_claim_id IS NOT NULL))"
             );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
@@ -622,13 +975,15 @@ pub async fn set_merge_queue_entry_state(
             let sql = format!(
                 "UPDATE merge_queue_entries SET state = ?, dequeue_reason = ?, \
                    queued_pull = IF(? = 'queued', pull_id, NULL), \
-                   updated_at = {now} WHERE id = ?"
+                   updated_at = {now} WHERE id = ? \
+                   AND (? <> 'dequeued' OR NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = merge_queue_entries.pull_id AND p.merge_claim_id IS NOT NULL))"
             );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(dequeue_reason)
                 .bind(state)
                 .bind(id)
+                .bind(state)
                 .execute(p)
                 .await
                 .map_err(|e| format!("set mq entry state failed: {e}"))?;
@@ -636,12 +991,14 @@ pub async fn set_merge_queue_entry_state(
         DbPool::Sqlite(p) => {
             let sql = format!(
                 "UPDATE merge_queue_entries SET state = ?, dequeue_reason = ?, \
-                   updated_at = {now} WHERE id = ?"
+                   updated_at = {now} WHERE id = ? \
+                   AND (? <> 'dequeued' OR NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = merge_queue_entries.pull_id AND p.merge_claim_id IS NOT NULL))"
             );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(dequeue_reason)
                 .bind(id)
+                .bind(state)
                 .execute(p)
                 .await
                 .map_err(|e| format!("set mq entry state failed: {e}"))?;
@@ -656,52 +1013,159 @@ pub async fn set_merge_queue_entry_state(
 pub async fn set_entry_group_and_chain(
     pool: &DbPool,
     entry_id: &str,
+    expected_group_id: Option<&str>,
     group_id: Option<&str>,
     chain_sha: &str,
-) -> Result<(), String> {
-    let now = now_expr(pool);
-    match pool {
-        DbPool::Postgres(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, \
-                   updated_at = {now} WHERE id = $3"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    tested_head_sha: &str,
+) -> Result<bool, String> {
+    match (expected_group_id, group_id) {
+        (None, Some(group_id)) => match pool {
+            DbPool::Postgres(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM merge_groups WHERE id = $1 FOR UPDATE",
+                )
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.as_deref() != Some("checking") {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = $1, chain_sha = $2, tested_head_sha = $3, updated_at = now() \
+                     WHERE id = $4 AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
-        }
-        DbPool::MySql(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, \
-                   updated_at = {now} WHERE id = ?"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+            DbPool::MySql(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM merge_groups WHERE id = ? FOR UPDATE",
+                )
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.as_deref() != Some("checking") {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, tested_head_sha = ?, updated_at = CURRENT_TIMESTAMP \
+                     WHERE id = ? AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
-        }
-        DbPool::Sqlite(p) => {
-            let sql = format!(
-                "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, \
-                   updated_at = {now} WHERE id = ?"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+            DbPool::Sqlite(p) => {
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| format!("begin mq group attachment failed: {e}"))?;
+                let checking = sqlx::query(
+                    "UPDATE merge_groups SET updated_at = updated_at WHERE id = ? AND state = 'checking'",
+                )
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("lock mq group attachment failed: {e}"))?;
+                if checking.rows_affected() != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq group attachment failed: {e}"))?;
+                    return Ok(false);
+                }
+                let changed = sqlx::query(
+                    "UPDATE merge_queue_entries SET group_id = ?, chain_sha = ?, tested_head_sha = ?, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                     WHERE id = ? AND state = 'queued' AND group_id IS NULL",
+                )
                 .bind(group_id)
                 .bind(chain_sha)
+                .bind(tested_head_sha)
                 .bind(entry_id)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("set mq entry group/chain failed: {e}"))?;
+                .map_err(|e| format!("attach mq entry to group failed: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| format!("commit mq group attachment failed: {e}"))?;
+                Ok(changed.rows_affected() == 1)
+            }
+        },
+        (Some(expected_group_id), None) => {
+            let changed = match pool {
+                DbPool::Postgres(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = now() \
+                         WHERE id = $1 AND group_id = $2",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+                DbPool::MySql(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = CURRENT_TIMESTAMP \
+                         WHERE id = ? AND group_id = ?",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+                DbPool::Sqlite(p) => {
+                    sqlx::query(
+                        "UPDATE merge_queue_entries SET group_id = NULL, chain_sha = '', tested_head_sha = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') \
+                         WHERE id = ? AND group_id = ?",
+                    )
+                    .bind(entry_id)
+                    .bind(expected_group_id)
+                    .execute(p)
+                    .await
+                    .map_err(|e| format!("clear mq entry group failed: {e}"))?
+                    .rows_affected()
+                }
+            };
+            Ok(changed == 1)
         }
+        _ => Err("invalid expected and target merge group ids".into()),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +1247,541 @@ pub async fn insert_merge_group(
         .ok_or_else(|| "merge_group row vanished after insert".to_string())
 }
 
+/// Claim every queued pull in a live group in one transaction. Claim IDs are
+/// stable across retries, so a published Git ref can be finalized after a
+/// process restart without taking over another publisher's claim.
+pub async fn claim_merge_queue_group(
+    pool: &DbPool,
+    group_id: &str,
+    claims: &[QueueMergeClaim],
+) -> Result<bool, String> {
+    if claims.is_empty() {
+        return Ok(false);
+    }
+    let mut entry_ids = std::collections::HashSet::new();
+    if claims
+        .iter()
+        .any(|claim| !entry_ids.insert(&claim.entry_id))
+    {
+        return Ok(false);
+    }
+    match pool {
+        DbPool::Postgres(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq claim: {e}"))?;
+            let live = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_groups WHERE id = $1 AND state = 'checking' FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group for claim: {e}"))?;
+            if live.is_none() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            let live_entries = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_queue_entries WHERE group_id = $1 AND state = 'queued' ORDER BY id FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group entries: {e}"))?;
+            if live_entries.len() != claims.len() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            for claim in claims {
+                let changed = sqlx::query(
+                    "UPDATE pull_requests SET merge_claim_id = $1 WHERE id = $2 \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = $1) \
+                     AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $3 \
+                       AND e.pull_id = pull_requests.id AND e.group_id = $4 AND e.state = 'queued') \
+                     AND ($5 OR (state = 'open' AND draft = false AND head_sha = $6 AND base_ref = $7))",
+                )
+                .bind(&claim.claim_id).bind(&claim.pull_id).bind(&claim.entry_id).bind(group_id)
+                .bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
+                .execute(&mut *tx).await.map_err(|e| format!("claim merge group pull: {e}"))?;
+                let already_owned = if changed.rows_affected() == 1 {
+                    true
+                } else {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = $1 AND merge_claim_id = $2 AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = $3 AND e.pull_id = pull_requests.id AND e.group_id = $4 AND e.state = 'queued') AND ($5 OR (state = 'open' AND draft = false AND head_sha = $6 AND base_ref = $7))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
+                        .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
+                };
+                if !already_owned {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq claim: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq claim: {e}"))?;
+            Ok(true)
+        }
+        DbPool::MySql(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq claim: {e}"))?;
+            let live = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_groups WHERE id = ? AND state = 'checking' FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group for claim: {e}"))?;
+            if live.is_none() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            let live_entries = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_queue_entries WHERE group_id = ? AND state = 'queued' ORDER BY id FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group entries: {e}"))?;
+            if live_entries.len() != claims.len() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            for claim in claims {
+                let changed = sqlx::query(
+                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
+                     AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
+                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
+                     AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                )
+                .bind(&claim.claim_id)
+                .bind(&claim.pull_id)
+                .bind(&claim.claim_id)
+                .bind(&claim.entry_id)
+                .bind(group_id)
+                .bind(claim.publication_confirmed)
+                .bind(&claim.expected_head_sha)
+                .bind(&claim.base_ref)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("claim merge group pull: {e}"))?;
+                let already_owned = if changed.rows_affected() == 1 {
+                    true
+                } else {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
+                        .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
+                };
+                if !already_owned {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq claim: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq claim: {e}"))?;
+            Ok(true)
+        }
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq claim: {e}"))?;
+            // The no-op write obtains SQLite's single-writer reservation before
+            // checking rows, serializing competing group claim transactions.
+            let live = sqlx::query(
+                "UPDATE merge_groups SET updated_at = updated_at WHERE id = ? AND state = 'checking'",
+            ).bind(group_id).execute(&mut *tx).await
+                .map_err(|e| format!("lock merge group for claim: {e}"))?;
+            if live.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM merge_queue_entries WHERE group_id = ? AND state = 'queued'",
+            )
+            .bind(group_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| format!("count merge group entries: {e}"))?;
+            if count != claims.len() as i64 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq claim: {e}"))?;
+                return Ok(false);
+            }
+            for claim in claims {
+                let changed = sqlx::query(
+                    "UPDATE pull_requests SET merge_claim_id = ? WHERE id = ? \
+                     AND (merge_claim_id IS NULL OR merge_claim_id = ?) \
+                     AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? \
+                       AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') \
+                     AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                )
+                .bind(&claim.claim_id)
+                .bind(&claim.pull_id)
+                .bind(&claim.claim_id)
+                .bind(&claim.entry_id)
+                .bind(group_id)
+                .bind(claim.publication_confirmed)
+                .bind(&claim.expected_head_sha)
+                .bind(&claim.base_ref)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("claim merge group pull: {e}"))?;
+                let already_owned = if changed.rows_affected() == 1 {
+                    true
+                } else {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM pull_requests WHERE id = ? AND merge_claim_id = ? AND EXISTS (SELECT 1 FROM merge_queue_entries e WHERE e.id = ? AND e.pull_id = pull_requests.id AND e.group_id = ? AND e.state = 'queued') AND (? OR (state = 'open' AND draft = 0 AND head_sha = ? AND base_ref = ?))",
+                    ).bind(&claim.pull_id).bind(&claim.claim_id).bind(&claim.entry_id).bind(group_id).bind(claim.publication_confirmed).bind(&claim.expected_head_sha).bind(&claim.base_ref)
+                        .fetch_one(&mut *tx).await.map_err(|e| format!("verify existing group claim: {e}"))? == 1
+                };
+                if !already_owned {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq claim: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq claim: {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Atomically materialize all pull/entry rows and the group's merged terminal
+/// state. A failed transaction leaves the stable claims intact for retry.
+pub async fn finalize_merge_queue_group(
+    pool: &DbPool,
+    group_id: &str,
+    finalizations: &[QueueMergeFinalization],
+    merged_at: &str,
+) -> Result<bool, String> {
+    match pool {
+        DbPool::Postgres(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq finalization: {e}"))?;
+            let state = sqlx::query_scalar::<_, String>(
+                "SELECT state FROM merge_groups WHERE id = $1 FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group finalization: {e}"))?;
+            match state.as_deref() {
+                Some("merged") => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("commit idempotent finalization: {e}"))?;
+                    return Ok(false);
+                }
+                Some("checking") => {}
+                _ => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let entries = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_queue_entries WHERE group_id = $1 AND state = 'queued' \
+                 ORDER BY id FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group entries: {e}"))?;
+            if entries.len() != finalizations.len() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            for item in finalizations {
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = $1, merge_commit_sha = $2, merge_method = 'merge', merged_at = $3::timestamptz, closed_at = $3::timestamptz, closed_by = $1, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = now() WHERE id = $4 AND merge_claim_id = $6 AND ($7 OR (state = 'open' AND head_sha = $5))")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(&item.pull_id).bind(&item.expected_head_sha).bind(&item.claim_id).bind(item.publication_confirmed)
+                    .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
+                let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', updated_at = now() WHERE id = $1 AND group_id = $2 AND state = 'queued'")
+                    .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;
+                if pull.rows_affected() != 1 || entry.rows_affected() != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let group = sqlx::query("UPDATE merge_groups SET state = 'merged', updated_at = now() WHERE id = $1 AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize merge group: {e}"))?;
+            if group.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq finalization: {e}"))?;
+            Ok(true)
+        }
+        DbPool::MySql(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq finalization: {e}"))?;
+            let state = sqlx::query_scalar::<_, String>(
+                "SELECT state FROM merge_groups WHERE id = ? FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group finalization: {e}"))?;
+            match state.as_deref() {
+                Some("merged") => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("commit idempotent finalization: {e}"))?;
+                    return Ok(false);
+                }
+                Some("checking") => {}
+                _ => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let entries = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_queue_entries WHERE group_id = ? AND state = 'queued' \
+                 ORDER BY id FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group entries: {e}"))?;
+            if entries.len() != finalizations.len() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            for item in finalizations {
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_at = STR_TO_DATE(REPLACE(REPLACE(?, 'T', ' '), 'Z', ''), '%Y-%m-%d %H:%i:%s'), closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND (? OR (state = 'open' AND head_sha = ?)) AND merge_claim_id = ?")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(item.publication_confirmed).bind(&item.expected_head_sha).bind(&item.claim_id)
+                    .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
+                let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', queued_pull = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND group_id = ? AND state = 'queued'")
+                    .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;
+                if pull.rows_affected() != 1 || entry.rows_affected() != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let group = sqlx::query("UPDATE merge_groups SET state = 'merged', checking_key = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize merge group: {e}"))?;
+            if group.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq finalization: {e}"))?;
+            Ok(true)
+        }
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin mq finalization: {e}"))?;
+            let lock = sqlx::query(
+                "UPDATE merge_groups SET updated_at = updated_at WHERE id = ? AND state = 'checking'",
+            )
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group finalization: {e}"))?;
+            let state =
+                sqlx::query_scalar::<_, String>("SELECT state FROM merge_groups WHERE id = ?")
+                    .bind(group_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| format!("read merge group finalization: {e}"))?;
+            match state.as_deref() {
+                Some("merged") if lock.rows_affected() == 0 => {
+                    tx.commit()
+                        .await
+                        .map_err(|e| format!("commit idempotent finalization: {e}"))?;
+                    return Ok(false);
+                }
+                Some("checking") if lock.rows_affected() == 1 => {}
+                _ => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let entries = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_queue_entries WHERE group_id = ? AND state = 'queued' ORDER BY id",
+            )
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("lock merge group entries: {e}"))?;
+            if entries.len() != finalizations.len() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            for item in finalizations {
+                let pull = sqlx::query("UPDATE pull_requests SET state = 'merged', merged_by = ?, merge_commit_sha = ?, merge_method = 'merge', merged_at = ?, closed_at = ?, closed_by = ?, auto_merge_method = NULL, auto_merge_set_by = NULL, auto_merge_commit_title = NULL, auto_merge_commit_message = NULL, merge_claim_id = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND (? OR (state = 'open' AND head_sha = ?)) AND merge_claim_id = ?")
+                    .bind(&item.merged_by).bind(&item.merge_commit_sha).bind(merged_at).bind(merged_at).bind(&item.merged_by).bind(&item.pull_id).bind(item.publication_confirmed).bind(&item.expected_head_sha).bind(&item.claim_id)
+                    .execute(&mut *tx).await.map_err(|e| format!("finalize queue pull: {e}"))?;
+                let entry = sqlx::query("UPDATE merge_queue_entries SET state = 'merged', dequeue_reason = '', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND group_id = ? AND state = 'queued'")
+                    .bind(&item.entry_id).bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize queue entry: {e}"))?;
+                if pull.rows_affected() != 1 || entry.rows_affected() != 1 {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                    return Ok(false);
+                }
+            }
+            let group = sqlx::query("UPDATE merge_groups SET state = 'merged', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("finalize merge group: {e}"))?;
+            if group.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback mq finalization: {e}"))?;
+                return Ok(false);
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit mq finalization: {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Destroy only a still-checking group with no active pull publisher. The
+/// group row lock serializes this against atomic group claim/finalization.
+pub async fn destroy_merge_group_if_unclaimed(
+    pool: &DbPool,
+    group_id: &str,
+) -> Result<bool, String> {
+    match pool {
+        DbPool::Postgres(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin group destroy: {e}"))?;
+            let live = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_groups WHERE id = $1 AND state = 'checking' FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock group destroy: {e}"))?;
+            if live.is_none() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = $1 AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            if claimed != 0 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let changed = sqlx::query("UPDATE merge_groups SET state = 'destroyed', updated_at = now() WHERE id = $1 AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("destroy merge group: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit group destroy: {e}"))?;
+            Ok(changed.rows_affected() == 1)
+        }
+        DbPool::MySql(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin group destroy: {e}"))?;
+            let live = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM merge_groups WHERE id = ? AND state = 'checking' FOR UPDATE",
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("lock group destroy: {e}"))?;
+            if live.is_none() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            if claimed != 0 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let changed = sqlx::query("UPDATE merge_groups SET state = 'destroyed', checking_key = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("destroy merge group: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit group destroy: {e}"))?;
+            Ok(changed.rows_affected() == 1)
+        }
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("begin group destroy: {e}"))?;
+            let lock = sqlx::query("UPDATE merge_groups SET updated_at = updated_at WHERE id = ? AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("lock group destroy: {e}"))?;
+            if lock.rows_affected() != 1 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let claimed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merge_queue_entries e JOIN pull_requests p ON p.id = e.pull_id WHERE e.group_id = ? AND e.state = 'queued' AND p.merge_claim_id IS NOT NULL").bind(group_id).fetch_one(&mut *tx).await.map_err(|e| format!("check group claims: {e}"))?;
+            if claimed != 0 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("rollback group destroy: {e}"))?;
+                return Ok(false);
+            }
+            let changed = sqlx::query("UPDATE merge_groups SET state = 'destroyed', updated_at = strftime('%Y-%m-%d %H:%M:%S','now') WHERE id = ? AND state = 'checking'").bind(group_id).execute(&mut *tx).await.map_err(|e| format!("destroy merge group: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit group destroy: {e}"))?;
+            Ok(changed.rows_affected() == 1)
+        }
+    }
+}
+
 /// Terminal-state flip for a group — `checking` → `merged` | `destroyed`.
 /// Also releases the `checking`-per-base unique slot so the next train
 /// batch can form.
@@ -794,8 +1793,9 @@ pub async fn set_merge_group_state(
     let now = now_expr(pool);
     match pool {
         DbPool::Postgres(p) => {
-            let sql =
-                format!("UPDATE merge_groups SET state = $1, updated_at = {now} WHERE id = $2");
+            let sql = format!(
+                "UPDATE merge_groups SET state = $1, updated_at = {now} WHERE id = $2 AND state = 'checking'"
+            );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(id)
@@ -809,7 +1809,7 @@ pub async fn set_merge_group_state(
             let sql = format!(
                 "UPDATE merge_groups SET state = ?, \
                    checking_key = IF(? = 'checking', checking_key, NULL), \
-                   updated_at = {now} WHERE id = ?"
+                   updated_at = {now} WHERE id = ? AND state = 'checking'"
             );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
@@ -820,7 +1820,9 @@ pub async fn set_merge_group_state(
                 .map_err(|e| format!("set merge_group state failed: {e}"))?;
         }
         DbPool::Sqlite(p) => {
-            let sql = format!("UPDATE merge_groups SET state = ?, updated_at = {now} WHERE id = ?");
+            let sql = format!(
+                "UPDATE merge_groups SET state = ?, updated_at = {now} WHERE id = ? AND state = 'checking'"
+            );
             sqlx::query(sqlx::AssertSqlSafe(&*sql))
                 .bind(state)
                 .bind(id)

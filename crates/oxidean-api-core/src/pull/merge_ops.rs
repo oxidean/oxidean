@@ -3,10 +3,23 @@
 
 use crate::git::bare_repo_path;
 use crate::protection::{evaluate_merge, MergeEvalInput};
-use crate::rpc::RpcCtx;
 use oxidean_core::AppError;
+use std::path::Path;
 
 use super::db_err;
+
+fn check_run_state_for_gate(run: &oxidean_db::checks::CheckRunGateRow) -> String {
+    if run
+        .current_attempt
+        .is_some_and(|attempt| attempt != run.actions_attempt)
+    {
+        "pending".into()
+    } else if run.status == "completed" {
+        run.conclusion.clone().unwrap_or_else(|| "failure".into())
+    } else {
+        "pending".into()
+    }
+}
 
 async fn git_is_ancestor(
     bare: &std::path::Path,
@@ -41,6 +54,7 @@ fn approving_reviewer_ids(
         .into_iter()
         .filter(|review| {
             review.state == "approved"
+                && review.dismissed_at.is_none()
                 && (!dismiss_stale_reviews || review.commit_sha.as_deref() == Some(head_sha))
         })
         .map(|review| review.author_id.clone())
@@ -56,27 +70,42 @@ fn approving_reviewer_ids(
 /// `merge_method` reports GitHub's eval shape — `None` from the queue path
 /// (the queue decides the method; the allowed-methods check is skipped).
 pub async fn evaluate_merge_gate(
-    ctx: &RpcCtx,
+    db: &oxidean_db::Database,
+    git: &dyn oxidean_git::GitBackend,
+    repos_dir: &Path,
     accessible: &crate::repo::AccessibleRepo,
     eff: &crate::protection::EffectiveProtection,
     row: &oxidean_db::PullRow,
     merge_method: Option<String>,
-) -> Result<(), AppError> {
-    let reviews = ctx.db.list_pull_reviews(&row.id).await.map_err(db_err)?;
+) -> Result<String, AppError> {
+    if row.draft {
+        return Err(AppError::new(
+            "pull.merge_blocked",
+            "draft pull requests cannot be merged",
+        ));
+    }
+    let path_for_anc = bare_repo_path(repos_dir, &accessible.owner_username, &accessible.row.name)?;
+    let live_base_sha = git
+        .rev_parse(&path_for_anc, &row.base_ref)
+        .await
+        .map_err(|e| {
+            AppError::new(
+                "pull.merge_blocked",
+                format!("base branch lookup failed: {e}"),
+            )
+        })?;
+    let mut live_row = row.clone();
+    live_row.base_sha.clone_from(&live_base_sha);
+    let reviews = db.list_pull_reviews(&row.id).await.map_err(db_err)?;
     let approving_reviewer_ids =
         approving_reviewer_ids(&reviews, &row.head_sha, eff.dismiss_stale_reviews);
     // Pending drafts never gate merges — only submitted comments count.
-    let comments = ctx
-        .db
-        .list_pull_comments(&row.id, None)
-        .await
-        .map_err(db_err)?;
+    let comments = db.list_pull_comments(&row.id, None).await.map_err(db_err)?;
     let unresolved = comments
         .iter()
         .filter(|c| c.path.is_some() && !c.resolved)
         .count() as i32;
-    let statuses = ctx
-        .db
+    let statuses = db
         .list_commit_statuses(&accessible.row.id, &row.head_sha)
         .await
         .map_err(db_err)?;
@@ -90,46 +119,36 @@ pub async fn evaluate_merge_gate(
     // conclusion onto the status vocabulary; mid-flight reads as
     // `pending`. Check runs win over same-named commit statuses —
     // they're the newer context writer.
-    if let Ok(check_runs) = ctx
-        .db
-        .list_check_runs_for_sha(&accessible.row.id, &row.head_sha, None, None, None, 500)
+    if let Ok(check_runs) = db
+        .list_check_run_gate_rows(&accessible.row.id, &row.head_sha, 500)
         .await
     {
         let mut latest_by_name: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         for r in &check_runs {
             // Rows come newest-first; first write per name wins.
-            latest_by_name.entry(r.name.clone()).or_insert_with(|| {
-                if r.status == "completed" {
-                    r.conclusion.clone().unwrap_or_else(|| "failure".into())
-                } else {
-                    "pending".into()
-                }
-            });
+            latest_by_name
+                .entry(r.name.clone())
+                .or_insert_with(|| check_run_state_for_gate(r));
         }
         for (name, state) in latest_by_name {
             status_by_context.insert(name, state);
         }
     }
-    let path_for_anc = bare_repo_path(
-        &ctx.repos_dir,
-        &accessible.owner_username,
-        &accessible.row.name,
-    )?;
-    let head_up_to_date = git_is_ancestor(&path_for_anc, &row.base_sha, &row.head_sha)
+    let head_up_to_date = git_is_ancestor(&path_for_anc, &live_base_sha, &row.head_sha)
         .await
-        .unwrap_or(true);
+        .unwrap_or(false);
     let (codeowners_approved, codeowners_errors) = if eff.require_code_owner_reviews {
         let current_head_approving_reviewer_ids =
             super::codeowners::current_head_approved_user_ids(&reviews, &row.head_sha);
         match super::codeowners::evaluate(
-            &ctx.db,
-            ctx.git.as_ref(),
-            &ctx.repos_dir,
+            db,
+            git,
+            repos_dir,
             super::codeowners::EvaluationInput {
                 repository: &accessible.row,
                 base_owner: &accessible.owner_username,
-                pull: row,
+                pull: &live_row,
                 approved_user_ids: &current_head_approving_reviewer_ids,
                 required: true,
             },
@@ -153,18 +172,19 @@ pub async fn evaluate_merge_gate(
         codeowners_approved,
         codeowners_errors,
         head_sha: row.head_sha.clone(),
-        base_sha: row.base_sha.clone(),
+        base_sha: live_base_sha.clone(),
         head_up_to_date,
         merge_method,
         is_draft: row.draft,
         status_by_context,
     };
-    evaluate_merge(eff, accessible.capability, &merge_input)
+    evaluate_merge(eff, accessible.capability, &merge_input)?;
+    Ok(live_base_sha)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::approving_reviewer_ids;
+    use super::{approving_reviewer_ids, check_run_state_for_gate};
     use oxidean_db::PullReviewRow;
 
     fn review(
@@ -206,5 +226,25 @@ mod tests {
             approving_reviewer_ids(&reviews, "head", true),
             ["reviewer".to_string()]
         );
+    }
+
+    #[test]
+    fn dismissed_approval_does_not_count() {
+        let mut dismissed = review("approved", Some(1), "2026-11-23T11:00:00Z", "head");
+        dismissed.dismissed_at = Some("2026-11-23T11:01:00Z".into());
+
+        assert!(approving_reviewer_ids(&[dismissed], "head", false).is_empty());
+    }
+
+    #[test]
+    fn superseded_actions_attempt_is_pending_for_merge_gate() {
+        let run = oxidean_db::checks::CheckRunGateRow {
+            name: "build".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            actions_attempt: 1,
+            current_attempt: Some(2),
+        };
+        assert_eq!(check_run_state_for_gate(&run), "pending");
     }
 }

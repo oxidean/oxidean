@@ -861,6 +861,19 @@ pub fn workflow_job_payload(
 /// Emit `workflow_job` for a job row by id (API-04 counterpart of
 /// `notify_workflow_run`). Best-effort: missing rows skip the fan-out.
 pub async fn notify_workflow_job(db: &Database, job_id: &str, action: &str) {
+    notify_workflow_job_inner(db, job_id, action, false).await;
+}
+
+pub async fn notify_workflow_job_nonblocking_projection(db: &Database, job_id: &str, action: &str) {
+    notify_workflow_job_inner(db, job_id, action, true).await;
+}
+
+async fn notify_workflow_job_inner(
+    db: &Database,
+    job_id: &str,
+    action: &str,
+    defer_projection: bool,
+) {
     let Some(job) = db.find_action_job_by_id(job_id).await.ok().flatten() else {
         return;
     };
@@ -890,10 +903,17 @@ pub async fn notify_workflow_job(db: &Database, job_id: &str, action: &str) {
         &env_name,
     )
     .await;
-    // Every workflow_job transition mirrors onto the Checks projection —
-    // GitHub shows one check run per job. Webhooks only: Actions' own
-    // checks never re-trigger `on: check_run/check_suite` workflows.
-    project_check_run_for_job(db, &job, &run, action).await;
+    if defer_projection {
+        let db = db.clone();
+        tokio::spawn(async move {
+            project_check_run_for_job(&db, &job, &run).await;
+        });
+    } else {
+        // Every workflow_job transition mirrors onto the Checks projection —
+        // GitHub shows one check run per job. Webhooks only: Actions' own
+        // checks never re-trigger `on: check_run/check_suite` workflows.
+        project_check_run_for_job(db, &job, &run).await;
+    }
 }
 
 /// Map an internal job conclusion onto GitHub's `check_run.conclusion`
@@ -913,10 +933,10 @@ fn job_check_conclusion(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Map a `workflow_job` action onto `check_run.status`.
-fn workflow_action_check_status(action: &str) -> &'static str {
-    match action {
-        "completed" => "completed",
+fn job_check_status(status: &str) -> &'static str {
+    match status {
+        "success" | "failure" | "cancelled" | "skipped" | "timed_out" | "neutral"
+        | "action_required" | "startup_failure" | "stale" => "completed",
         "in_progress" => "in_progress",
         "waiting" => "waiting",
         _ => "queued",
@@ -932,123 +952,85 @@ async fn project_check_run_for_job(
     db: &Database,
     job: &oxidean_db::actions::ActionJobRow,
     run: &oxidean_db::actions::ActionRunRow,
-    action: &str,
 ) {
     let env_name = std::env::var("OXIDEAN_ENV").unwrap_or_else(|_| "development".into());
-    let check_status = workflow_action_check_status(action);
-    let conclusion = if action == "completed" {
+    let check_status = job_check_status(&job.status);
+    let conclusion = if check_status == "completed" {
         job_check_conclusion(&job.status)
     } else {
         None
     };
 
-    // Suite — one per Actions run, `github-actions` app label.
-    let suite = match db.find_check_suite_for_run(&run.id).await.ok().flatten() {
-        Some(s) => s,
-        None => {
-            let head_branch = run.head_ref.strip_prefix("refs/heads/").map(str::to_string);
-            let suite_id = Uuid::new_v4().to_string();
-            match db
-                .insert_check_suite(&oxidean_db::checks::NewCheckSuite {
-                    id: &suite_id,
-                    repository_id: &run.repository_id,
-                    head_sha: &run.head_sha,
-                    head_branch: head_branch.as_deref(),
-                    app: "github-actions",
-                    run_id: Some(&run.id),
-                    status: "queued",
-                    conclusion: None,
-                    url: None,
-                    creator_id: run.triggered_by.as_deref(),
-                })
-                .await
-            {
-                Ok(s) => {
-                    emit_check_suite_webhook(db, &s, "requested", &env_name).await;
-                    s
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, run_id = %run.id, "check suite insert failed");
-                    return;
-                }
-            }
+    // Suite — one per Actions run, `github-actions` app label. The unique
+    // run key makes concurrent first projections converge on the same row.
+    let head_branch = run.head_ref.strip_prefix("refs/heads/").map(str::to_string);
+    let suite_id = Uuid::new_v4().to_string();
+    let suite_projection = db
+        .get_or_create_actions_check_suite(&oxidean_db::checks::NewCheckSuite {
+            id: &suite_id,
+            repository_id: &run.repository_id,
+            head_sha: &run.head_sha,
+            head_branch: head_branch.as_deref(),
+            app: "github-actions",
+            run_id: Some(&run.id),
+            status: "queued",
+            conclusion: None,
+            url: None,
+            creator_id: run.triggered_by.as_deref(),
+        })
+        .await;
+    let suite_projection = match suite_projection {
+        Ok(projection) => projection,
+        Err(e) => {
+            tracing::warn!(error = %e, run_id = %run.id, "check suite projection failed");
+            return;
         }
     };
-
-    // Check run — one per job. First projection emits `created`.
-    let existing = db.find_check_run_by_job(&job.id).await.ok().flatten();
-    let row = match existing {
-        Some(r) => r,
-        None => {
-            let run_row_id = Uuid::new_v4().to_string();
-            match db
-                .insert_check_run(&oxidean_db::checks::NewCheckRun {
-                    id: &run_row_id,
-                    repository_id: &run.repository_id,
-                    check_suite_id: &suite.id,
-                    name: &job.name,
-                    head_sha: &run.head_sha,
-                    status: check_status,
-                    conclusion,
-                    details_url: None,
-                    external_id: None,
-                    output_title: None,
-                    output_summary: None,
-                    output_text: None,
-                    job_id: Some(&job.id),
-                    run_id: Some(&run.id),
-                    creator_id: run.triggered_by.as_deref(),
-                    started_at: job.started_at.as_deref(),
-                    completed_at: job.finished_at.as_deref(),
-                })
-                .await
-            {
-                Ok(r) => {
-                    emit_check_run_webhook(db, &r, "created", &env_name).await;
-                    // Legs born terminal (skipped/failed-at-emit) land
-                    // `completed` on insert — GitHub emits both events.
-                    if action == "completed" {
-                        emit_check_run_webhook(db, &r, "completed", &env_name).await;
-                    }
-                    r
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, job_id = %job.id, "check run insert failed");
-                    return;
-                }
-            }
-        }
-    };
-
-    // Apply the transition when the stored state diverged — a terminal
-    // landing emits `check_run.completed`.
-    let transitioned = row.status != check_status || row.conclusion.as_deref() != conclusion;
-    let mut stored = row;
-    if transitioned {
-        let was_completed = stored.status == "completed";
-        match db
-            .update_check_run(
-                &stored.id,
-                &oxidean_db::checks::CheckRunPatch {
-                    status: Some(check_status),
-                    conclusion: Some(conclusion),
-                    started_at: Some(job.started_at.as_deref()),
-                    completed_at: Some(job.finished_at.as_deref()),
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(r) => stored = r,
-            Err(e) => {
-                tracing::warn!(error = %e, check_run_id = %stored.id, "check run update failed");
-            }
-        }
-        if action == "completed" && !was_completed {
-            emit_check_run_webhook(db, &stored, "completed", &env_name).await;
-        }
+    let suite = suite_projection.row;
+    if suite_projection.inserted {
+        emit_check_suite_webhook(db, &suite, "requested", &env_name).await;
     }
 
+    // Check run — one per job. The database locks the job row while finding
+    // or creating this projection, and compares attempts before applying the
+    // lifecycle transition.
+    let run_row_id = Uuid::new_v4().to_string();
+    let new_run = oxidean_db::checks::NewCheckRun {
+        id: &run_row_id,
+        repository_id: &run.repository_id,
+        check_suite_id: &suite.id,
+        name: &job.name,
+        head_sha: &run.head_sha,
+        status: check_status,
+        conclusion,
+        details_url: None,
+        external_id: None,
+        output_title: None,
+        output_summary: None,
+        output_text: None,
+        job_id: Some(&job.id),
+        run_id: Some(&run.id),
+        creator_id: run.triggered_by.as_deref(),
+        started_at: job.started_at.as_deref(),
+        completed_at: job.finished_at.as_deref(),
+    };
+    let projection = match crate::pull::retry_merge_gate_write(|| {
+        db.project_action_check_run(&new_run, job.attempt)
+    })
+    .await
+    {
+        Ok(projection) => projection,
+        Err(e) => {
+            tracing::warn!(error = %e, job_id = %job.id, "check run projection failed");
+            return;
+        }
+    };
+    if projection.inserted {
+        emit_check_run_webhook(db, &projection.row, "created", &env_name).await;
+    }
+    if projection.completed_transition {
+        emit_check_run_webhook(db, &projection.row, "completed", &env_name).await;
+    }
     // Roll the suite up from its runs; a fresh `completed` rollup emits the
     // `check_suite.completed` webhook.
     let was_suite_completed = suite.status == "completed";

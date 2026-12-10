@@ -18,8 +18,8 @@
 #                       `Project-Access-Token` header (scoped to one
 #                       environment; recommended for CI).
 #   RAILWAY_API_TOKEN   Railway *account/workspace* token — sent via
-#                       `Authorization: Bearer`.
-#   ~/.railway/config.json  CLI login access token — `Authorization: Bearer`.
+#                       `Authorization: ***
+#   ~/.railway/config.json  CLI login access token — `Authorization: ***
 #
 # Env overrides (defaults = Oxidean Cloud production):
 #   RAILWAY_PROJECT_ID, RAILWAY_ENVIRONMENT_ID
@@ -43,6 +43,7 @@ SERVICE_GATEWAY_ID="${RAILWAY_SERVICE_GATEWAY_ID:-864fa81c-6e5d-4939-b33b-85eb43
 HEALTH_URL="${OXIDEAN_PRODUCTION_HEALTH_URL:-https://app.oxidean.dev/health}"
 
 DRY_RUN=0
+DRAIN_API=0
 
 # Canonical deploy order — backends before the edge. runner is deliberately
 # absent: it has never run in the production environment (it deploys only to
@@ -142,6 +143,103 @@ cmd_list() {
   done < <(service_pairs)
 }
 
+commit_has_drain_migration() {
+  local sha="$1" dialect
+  for dialect in postgres mysql sqlite; do
+    if git cat-file -e "${sha}:crates/oxidean-db/migrations/${dialect}/0112_actions_check_projection_attempt.sql" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prints every distinct commit the active api deployments report, one per
+# line. Only active-deployment metadata identifies running images —
+# source.image is the desired pin and can be ahead of what is actually
+# serving after an interrupted promote, and overlapping deployments can
+# straddle the 0112 boundary, so every entry matters.
+current_api_deployed_commits() {
+  local raw blob active
+  raw="$(
+    railway_gql '
+      query($serviceId: String!, $environmentId: String!) {
+        serviceInstance(serviceId: $serviceId, environmentId: $environmentId) {
+          source { image }
+          activeDeployments { meta }
+        }
+      }
+    ' "$(jq -n \
+      --arg serviceId "$SERVICE_API_ID" \
+      --arg environmentId "$ENVIRONMENT_ID" \
+      '{serviceId:$serviceId, environmentId:$environmentId}')"
+  )" || return 1
+  blob="$(echo "$raw" | jq -c '.data.serviceInstance // empty')"
+  [[ -n "$blob" && "$blob" != "null" ]] || return 1
+  active="$(echo "$blob" | jq -c '.activeDeployments // empty')"
+  [[ -n "$active" && "$active" != "null" && "$active" != "[]" ]] || return 1
+  # One line per active deployment: commitHash when present, else a sha-
+  # tag scanned from that deployment's own meta — never the service-level
+  # source.image. Deployments whose meta resolves to nothing emit a
+  # sentinel so the caller drains rather than silently dropping a possible
+  # pre-0112 writer from the all-migrated check.
+  echo "$active" | jq -r '
+    [.[]?
+      | .meta as $m
+      | if ($m | type) != "object" then "__unresolved__"
+        else (($m.commitHash? // "") as $h
+          | if ($h | type) == "string" and $h != ""
+            then $h
+            else (($m | tostring | [scan("sha-[0-9a-fA-F]{7,40}")] | .[0] // "") | sub("^sha-"; ""))
+            end
+          | if . == "" then "__unresolved__" else . end)
+        end
+    ] | unique | .[]
+  ' 2>/dev/null || true
+}
+
+release_requires_api_writer_drain() {
+  local target="$1" commits c all_migrated=1
+  if ! command -v git >/dev/null 2>&1; then
+    echo "promote: git unavailable — cannot verify drain-requiring migrations; enabling --drain-api" >&2
+    return 0
+  fi
+  if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+    git fetch --quiet origin main >/dev/null 2>&1 || true
+  fi
+  if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+    echo "promote: cannot inspect ${target:0:12} for drain-requiring migrations — enabling --drain-api" >&2
+    return 0
+  fi
+  commit_has_drain_migration "$target" || return 1
+  commits="$(current_api_deployed_commits)" || commits=""
+  if [[ -z "$commits" ]]; then
+    echo "promote: cannot prove the live api image predates 0112 — enabling --drain-api" >&2
+    return 0
+  fi
+  # Drain is skipped only when EVERY active deployment already contains
+  # 0112 — any unresolvable (__unresolved__ sentinel) or pre-0112 writer
+  # keeps the drain.
+  while IFS= read -r c; do
+    [[ -n "$c" ]] || continue
+    if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
+      git fetch --quiet origin main >/dev/null 2>&1 || true
+    fi
+    if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
+      echo "promote: cannot inspect live api commit ${c:0:12} — enabling --drain-api" >&2
+      return 0
+    fi
+    if ! commit_has_drain_migration "$c"; then
+      all_migrated=0
+    fi
+  done <<< "$commits"
+  if [[ "$all_migrated" == "1" ]]; then
+    echo "promote: all live api deployments already contain 0112 — no drain needed" >&2
+    return 1
+  fi
+  echo "promote: release adds drain-requiring migration 0112 and a live api deployment predates it — enabling --drain-api" >&2
+  return 0
+}
+
 cmd_promote() {
   local sha="${1:-}"
   [[ -n "$sha" ]] || die "promote requires a commit SHA"
@@ -183,6 +281,15 @@ cmd_promote() {
   # return only once every service's new deployment is terminal (dry-run
   # skips it).
   local args=(--environment-id "$ENVIRONMENT_ID" --tag "sha-${sha}" --services "api,web,gateway" --channel-tag production --wait)
+  # Releases whose migrations require a writer drain (e.g. 0112 — see
+  # docs/database.md) must stop the old api deployment before the new binary
+  # applies migrations. Detect that case from the live api image and the
+  # target commit; --drain-api remains the manual override/force.
+  local drain_api="$DRAIN_API"
+  if [[ "$drain_api" != "1" ]] && release_requires_api_writer_drain "$sha"; then
+    drain_api=1
+  fi
+  [[ "$drain_api" == "1" ]] && args+=(--drain-api)
   if [[ "$DRY_RUN" == "1" ]]; then
     args+=(--dry-run)
   fi
@@ -270,9 +377,14 @@ cmd_rollback() {
 usage() {
   cat <<'EOF'
 Usage:
-  railway-production-deploy.sh promote <sha> [--dry-run]
+  railway-production-deploy.sh promote <sha> [--drain-api] [--dry-run]
   railway-production-deploy.sh rollback [--dry-run]
   railway-production-deploy.sh list
+
+  --drain-api   stop the api service's live deployment before the new
+                image rolls — auto-enabled for releases whose migrations
+                need a writer drain (e.g. 0112, see docs/database.md);
+                pass explicitly to force the drain
 EOF
 }
 
@@ -285,6 +397,7 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
+      --drain-api) DRAIN_API=1 ;;
       -h | --help)
         usage
         exit 0

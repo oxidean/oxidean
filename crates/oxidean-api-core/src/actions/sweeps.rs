@@ -116,6 +116,25 @@ pub async fn sweep_stale_action_jobs(
                         .await;
                     }
                 }
+                if let Ok(Some(run)) = db.find_action_run_by_id(&job.run_id).await {
+                    let deps = crate::actions::dispatch::auto_merge_deps(
+                        db,
+                        repos_dir,
+                        env_name,
+                        false,
+                        crate::actions::env_actions_enabled(),
+                    );
+                    let source_head_sha = crate::auto_merge::source_head_sha(
+                        &run.event,
+                        run.event_payload_json.as_deref(),
+                        &run.head_sha,
+                    );
+                    crate::auto_merge::spawn_maybe_fire_for_head(
+                        deps,
+                        run.repository_id,
+                        source_head_sha,
+                    );
+                }
                 continue;
             }
         }

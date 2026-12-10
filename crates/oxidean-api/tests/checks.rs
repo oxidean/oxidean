@@ -614,6 +614,213 @@ jobs:
     assert_eq!(count, 1);
 }
 
+#[tokio::test]
+async fn actions_job_projection_handles_concurrency_attempt_reset_and_delayed_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("chk_proj_race.db");
+    let url = format!("sqlite:{}", db_path.display());
+    let db = Database::connect(&url).await.expect("connect");
+    db.migrate().await.expect("migrate");
+    support::unlock_signup(&db).await;
+
+    let owner = db
+        .create_user(
+            "u-chk-race",
+            "chkrace@example.com",
+            "chkrace",
+            Some("h"),
+            "Race",
+            "",
+            None,
+            oxidean_core::Role::User,
+        )
+        .await
+        .expect("user");
+    let repo = db
+        .insert_repository(
+            "r-chk-race",
+            &owner.id,
+            "user",
+            "race",
+            "private",
+            "",
+            "main",
+        )
+        .await
+        .expect("repo");
+    let workflow = oxidean_api::actions::parse_workflow_yaml(
+        br#"
+name: Race
+on: [push]
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+"#,
+    )
+    .expect("parse");
+    let (run_id, job_ids) = oxidean_api::actions::dispatch::enqueue_run(
+        &db,
+        &repo.id,
+        ".github/workflows/ci.yml",
+        &workflow,
+        "push",
+        "deadbeef",
+        "refs/heads/main",
+        Some(&owner.id),
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .expect("enqueue");
+    let job_id = &job_ids[0];
+
+    // Recreate the first-projection race: no check row exists while several
+    // queued/in-progress/completed notifications arrive for the same job.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect raw sqlite pool");
+    sqlx::query("DELETE FROM check_runs WHERE job_id = ?")
+        .bind(job_id)
+        .execute(&pool)
+        .await
+        .expect("remove initial projection");
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for action in ["queued", "in_progress", "completed"]
+        .into_iter()
+        .cycle()
+        .take(24)
+    {
+        let db = db.clone();
+        let job_id = job_id.clone();
+        tasks.spawn(async move {
+            if action == "completed" {
+                db.update_action_job_status(&job_id, "success")
+                    .await
+                    .unwrap();
+            }
+            oxidean_api::webhook::dispatch::notify_workflow_job(&db, &job_id, action).await;
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.expect("projection task");
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_runs WHERE job_id = ?")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count projected check runs");
+    assert_eq!(
+        count, 1,
+        "one Actions job must project exactly one check run"
+    );
+    let suite_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_suites WHERE run_id = ?")
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count projected check suites");
+    assert_eq!(
+        suite_count, 1,
+        "one Actions run must project one check suite"
+    );
+    let check = db
+        .find_check_run_by_job(job_id)
+        .await
+        .unwrap()
+        .expect("check projection");
+    assert_eq!(check.status, "completed");
+    assert_eq!(check.conclusion.as_deref(), Some("success"));
+
+    db.requeue_action_run(&run_id, false, None, false)
+        .await
+        .expect("requeue run");
+    let superseded = db
+        .list_check_run_gate_rows(&repo.id, "deadbeef", 500)
+        .await
+        .expect("read check attempt for merge gate");
+    assert_eq!(superseded[0].actions_attempt, 1);
+    assert_eq!(superseded[0].current_attempt, Some(2));
+    oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "queued").await;
+    oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "completed").await;
+    let reset = db.find_check_run_by_job(job_id).await.unwrap().unwrap();
+    assert_eq!(reset.status, "queued");
+    assert_eq!(reset.conclusion, None);
+    assert_eq!(reset.conclusion, None);
+    assert_eq!(reset.actions_attempt, 2);
+
+    let stale_attempt = oxidean_db::checks::NewCheckRun {
+        id: "stale-attempt-check",
+        repository_id: &repo.id,
+        check_suite_id: &reset.check_suite_id,
+        name: "work",
+        head_sha: "deadbeef",
+        status: "completed",
+        conclusion: Some("failure"),
+        details_url: None,
+        external_id: None,
+        output_title: None,
+        output_summary: None,
+        output_text: None,
+        job_id: Some(job_id),
+        run_id: Some(&run_id),
+        creator_id: Some(&owner.id),
+        started_at: None,
+        completed_at: Some("2026-01-01T00:00:00Z"),
+    };
+    let rejected = db
+        .project_action_check_run(&stale_attempt, 1)
+        .await
+        .expect("ignore stale attempt projection");
+    assert_eq!(rejected.row.status, "queued");
+    assert_eq!(rejected.row.actions_attempt, 2);
+    assert!(!rejected.completed_transition);
+
+    db.update_action_job_status(job_id, "success")
+        .await
+        .unwrap();
+    oxidean_api::actions::statuses::publish_from_job_update(&db, job_id, "success", None)
+        .await
+        .expect("publish successful terminal status");
+    oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "in_progress").await;
+    let terminal = db.find_check_run_by_job(job_id).await.unwrap().unwrap();
+    assert_eq!(terminal.status, "completed");
+    assert_eq!(terminal.conclusion.as_deref(), Some("success"));
+
+    // Scheduler-resolved failure, cancellation, and skip statuses pass through
+    // this publisher too; it must not return before their check projection is
+    // persisted for any subsequent merge-gate evaluation.
+    for (status, conclusion) in [
+        ("failure", "failure"),
+        ("cancelled", "cancelled"),
+        ("skipped", "skipped"),
+    ] {
+        db.requeue_action_run(&run_id, false, None, false)
+            .await
+            .expect("requeue next attempt");
+        oxidean_api::webhook::dispatch::notify_workflow_job(&db, job_id, "queued").await;
+        db.update_action_job_status(job_id, status)
+            .await
+            .expect("set terminal job status");
+        oxidean_api::actions::statuses::publish_from_job_update(&db, job_id, status, None)
+            .await
+            .expect("publish terminal status");
+        let projected = db.find_check_run_by_job(job_id).await.unwrap().unwrap();
+        assert_eq!(projected.status, "completed", "status={status}");
+        assert_eq!(
+            projected.conclusion.as_deref(),
+            Some(conclusion),
+            "status={status}"
+        );
+    }
+}
+
 /// A check run satisfies a branch-protection `required_status_contexts`
 /// name — merge unblocks without a commit status.
 #[tokio::test]

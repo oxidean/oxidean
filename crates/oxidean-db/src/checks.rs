@@ -51,8 +51,41 @@ pub struct CheckRunRow {
     pub creator_id: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Actions job attempt represented by this projection (non-Actions runs
+    /// use the schema default).
+    pub actions_attempt: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckRunGateRow {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub actions_attempt: i64,
+    pub current_attempt: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionsCheckRunProjection {
+    pub row: CheckRunRow,
+    pub inserted: bool,
+    pub completed_transition: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionsCheckSuiteProjection {
+    pub row: CheckSuiteRow,
+    pub inserted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckRunUpdate {
+    pub previous_name: String,
+    pub previous_status: String,
+    pub previous_conclusion: Option<String>,
+    pub row: CheckRunRow,
 }
 
 #[derive(Debug, Clone)]
@@ -154,16 +187,17 @@ const SUITE_COLS_PG: &str = "s.id, s.repository_id, s.head_sha, s.head_branch, s
 
 const RUN_COLS_SQLITE: &str = "id, repository_id, check_suite_id, name, head_sha, status,
        conclusion, details_url, external_id, output_title, output_summary, output_text,
-       job_id, run_id, creator_id, started_at, completed_at, created_at, updated_at";
+       job_id, run_id, creator_id, started_at, completed_at, actions_attempt,
+       created_at, updated_at";
 
 const RUN_COLS_MYSQL: &str = "id, repository_id, check_suite_id, name, head_sha, status,
        conclusion, details_url, external_id, output_title, output_summary, output_text,
-       job_id, run_id, creator_id, started_at, completed_at,
+       job_id, run_id, creator_id, started_at, completed_at, actions_attempt,
        CAST(created_at AS CHAR) AS created_at, CAST(updated_at AS CHAR) AS updated_at";
 
 const RUN_COLS_PG: &str = "id, repository_id, check_suite_id, name, head_sha, status,
        conclusion, details_url, external_id, output_title, output_summary, output_text,
-       job_id, run_id, creator_id, started_at, completed_at,
+       job_id, run_id, creator_id, started_at, completed_at, actions_attempt,
        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at,
        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at";
 
@@ -283,6 +317,9 @@ macro_rules! map_run {
                 .map_err(|e| format!("check row: {e}"))?,
             completed_at: r
                 .try_get("completed_at")
+                .map_err(|e| format!("check row: {e}"))?,
+            actions_attempt: r
+                .try_get("actions_attempt")
                 .map_err(|e| format!("check row: {e}"))?,
             created_at: r
                 .try_get("created_at")
@@ -412,6 +449,89 @@ pub async fn insert_check_suite(
     find_check_suite(pool, s.id)
         .await?
         .ok_or_else(|| "check suite missing after insert".into())
+}
+
+/// Get or create the Actions suite for one run. A unique `run_id` index and
+/// conflict-safe insert make concurrent first projections idempotent.
+pub async fn get_or_create_actions_check_suite(
+    pool: &DbPool,
+    s: &NewCheckSuite<'_>,
+) -> Result<ActionsCheckSuiteProjection, String> {
+    let run_id = s
+        .run_id
+        .ok_or_else(|| "Actions check suite requires a run id".to_string())?;
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "INSERT INTO check_suites (id, repository_id, head_sha, head_branch, app, \
+                 run_id, status, conclusion, url, creator_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (run_id) WHERE run_id IS NOT NULL DO NOTHING",
+            )
+            .bind(s.id)
+            .bind(s.repository_id)
+            .bind(s.head_sha)
+            .bind(s.head_branch)
+            .bind(s.app)
+            .bind(run_id)
+            .bind(s.status)
+            .bind(s.conclusion)
+            .bind(s.url)
+            .bind(s.creator_id)
+            .execute(p)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "INSERT INTO check_suites (id, repository_id, head_sha, head_branch, app, \
+                 run_id, status, conclusion, url, creator_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (run_id) WHERE run_id IS NOT NULL DO NOTHING",
+            )
+            .bind(s.id)
+            .bind(s.repository_id)
+            .bind(s.head_sha)
+            .bind(s.head_branch)
+            .bind(s.app)
+            .bind(run_id)
+            .bind(s.status)
+            .bind(s.conclusion)
+            .bind(s.url)
+            .bind(s.creator_id)
+            .execute(p)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(
+                "INSERT INTO check_suites (id, repository_id, head_sha, head_branch, app, \
+                 run_id, status, conclusion, url, creator_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE id = id",
+            )
+            .bind(s.id)
+            .bind(s.repository_id)
+            .bind(s.head_sha)
+            .bind(s.head_branch)
+            .bind(s.app)
+            .bind(run_id)
+            .bind(s.status)
+            .bind(s.conclusion)
+            .bind(s.url)
+            .bind(s.creator_id)
+            .execute(p)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let row = find_check_suite_for_run(pool, run_id)
+        .await?
+        .ok_or_else(|| "check suite missing after Actions insert".to_string())?;
+    Ok(ActionsCheckSuiteProjection {
+        inserted: row.id == s.id,
+        row,
+    })
 }
 
 /// Suite by id.
@@ -603,6 +723,59 @@ pub async fn list_check_suites(
     }
 }
 
+pub async fn summarize_check_suites(
+    pool: &DbPool,
+    repository_id: &str,
+    head_sha: &str,
+) -> Result<(i64, i64, i64), String> {
+    let (total, incomplete, unsuccessful): (i64, i64, i64) = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2 AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ?1 AND head_sha = ?2 AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2 AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = $1 AND head_sha = $2 AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::MySql(p) => {
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ?),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ? AND status <> 'completed'),
+                   (SELECT COUNT(*) FROM check_suites WHERE repository_id = ? AND head_sha = ? AND status = 'completed' AND (conclusion IS NULL OR conclusion NOT IN ('success', 'skipped')))",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(repository_id)
+            .bind(head_sha)
+            .fetch_one(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    };
+    Ok((total, incomplete, unsuccessful))
+}
+
 /// Rewrite a suite's status/conclusion; `updated_at` bumps on every write.
 pub async fn update_check_suite_state(
     pool: &DbPool,
@@ -667,9 +840,129 @@ pub async fn recompute_check_suite(
     pool: &DbPool,
     suite_id: &str,
 ) -> Result<(String, Option<String>), String> {
-    let runs = list_check_runs_for_suite(pool, suite_id, 500).await?;
-    let (status, conclusion) = rollup_suite_state(&runs);
-    update_check_suite_state(pool, suite_id, &status, conclusion.as_deref()).await?;
+    let now = now_expr(pool);
+    let (status, conclusion) = match pool {
+        DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check suite rollup failed: {e}"))?;
+            sqlx::query("UPDATE check_suites SET updated_at = updated_at WHERE id = ?1")
+                .bind(suite_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("lock check suite for rollup failed: {e}"))?;
+            let sql = format!(
+                "SELECT {RUN_COLS_SQLITE} FROM check_runs WHERE check_suite_id = ?1 \
+                 ORDER BY created_at, id LIMIT 500"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(suite_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| format!("list check suite runs for rollup failed: {e}"))?;
+            let runs = rows
+                .into_iter()
+                .map(|row| Ok(map_run!(row)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let (status, conclusion) = rollup_suite_state(&runs);
+            let sql = format!(
+                "UPDATE check_suites SET status = ?1, conclusion = ?2, updated_at = {now} \
+                 WHERE id = ?3"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&status)
+                .bind(conclusion.as_deref())
+                .bind(suite_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("update check suite rollup failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check suite rollup failed: {e}"))?;
+            (status, conclusion)
+        }
+        DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check suite rollup failed: {e}"))?;
+            sqlx::query("SELECT id FROM check_suites WHERE id = $1 FOR UPDATE")
+                .bind(suite_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock check suite for rollup failed: {e}"))?;
+            let sql = format!(
+                "SELECT {RUN_COLS_PG} FROM check_runs WHERE check_suite_id = $1 \
+                 ORDER BY created_at, id LIMIT 500"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(suite_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| format!("list check suite runs for rollup failed: {e}"))?;
+            let runs = rows
+                .into_iter()
+                .map(|row| Ok(map_run!(row)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let (status, conclusion) = rollup_suite_state(&runs);
+            let sql = format!(
+                "UPDATE check_suites SET status = $1, conclusion = $2, updated_at = {now} \
+                 WHERE id = $3"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&status)
+                .bind(conclusion.as_deref())
+                .bind(suite_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("update check suite rollup failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check suite rollup failed: {e}"))?;
+            (status, conclusion)
+        }
+        DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check suite rollup failed: {e}"))?;
+            sqlx::query("SELECT id FROM check_suites WHERE id = ? FOR UPDATE")
+                .bind(suite_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock check suite for rollup failed: {e}"))?;
+            let sql = format!(
+                "SELECT {RUN_COLS_MYSQL} FROM check_runs WHERE check_suite_id = ? \
+                 ORDER BY created_at, id LIMIT 500"
+            );
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(suite_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| format!("list check suite runs for rollup failed: {e}"))?;
+            let runs = rows
+                .into_iter()
+                .map(|row| Ok(map_run!(row)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let (status, conclusion) = rollup_suite_state(&runs);
+            let sql = format!(
+                "UPDATE check_suites SET status = ?, conclusion = ?, updated_at = {now} \
+                 WHERE id = ?"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&status)
+                .bind(conclusion.as_deref())
+                .bind(suite_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("update check suite rollup failed: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check suite rollup failed: {e}"))?;
+            (status, conclusion)
+        }
+    };
     Ok((status, conclusion))
 }
 
@@ -719,6 +1012,11 @@ pub fn rollup_suite_state(runs: &[CheckRunRow]) -> (String, Option<String>) {
 pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<CheckRunRow, String> {
     match pool {
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_sqlite(&mut tx, r.repository_id, r.head_sha).await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -742,11 +1040,20 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_postgres(&mut tx, r.repository_id, r.head_sha)
+                .await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -770,11 +1077,19 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_mysql(&mut tx, r.repository_id, r.head_sha).await?;
             sqlx::query(
                 "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha,
                   status, conclusion, details_url, external_id, output_title, output_summary,
@@ -798,9 +1113,12 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
             .bind(r.creator_id)
             .bind(r.started_at)
             .bind(r.completed_at)
-            .execute(p)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
         }
     }
     find_check_run(pool, r.id)
@@ -808,7 +1126,369 @@ pub async fn insert_check_run(pool: &DbPool, r: &NewCheckRun<'_>) -> Result<Chec
         .ok_or_else(|| "check run missing after insert".into())
 }
 
-/// Check run by id.
+/// Atomically apply the Actions projection for a job. The job row is the
+/// serialization key, so concurrent lifecycle notifications cannot both
+/// observe a missing check run and insert one. A completed check is terminal
+/// within an attempt; only a strictly newer attempt may reset it.
+pub async fn project_action_check_run(
+    pool: &DbPool,
+    r: &NewCheckRun<'_>,
+    attempt: i64,
+) -> Result<ActionsCheckRunProjection, String> {
+    let job_id = r
+        .job_id
+        .ok_or_else(|| "Actions check projection requires a job id".to_string())?;
+    match pool {
+        DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin Actions check projection failed: {e}"))?;
+            let locked = sqlx::query("UPDATE action_jobs SET id = id WHERE id = ?")
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("lock Actions job check projection failed: {e}"))?;
+            if locked.rows_affected() == 0 {
+                return Err("Actions job missing while projecting check run".into());
+            }
+            crate::pulls::lock_head_merge_gate_sqlite(&mut tx, r.repository_id, r.head_sha).await?;
+            let projection = apply_action_check_run_sqlite(&mut tx, r, attempt).await?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit Actions check projection failed: {e}"))?;
+            Ok(projection)
+        }
+        DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin Actions check projection failed: {e}"))?;
+            let locked = sqlx::query("SELECT id FROM action_jobs WHERE id = $1 FOR UPDATE")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock Actions job check projection failed: {e}"))?;
+            if locked.is_none() {
+                return Err("Actions job missing while projecting check run".into());
+            }
+            crate::pulls::lock_head_merge_gate_postgres(&mut tx, r.repository_id, r.head_sha)
+                .await?;
+            let projection = apply_action_check_run_postgres(&mut tx, r, attempt).await?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit Actions check projection failed: {e}"))?;
+            Ok(projection)
+        }
+        DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin Actions check projection failed: {e}"))?;
+            let locked = sqlx::query("SELECT id FROM action_jobs WHERE id = ? FOR UPDATE")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("lock Actions job check projection failed: {e}"))?;
+            if locked.is_none() {
+                return Err("Actions job missing while projecting check run".into());
+            }
+            crate::pulls::lock_head_merge_gate_mysql(&mut tx, r.repository_id, r.head_sha).await?;
+            let projection = apply_action_check_run_mysql(&mut tx, r, attempt).await?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit Actions check projection failed: {e}"))?;
+            Ok(projection)
+        }
+    }
+}
+
+fn projection_is_stale(existing: &CheckRunRow, attempt: i64) -> bool {
+    attempt < existing.actions_attempt
+        || (attempt == existing.actions_attempt && existing.status == "completed")
+}
+
+fn projection_transitioned_to_completed(
+    existing: Option<&CheckRunRow>,
+    attempt: i64,
+    next: &str,
+) -> bool {
+    next == "completed"
+        && existing.is_none_or(|old| attempt > old.actions_attempt || old.status != "completed")
+}
+
+async fn apply_action_check_run_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    r: &NewCheckRun<'_>,
+    attempt: i64,
+) -> Result<ActionsCheckRunProjection, String> {
+    let sql = format!(
+        "SELECT {RUN_COLS_SQLITE} FROM check_runs WHERE job_id = ? \
+         ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+    );
+    let existing = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .bind(r.job_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|row| Ok::<CheckRunRow, String>(map_run!(row)))
+        .transpose()?;
+    let mut completed_transition = false;
+    let inserted = existing.is_none();
+
+    let row = match existing {
+        Some(existing) if projection_is_stale(&existing, attempt) => existing,
+        Some(existing) => {
+            completed_transition =
+                projection_transitioned_to_completed(Some(&existing), attempt, r.status);
+            sqlx::query(
+                "UPDATE check_runs SET status = ?, conclusion = ?, started_at = ?, \
+                 completed_at = ?, actions_attempt = ?, updated_at = CURRENT_TIMESTAMP \
+                 WHERE id = ?",
+            )
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .bind(&existing.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_SQLITE} FROM check_runs WHERE id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&existing.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+        None => {
+            completed_transition = projection_transitioned_to_completed(None, attempt, r.status);
+            sqlx::query(
+                "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha, \
+                 status, conclusion, details_url, external_id, output_title, output_summary, \
+                 output_text, job_id, run_id, creator_id, started_at, completed_at, actions_attempt) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(r.id)
+            .bind(r.repository_id)
+            .bind(r.check_suite_id)
+            .bind(r.name)
+            .bind(r.head_sha)
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.details_url)
+            .bind(r.external_id)
+            .bind(r.output_title)
+            .bind(r.output_summary)
+            .bind(r.output_text)
+            .bind(r.job_id)
+            .bind(r.run_id)
+            .bind(r.creator_id)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_SQLITE} FROM check_runs WHERE id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(r.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+    };
+    Ok(ActionsCheckRunProjection {
+        row,
+        inserted,
+        completed_transition,
+    })
+}
+
+async fn apply_action_check_run_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    r: &NewCheckRun<'_>,
+    attempt: i64,
+) -> Result<ActionsCheckRunProjection, String> {
+    let sql = format!(
+        "SELECT {RUN_COLS_PG} FROM check_runs WHERE job_id = $1 \
+         ORDER BY updated_at DESC, seq DESC LIMIT 1"
+    );
+    let existing = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .bind(r.job_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|row| Ok::<CheckRunRow, String>(map_run!(row)))
+        .transpose()?;
+    let mut completed_transition = false;
+    let inserted = existing.is_none();
+
+    let row = match existing {
+        Some(existing) if projection_is_stale(&existing, attempt) => existing,
+        Some(existing) => {
+            completed_transition =
+                projection_transitioned_to_completed(Some(&existing), attempt, r.status);
+            sqlx::query(
+                "UPDATE check_runs SET status = $1, conclusion = $2, started_at = $3, \
+                 completed_at = $4, actions_attempt = $5, updated_at = now() WHERE id = $6",
+            )
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .bind(&existing.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_PG} FROM check_runs WHERE id = $1");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&existing.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+        None => {
+            completed_transition = projection_transitioned_to_completed(None, attempt, r.status);
+            sqlx::query(
+                "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha, \
+                 status, conclusion, details_url, external_id, output_title, output_summary, \
+                 output_text, job_id, run_id, creator_id, started_at, completed_at, actions_attempt) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+            )
+            .bind(r.id)
+            .bind(r.repository_id)
+            .bind(r.check_suite_id)
+            .bind(r.name)
+            .bind(r.head_sha)
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.details_url)
+            .bind(r.external_id)
+            .bind(r.output_title)
+            .bind(r.output_summary)
+            .bind(r.output_text)
+            .bind(r.job_id)
+            .bind(r.run_id)
+            .bind(r.creator_id)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_PG} FROM check_runs WHERE id = $1");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(r.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+    };
+    Ok(ActionsCheckRunProjection {
+        row,
+        inserted,
+        completed_transition,
+    })
+}
+
+async fn apply_action_check_run_mysql(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    r: &NewCheckRun<'_>,
+    attempt: i64,
+) -> Result<ActionsCheckRunProjection, String> {
+    let sql = format!(
+        "SELECT {RUN_COLS_MYSQL} FROM check_runs WHERE job_id = ? \
+         ORDER BY updated_at DESC, seq DESC LIMIT 1"
+    );
+    let existing = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .bind(r.job_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|row| Ok::<CheckRunRow, String>(map_run!(row)))
+        .transpose()?;
+    let mut completed_transition = false;
+    let inserted = existing.is_none();
+
+    let row = match existing {
+        Some(existing) if projection_is_stale(&existing, attempt) => existing,
+        Some(existing) => {
+            completed_transition =
+                projection_transitioned_to_completed(Some(&existing), attempt, r.status);
+            sqlx::query(
+                "UPDATE check_runs SET status = ?, conclusion = ?, started_at = ?, \
+                 completed_at = ?, actions_attempt = ?, updated_at = CURRENT_TIMESTAMP \
+                 WHERE id = ?",
+            )
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .bind(&existing.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_MYSQL} FROM check_runs WHERE id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(&existing.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+        None => {
+            completed_transition = projection_transitioned_to_completed(None, attempt, r.status);
+            sqlx::query(
+                "INSERT INTO check_runs (id, repository_id, check_suite_id, name, head_sha, \
+                 status, conclusion, details_url, external_id, output_title, output_summary, \
+                 output_text, job_id, run_id, creator_id, started_at, completed_at, actions_attempt) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(r.id)
+            .bind(r.repository_id)
+            .bind(r.check_suite_id)
+            .bind(r.name)
+            .bind(r.head_sha)
+            .bind(r.status)
+            .bind(r.conclusion)
+            .bind(r.details_url)
+            .bind(r.external_id)
+            .bind(r.output_title)
+            .bind(r.output_summary)
+            .bind(r.output_text)
+            .bind(r.job_id)
+            .bind(r.run_id)
+            .bind(r.creator_id)
+            .bind(r.started_at)
+            .bind(r.completed_at)
+            .bind(attempt)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let sql = format!("SELECT {RUN_COLS_MYSQL} FROM check_runs WHERE id = ?");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(r.id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|row| Ok(map_run!(row)))?
+        }
+    };
+    Ok(ActionsCheckRunProjection {
+        row,
+        inserted,
+        completed_transition,
+    })
+}
+
 pub async fn find_check_run(pool: &DbPool, id: &str) -> Result<Option<CheckRunRow>, String> {
     let cols = run_cols_for(pool);
     let ph = match pool {
@@ -1013,14 +1693,82 @@ pub async fn list_check_runs_for_sha(
     }
 }
 
+pub async fn list_check_run_gate_rows(
+    pool: &DbPool,
+    repository_id: &str,
+    head_sha: &str,
+    limit: i64,
+) -> Result<Vec<CheckRunGateRow>, String> {
+    let limit = limit.clamp(1, 500);
+    let rows = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as::<_, (String, String, Option<String>, i64, Option<i64>)>(
+                "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt \
+                 FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
+                 WHERE runs.repository_id = ?1 AND runs.head_sha = ?2 \
+                 ORDER BY runs.created_at DESC, runs.rowid DESC LIMIT ?3",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(limit)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as::<_, (String, String, Option<String>, i64, Option<i64>)>(
+                "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt::BIGINT \
+                 FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
+                 WHERE runs.repository_id = $1 AND runs.head_sha = $2 \
+                 ORDER BY runs.created_at DESC, runs.seq DESC LIMIT $3",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(limit)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        DbPool::MySql(p) => {
+            sqlx::query_as::<_, (String, String, Option<String>, i64, Option<i64>)>(
+                "SELECT runs.name, runs.status, runs.conclusion, runs.actions_attempt, jobs.attempt \
+                 FROM check_runs runs LEFT JOIN action_jobs jobs ON jobs.id = runs.job_id \
+                 WHERE runs.repository_id = ? AND runs.head_sha = ? \
+                 ORDER BY runs.created_at DESC, runs.seq DESC LIMIT ?",
+            )
+            .bind(repository_id)
+            .bind(head_sha)
+            .bind(limit)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    };
+    Ok(rows
+        .into_iter()
+        .map(
+            |(name, status, conclusion, actions_attempt, current_attempt)| CheckRunGateRow {
+                name,
+                status,
+                conclusion,
+                actions_attempt,
+                current_attempt,
+            },
+        )
+        .collect())
+}
+
 /// Apply a `check.runs.update` patch; only `Some` fields are rewritten.
 /// Returns the updated row.
 pub async fn update_check_run(
     pool: &DbPool,
     id: &str,
     patch: &CheckRunPatch<'_>,
-) -> Result<CheckRunRow, String> {
+) -> Result<CheckRunUpdate, String> {
     let now = now_expr(pool);
+    let existing = find_check_run(pool, id)
+        .await?
+        .ok_or_else(|| "check run missing before update".to_string())?;
     macro_rules! build {
         ($ty:ty) => {{
             let mut qb = sqlx::QueryBuilder::<$ty>::new("UPDATE check_runs SET ");
@@ -1062,32 +1810,122 @@ pub async fn update_check_run(
             qb
         }};
     }
-    match pool {
+    let (previous, row) = match pool {
         DbPool::Sqlite(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_sqlite(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
             build!(sqlx::Sqlite)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            let sql = format!("SELECT {RUN_COLS_SQLITE} FROM check_runs WHERE id = ?1");
+            let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("read check run after update failed: {e}"))?;
+            let row = map_run!(row);
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            (previous, row)
         }
         DbPool::Postgres(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_postgres(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
             build!(sqlx::Postgres)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            let sql = format!("SELECT {RUN_COLS_PG} FROM check_runs WHERE id = $1");
+            let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("read check run after update failed: {e}"))?;
+            let row = map_run!(row);
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            (previous, row)
         }
         DbPool::MySql(p) => {
+            let mut tx = p
+                .begin()
+                .await
+                .map_err(|e| format!("begin check run transaction failed: {e}"))?;
+            crate::pulls::lock_head_merge_gate_mysql(
+                &mut tx,
+                &existing.repository_id,
+                &existing.head_sha,
+            )
+            .await?;
+            let previous = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT name, status, conclusion FROM check_runs WHERE id = ? FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("read check run before update failed: {e}"))?
+            .ok_or_else(|| "check run missing before update".to_string())?;
             build!(sqlx::MySql)
                 .build()
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("update check run failed: {e}"))?;
+            let sql = format!("SELECT {RUN_COLS_MYSQL} FROM check_runs WHERE id = ?");
+            let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("read check run after update failed: {e}"))?;
+            let row = map_run!(row);
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit check run transaction failed: {e}"))?;
+            (previous, row)
         }
-    }
-    find_check_run(pool, id)
-        .await?
-        .ok_or_else(|| "check run missing after update".into())
+    };
+    Ok(CheckRunUpdate {
+        previous_name: previous.0,
+        previous_status: previous.1,
+        previous_conclusion: previous.2,
+        row,
+    })
 }
 
 /// Insert an annotation row.

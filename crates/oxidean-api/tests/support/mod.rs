@@ -84,3 +84,5 @@ pub async fn unlock_signup(db: &Database) {
         .expect("open allow_signup for tests");
     }
 }
+
+pub mod git_backend;

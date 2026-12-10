@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::{fs::File, fs::OpenOptions};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -10,10 +11,10 @@ use crate::backend::{
     validate_remote_url, ArchiveFormat, BlameFile, BlameLine, ChangedPaths, CommitDetail,
     CommitSummary, CommitTimesResult, ContributorScan, ContributorStat, ContributorSummary,
     DiffFile, DiffResult, FileChange, FilesCommit, FlatTreeEntry, GitBackend, GitError, GitIdent,
-    GitRef, GrepHit, GrepResult, NameStatusKind, NameStatusRow, PushEventCommit, RawCommit,
-    RemoteAuthKind, RemoteCredentials, RevList, SizedBlobEntry, TreeEntry, TreeEntryKind,
-    TreeWriteEntry, ARCHIVE_TIMEOUT, BLAME_SOFT_MAX_LINES, DIFF_SOFT_MAX_BYTES,
-    FORGE_NOREPLY_EMAIL, MAX_CHANGED_PATH_OUTPUT_BYTES,
+    GitRef, GrepHit, GrepResult, MergePublicationLock, NameStatusKind, NameStatusRow,
+    PushEventCommit, RawCommit, RemoteAuthKind, RemoteCredentials, RevList, SizedBlobEntry,
+    TreeEntry, TreeEntryKind, TreeWriteEntry, ARCHIVE_TIMEOUT, BLAME_SOFT_MAX_LINES,
+    DIFF_SOFT_MAX_BYTES, FORGE_NOREPLY_EMAIL, MAX_CHANGED_PATH_OUTPUT_BYTES,
 };
 
 /// System `git` CLI adapter (D-32). Only backend registered in Phase 7.
@@ -22,6 +23,23 @@ pub struct CliGitBackend {
     /// `GIT_TEMPLATE_DIR` forced on `clone` spawns (test seam — avoids
     /// mutating process env, which races under plain `cargo test`).
     clone_template_dir: Option<PathBuf>,
+}
+
+struct OwnedMergePublicationLock {
+    file: File,
+}
+
+impl MergePublicationLock for OwnedMergePublicationLock {}
+
+impl Drop for OwnedMergePublicationLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // The file descriptor is owned by this guard and remains valid.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 impl CliGitBackend {
@@ -685,7 +703,7 @@ impl RemoteAuthFiles {
                 };
                 cfgs.push((
                     "http.extraHeader".into(),
-                    format!("Authorization: Basic {auth_b64}"),
+                    format!("Authorization: Basic {}", auth_b64),
                 ));
                 let _ = askpass; // reserved if we switch to ASKPASS later
             }
@@ -2894,6 +2912,19 @@ impl GitBackend for CliGitBackend {
         Ok(())
     }
 
+    async fn branch_delete_if_matches(
+        &self,
+        repo: &Path,
+        name: &str,
+        expected_sha: &str,
+    ) -> Result<(), GitError> {
+        let name = validate_treeish(name)?;
+        let expected_sha = validate_treeish(expected_sha)?;
+        let repo_s = repo_str(repo)?;
+        let reference = format!("refs/heads/{name}");
+        run_git(&["-C", repo_s, "update-ref", "-d", &reference, expected_sha]).await
+    }
+
     async fn archive(
         &self,
         repo: &Path,
@@ -2968,7 +2999,128 @@ impl GitBackend for CliGitBackend {
         head_sha: &str,
         message: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, message, MergeMode::MergeCommit).await
+        merge_via_worktree(
+            repo,
+            base_ref,
+            None,
+            head_sha,
+            message,
+            MergeMode::MergeCommit,
+        )
+        .await
+    }
+
+    async fn merge_commit_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            message,
+            MergeMode::MergeCommit,
+        )
+        .await
+    }
+
+    async fn prepare_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+        method: &str,
+        claim_id: &str,
+    ) -> Result<String, GitError> {
+        let mode = match method {
+            "merge" => MergeMode::MergeCommit,
+            "squash" => MergeMode::Squash,
+            "rebase" => MergeMode::Rebase,
+            _ => {
+                return Err(GitError::InvalidArg(format!(
+                    "unsupported merge method: {method}"
+                )))
+            }
+        };
+        merge_via_worktree_inner(
+            repo,
+            MergeWorktreeRequest {
+                base_ref,
+                expected_base_sha: Some(expected_base_sha),
+                head_sha,
+                message,
+                mode,
+                publish: false,
+                claim_id: Some(claim_id),
+            },
+        )
+        .await
+    }
+
+    async fn publish_prepared_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        merge_sha: &str,
+        claim_id: &str,
+    ) -> Result<(), GitError> {
+        publish_prepared_merge(repo, base_ref, expected_base_sha, merge_sha, claim_id).await
+    }
+
+    async fn lock_merge_publications(
+        &self,
+        repo: &Path,
+    ) -> Result<Box<dyn MergePublicationLock>, GitError> {
+        let lock_dir = repo.join("oxidean");
+        tokio::fs::create_dir_all(&lock_dir).await?;
+        let lock_path = lock_dir.join("merge-publication.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        let file = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                loop {
+                    // flock is held on an open file description and released
+                    // automatically if the worker exits or is cancelled.
+                    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                        return Ok(file);
+                    }
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "merge publication fencing requires Unix flock",
+                ))
+            }
+        })
+        .await
+        .map_err(|error| {
+            GitError::Process(format!("merge publication lock task failed: {error}"))
+        })??;
+        Ok(Box::new(OwnedMergePublicationLock { file }))
+    }
+
+    async fn discard_prepared_merge(&self, repo: &Path, claim_id: &str) -> Result<(), GitError> {
+        discard_prepared_merge(repo, claim_id).await
     }
 
     async fn test_merge_commit(
@@ -3048,7 +3200,26 @@ impl GitBackend for CliGitBackend {
         head_sha: &str,
         message: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, message, MergeMode::Squash).await
+        merge_via_worktree(repo, base_ref, None, head_sha, message, MergeMode::Squash).await
+    }
+
+    async fn squash_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+        message: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            message,
+            MergeMode::Squash,
+        )
+        .await
     }
 
     async fn rebase_merge(
@@ -3057,7 +3228,25 @@ impl GitBackend for CliGitBackend {
         base_ref: &str,
         head_sha: &str,
     ) -> Result<String, GitError> {
-        merge_via_worktree(repo, base_ref, head_sha, "rebase", MergeMode::Rebase).await
+        merge_via_worktree(repo, base_ref, None, head_sha, "rebase", MergeMode::Rebase).await
+    }
+
+    async fn rebase_merge_at_base(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<String, GitError> {
+        merge_via_worktree(
+            repo,
+            base_ref,
+            Some(expected_base_sha),
+            head_sha,
+            "rebase",
+            MergeMode::Rebase,
+        )
+        .await
     }
 
     async fn fetch_ref_from(
@@ -4141,6 +4330,37 @@ impl GitBackend for CliGitBackend {
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
 
+    async fn branch_tip(&self, repo: &Path, name: &str) -> Result<Option<String>, GitError> {
+        let name = validate_treeish(name)?;
+        let reference = format!("refs/heads/{name}");
+        let repo_s = repo_str(repo)?;
+        let output = Command::new("git")
+            .args([
+                "-C",
+                repo_s,
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                &reference,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|error| GitError::Process(format!("failed to spawn git: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(GitError::Process(format!(
+                "git for-each-ref failed: {stderr}"
+            )));
+        }
+        let rows = String::from_utf8_lossy(&output.stdout);
+        Ok(rows.lines().find_map(|row| {
+            let (refname, object) = row.split_once('\0')?;
+            (refname == reference && !object.is_empty()).then(|| object.to_owned())
+        }))
+    }
+
     async fn update_ref(&self, repo: &Path, refname: &str, sha: &str) -> Result<(), GitError> {
         let refname = validate_treeish(refname)?;
         if !refname.starts_with("refs/") {
@@ -4156,6 +4376,33 @@ impl GitBackend for CliGitBackend {
         }
         let repo_s = repo_str(repo)?;
         run_git(&["-C", repo_s, "update-ref", refname, sha]).await
+    }
+
+    async fn update_ref_if_matches(
+        &self,
+        repo: &Path,
+        refname: &str,
+        expected_old_sha: &str,
+        new_sha: &str,
+    ) -> Result<(), GitError> {
+        let refname = validate_treeish(refname)?;
+        if !refname.starts_with("refs/") {
+            return Err(GitError::InvalidArg(format!(
+                "update_ref requires a fully-qualified refs/* name: {refname}"
+            )));
+        }
+        let expected_old_sha = validate_treeish(expected_old_sha)?;
+        let new_sha = validate_treeish(new_sha)?;
+        let repo_s = repo_str(repo)?;
+        run_git(&[
+            "-C",
+            repo_s,
+            "update-ref",
+            refname,
+            new_sha,
+            expected_old_sha,
+        ])
+        .await
     }
 
     async fn set_head_branch(&self, repo: &Path, branch: &str) -> Result<(), GitError> {
@@ -4695,6 +4942,16 @@ enum MergeMode {
     Rebase,
 }
 
+struct MergeWorktreeRequest<'a> {
+    base_ref: &'a str,
+    expected_base_sha: Option<&'a str>,
+    head_sha: &'a str,
+    message: &'a str,
+    mode: MergeMode,
+    publish: bool,
+    claim_id: Option<&'a str>,
+}
+
 fn uuid_like() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
@@ -4704,13 +4961,60 @@ fn uuid_like() -> String {
     format!("{n:x}")
 }
 
+/// Prepared-merge journal ref: `refs/oxidean/merge-prepared/{claim_id}`.
+///
+/// The `refs/oxidean/` tree is forge-reserved: upload-pack hides it from
+/// advertisement (`uploadpack.hideRefs`) and receive-side guards deny
+/// external writes — the publication journal depends on this ref surviving
+/// until recovery. Internal preparation/publication/cleanup all use local
+/// fetch + `update-ref`, which bypass those guards.
+fn merge_prepared_ref(claim_id: &str) -> Result<String, GitError> {
+    if claim_id.len() != 36
+        || !claim_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+    {
+        return Err(GitError::InvalidArg("invalid merge claim id".into()));
+    }
+    Ok(format!("refs/oxidean/merge-prepared/{claim_id}"))
+}
+
 async fn merge_via_worktree(
     bare: &Path,
     base_ref: &str,
+    expected_base_sha: Option<&str>,
     head_sha: &str,
     message: &str,
     mode: MergeMode,
 ) -> Result<String, GitError> {
+    merge_via_worktree_inner(
+        bare,
+        MergeWorktreeRequest {
+            base_ref,
+            expected_base_sha,
+            head_sha,
+            message,
+            mode,
+            publish: true,
+            claim_id: None,
+        },
+    )
+    .await
+}
+
+async fn merge_via_worktree_inner(
+    bare: &Path,
+    request: MergeWorktreeRequest<'_>,
+) -> Result<String, GitError> {
+    let MergeWorktreeRequest {
+        base_ref,
+        expected_base_sha,
+        head_sha,
+        message,
+        mode,
+        publish,
+        claim_id,
+    } = request;
     let base_ref = validate_treeish(base_ref)?;
     let head_sha = validate_treeish(head_sha)?;
     if message.contains('\0') {
@@ -4730,6 +5034,7 @@ async fn merge_via_worktree(
     run_git(&["clone", bare_s, work_s]).await?;
     run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL]).await?;
     run_git(&["-C", work_s, "config", "user.name", "Oxidean"]).await?;
+    run_git(&["-C", work_s, "config", "commit.gpgsign", "false"]).await?;
     if run_git(&[
         "-C",
         work_s,
@@ -4746,6 +5051,20 @@ async fn merge_via_worktree(
 
     // Ensure head object is present (same-repo SHA already is).
     let _ = run_git(&["-C", work_s, "fetch", "origin", head_sha]).await;
+
+    let base_sha =
+        String::from_utf8_lossy(&run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?)
+            .trim()
+            .to_string();
+    if expected_base_sha.is_some_and(|expected| expected != base_sha) {
+        return Err(GitError::Process("base branch moved before merge".into()));
+    }
+    let base_tree = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
+    )
+    .trim()
+    .to_string();
+    let merge_commit_mode = matches!(mode, MergeMode::MergeCommit);
 
     match mode {
         MergeMode::MergeCommit => {
@@ -4767,19 +5086,16 @@ async fn merge_via_worktree(
                 }
                 return Err(e);
             }
+            let staged = run_git_stdout(&["-C", work_s, "diff", "--cached", "--name-only"]).await?;
+            if staged.is_empty() {
+                return Err(GitError::Process("no changes to squash".into()));
+            }
             run_git(&["-C", work_s, "commit", "-m", message]).await?;
         }
         MergeMode::Rebase => {
-            run_git(&[
-                "-C",
-                work_s,
-                "checkout",
-                "-B",
-                "oxidean-rebase-head",
-                head_sha,
-            ])
-            .await?;
-            if let Err(e) = run_git(&["-C", work_s, "rebase", base_ref]).await {
+            let rebase_ref = format!("oxidean-rebase-head-{}", uuid_like());
+            run_git(&["-C", work_s, "checkout", "-B", &rebase_ref, head_sha]).await?;
+            if let Err(e) = run_git(&["-C", work_s, "rebase", &base_sha]).await {
                 let _ = run_git(&["-C", work_s, "rebase", "--abort"]).await;
                 let msg = e.to_string();
                 if msg.to_lowercase().contains("conflict") {
@@ -4788,20 +5104,148 @@ async fn merge_via_worktree(
                 return Err(e);
             }
             run_git(&["-C", work_s, "checkout", base_ref]).await?;
-            run_git(&["-C", work_s, "merge", "--ff-only", "oxidean-rebase-head"]).await?;
+            run_git(&["-C", work_s, "merge", "--ff-only", &rebase_ref]).await?;
         }
+    }
+
+    run_git(&[
+        "-C",
+        work_s,
+        "merge-base",
+        "--is-ancestor",
+        &base_sha,
+        "HEAD",
+    ])
+    .await?;
+    let merged_tree = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", "HEAD^{tree}"]).await?,
+    )
+    .trim()
+    .to_string();
+    let preserve_empty_merge_commit = if merged_tree == base_tree && merge_commit_mode {
+        let merge_base = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", work_s, "merge-base", &base_sha, head_sha]).await?,
+        )
+        .trim()
+        .to_string();
+        merge_base != head_sha
+    } else {
+        false
+    };
+    let rebased_head = if matches!(mode, MergeMode::Rebase) {
+        Some(
+            String::from_utf8_lossy(&run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?)
+                .trim()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let preserve_empty_rebase_history =
+        rebased_head.as_deref().is_some_and(|head| head != base_sha);
+    if merged_tree == base_tree && !preserve_empty_merge_commit && !preserve_empty_rebase_history {
+        return Ok(base_sha);
     }
 
     let sha_bytes = run_git_stdout(&["-C", work_s, "rev-parse", "HEAD"]).await?;
     let sha = String::from_utf8_lossy(&sha_bytes).trim().to_string();
-    let refspec = format!("HEAD:refs/heads/{base_ref}");
+    if publish {
+        let refspec = format!("HEAD:refs/heads/{base_ref}");
+        let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{base_sha}");
+        let hook_env = protection_hook_push_env("admin");
+        let hook_env_refs: Vec<(&str, &str)> = hook_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        run_git_with_env(
+            &["-C", work_s, "push", &expected_ref, "origin", &refspec],
+            &hook_env_refs,
+        )
+        .await?;
+    } else if sha != base_sha {
+        let prepared_ref = merge_prepared_ref(claim_id.ok_or_else(|| {
+            GitError::InvalidArg("merge claim is required for prepared publication".into())
+        })?)?;
+        let refspec = format!("{sha}:{prepared_ref}");
+        run_git(&["-C", bare_s, "fetch", "--no-tags", work_s, &refspec]).await?;
+    }
+    Ok(sha)
+}
+
+async fn publish_prepared_merge(
+    bare: &Path,
+    base_ref: &str,
+    expected_base_sha: &str,
+    merge_sha: &str,
+    claim_id: &str,
+) -> Result<(), GitError> {
+    let base_ref = validate_treeish(base_ref)?;
+    let merge_sha = validate_treeish(merge_sha)?;
+    let expected_base_sha = validate_treeish(expected_base_sha)?;
+    if merge_sha == expected_base_sha {
+        let bare_abs = absolute_path(bare)?;
+        let bare_s = bare_abs.to_str().ok_or_else(|| {
+            GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+        })?;
+        let actual_base = String::from_utf8_lossy(
+            &run_git_stdout(&["-C", bare_s, "rev-parse", &format!("refs/heads/{base_ref}")])
+                .await?,
+        )
+        .trim()
+        .to_string();
+        if actual_base != expected_base_sha {
+            return Err(GitError::Process(
+                "base branch moved before merge publication".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let bare_abs = absolute_path(bare)?;
+    let bare_s = bare_abs.to_str().ok_or_else(|| {
+        GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+    })?;
+    let tmp = tempfile::tempdir().map_err(GitError::Io)?;
+    let work = tmp.path();
+    let work_s = work
+        .to_str()
+        .ok_or_else(|| GitError::InvalidArg("non-utf8 temp worktree".into()))?;
+    run_git(&["clone", bare_s, work_s]).await?;
+    let prepared_ref = merge_prepared_ref(claim_id)?;
+    let fetch_spec = format!("+{prepared_ref}:{prepared_ref}");
+    run_git(&["-C", work_s, "fetch", "origin", &fetch_spec]).await?;
+    let actual_sha = String::from_utf8_lossy(
+        &run_git_stdout(&["-C", work_s, "rev-parse", &prepared_ref]).await?,
+    )
+    .trim()
+    .to_string();
+    if actual_sha != merge_sha {
+        return Err(GitError::Process(
+            "prepared merge ref changed before publication".into(),
+        ));
+    }
+    let refspec = format!("{prepared_ref}:refs/heads/{base_ref}");
+    let expected_ref = format!("--force-with-lease=refs/heads/{base_ref}:{expected_base_sha}");
     let hook_env = protection_hook_push_env("admin");
     let hook_env_refs: Vec<(&str, &str)> = hook_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    run_git_with_env(&["-C", work_s, "push", "origin", &refspec], &hook_env_refs).await?;
-    Ok(sha)
+    run_git_with_env(
+        &["-C", work_s, "push", &expected_ref, "origin", &refspec],
+        &hook_env_refs,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn discard_prepared_merge(bare: &Path, claim_id: &str) -> Result<(), GitError> {
+    let bare_abs = absolute_path(bare)?;
+    let bare_s = bare_abs.to_str().ok_or_else(|| {
+        GitError::InvalidArg(format!("non-utf8 bare path: {}", bare_abs.display()))
+    })?;
+    let prepared_ref = merge_prepared_ref(claim_id)?;
+    run_git(&["-C", bare_s, "update-ref", "-d", &prepared_ref]).await?;
+    Ok(())
 }
 
 /// Resolve `path` against the process cwd when relative (seed push remote safety).
@@ -4882,10 +5326,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("modes.git");
         let git = CliGitBackend::new();
-        git.init_bare(&bare, "main").await.unwrap();
+        git.init_bare(&bare, "oxidean-rebase-head").await.unwrap();
         git.seed_commit(
             &bare,
-            "main",
+            "oxidean-rebase-head",
             "seed",
             &[
                 ("README.md".into(), b"# hi\n".to_vec()),
@@ -5677,6 +6121,226 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_merge_publishes_exact_commit_with_base_cas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("prepared-merge.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("base.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "main",
+            "feature.txt",
+            b"feature\n",
+            "feature",
+        )
+        .await;
+        let base_sha = git.rev_parse(&bare, "main").await.unwrap();
+        let head_sha = git.rev_parse(&bare, "feature").await.unwrap();
+        let claim_id = "00000000-0000-0000-0000-000000000001";
+        let merge_sha = git
+            .prepare_merge_at_base(
+                &bare,
+                "main",
+                &base_sha,
+                &head_sha,
+                "Squash feature",
+                "squash",
+                claim_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), base_sha);
+        assert_eq!(
+            git.rev_parse(&bare, &format!("refs/oxidean/merge-prepared/{claim_id}"))
+                .await
+                .unwrap(),
+            merge_sha
+        );
+        git.publish_prepared_merge_at_base(&bare, "main", &base_sha, &merge_sha, claim_id)
+            .await
+            .unwrap();
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), merge_sha);
+        git.discard_prepared_merge(&bare, claim_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_merge_refuses_to_publish_after_base_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("prepared-merge-cas.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("base.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "main",
+            "feature.txt",
+            b"feature\n",
+            "feature",
+        )
+        .await;
+        let base_sha = git.rev_parse(&bare, "main").await.unwrap();
+        let head_sha = git.rev_parse(&bare, "feature").await.unwrap();
+        let claim_id = "00000000-0000-0000-0000-000000000002";
+        let merge_sha = git
+            .prepare_merge_at_base(
+                &bare,
+                "main",
+                &base_sha,
+                &head_sha,
+                "Squash feature",
+                "squash",
+                claim_id,
+            )
+            .await
+            .unwrap();
+        git.commit_files(
+            &bare,
+            "main",
+            "main",
+            "advance base",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"later\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+        let moved_sha = git.rev_parse(&bare, "main").await.unwrap();
+        assert_ne!(moved_sha, base_sha);
+        assert!(git
+            .publish_prepared_merge_at_base(&bare, "main", &base_sha, &merge_sha, claim_id)
+            .await
+            .is_err());
+        assert_eq!(git.rev_parse(&bare, "main").await.unwrap(), moved_sha);
+        git.discard_prepared_merge(&bare, claim_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_tip_distinguishes_missing_ref_from_repository_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("branch-tip.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("seed.txt".into(), b"seed\n".to_vec())],
+        )
+        .await
+        .unwrap();
+
+        assert!(git.branch_tip(&bare, "main").await.unwrap().is_some());
+        assert_eq!(git.branch_tip(&bare, "deleted").await.unwrap(), None);
+        let main_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        git.update_ref(&bare, "refs/heads/release/v1", &main_tip)
+            .await
+            .unwrap();
+        assert_eq!(git.branch_tip(&bare, "release").await.unwrap(), None);
+        assert!(git
+            .branch_tip(&tmp.path().join("missing.git"), "main")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn branch_delete_is_compare_and_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("branch-delete-cas.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("seed.txt".into(), b"seed\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let old_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        git.commit_files(
+            &bare,
+            "main",
+            "main",
+            "advance branch",
+            &[FileChange::Upsert {
+                path: "later.txt".into(),
+                content: b"later\n".to_vec(),
+            }],
+            "T",
+            "t@t",
+            None,
+            "admin",
+        )
+        .await
+        .unwrap();
+        let current_tip = git.branch_tip(&bare, "main").await.unwrap().unwrap();
+        assert_ne!(old_tip, current_tip);
+
+        assert!(git
+            .branch_delete_if_matches(&bare, "main", &old_tip)
+            .await
+            .is_err());
+        assert_eq!(
+            git.branch_tip(&bare, "main").await.unwrap().as_deref(),
+            Some(current_tip.as_str())
+        );
+        git.branch_delete_if_matches(&bare, "main", &current_tip)
+            .await
+            .unwrap();
+        assert_eq!(git.branch_tip(&bare, "main").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn merge_publication_lock_serializes_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("publication-lock.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        let first = git.lock_merge_publications(&bare).await.unwrap();
+        let other_git = git.clone();
+        let other_repo = bare.clone();
+        let second = tokio::spawn(async move {
+            other_git
+                .lock_merge_publications(&other_repo)
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !second.is_finished(),
+            "second worker must wait for the fence"
+        );
+        drop(first);
+        let second_guard = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .expect("lock waiter should wake")
+            .unwrap();
+        drop(second_guard);
+    }
+
+    #[tokio::test]
     async fn test_merge_commit_leaves_base_unmoved() {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("pr.git");
@@ -5790,6 +6454,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn squash_merge_rejects_head_without_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("squash-empty.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let err = git
+            .squash_merge(&bare, "main", &base, "Squash empty")
+            .await
+            .expect_err("an unchanged squash must not report success");
+        assert!(err.to_string().contains("no changes to squash"));
+        assert_eq!(git.rev_parse(&bare, "refs/heads/main").await.unwrap(), base);
+    }
+
+    #[tokio::test]
     async fn squash_merge_single_commit_on_base() {
         let tmp = tempfile::tempdir().unwrap();
         let bare = tmp.path().join("squash.git");
@@ -5824,9 +6512,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebase_merge_fast_forwards_base() {
+    async fn another_merge_method_records_ancestry_after_squash() {
         let tmp = tempfile::tempdir().unwrap();
-        let bare = tmp.path().join("rebase.git");
+        let bare = tmp.path().join("squash-race.git");
         let git = CliGitBackend::new();
         git.init_bare(&bare, "main").await.unwrap();
         git.seed_commit(
@@ -5837,7 +6525,7 @@ mod tests {
         )
         .await
         .unwrap();
-        push_branch_with_file(&bare, "feature", "main", "d.txt", b"rb\n", "rb").await;
+        push_branch_with_file(&bare, "feature", "main", "c.txt", b"sq\n", "sq").await;
         let head = String::from_utf8_lossy(
             &run_git_stdout(&[
                 "-C",
@@ -5850,11 +6538,260 @@ mod tests {
         )
         .trim()
         .to_string();
+        let first = git
+            .squash_merge(&bare, "main", &head, "Squash feature")
+            .await
+            .expect("squash merge");
+        let second = git
+            .merge_commit(&bare, "main", &head, "Merge feature")
+            .await
+            .expect("already-landed merge");
+
+        assert_ne!(second, first);
+        assert_eq!(
+            git.rev_parse(&bare, &format!("{second}^{{tree}}"))
+                .await
+                .unwrap(),
+            git.rev_parse(&bare, &format!("{first}^{{tree}}"))
+                .await
+                .unwrap()
+        );
+        assert!(git.is_ancestor(&bare, &head, &second).await.unwrap());
+        assert_eq!(
+            git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+            second
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_merge_commit_preserves_head_ancestry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("empty-merge.git");
+        let work = tmp.path().join("empty-merge-work");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+        run_git(&["clone", bare_s, work_s]).await.unwrap();
+        run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "config", "user.name", "Oxidean"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "-b", "feature", "origin/main"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "--allow-empty", "-m", "empty"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "feature"])
+            .await
+            .unwrap();
+        let head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let merge = git
+            .merge_commit(&bare, "main", &head, "Merge empty PR")
+            .await
+            .expect("empty merge commit");
+
+        assert_ne!(merge, base);
+        assert!(git.is_ancestor(&bare, &head, &merge).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unchanged_tree_merge_preserves_diverged_head_ancestry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("same-tree-merge.git");
+        let work = tmp.path().join("same-tree-merge-work");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+        run_git(&["clone", bare_s, work_s]).await.unwrap();
+        run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "config", "user.name", "Oxidean"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "-b", "feature", "origin/main"])
+            .await
+            .unwrap();
+        tokio::fs::write(work.join("a.txt"), b"same\n")
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "add", "a.txt"]).await.unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "feature content"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "feature"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "main"]).await.unwrap();
+        tokio::fs::write(work.join("a.txt"), b"same\n")
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "add", "a.txt"]).await.unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "main content"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "main"])
+            .await
+            .unwrap();
+        let head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+        assert_eq!(
+            git.rev_parse(&bare, &format!("{head}^{{tree}}"))
+                .await
+                .unwrap(),
+            git.rev_parse(&bare, &format!("{base}^{{tree}}"))
+                .await
+                .unwrap()
+        );
+
+        let merge = git
+            .merge_commit(&bare, "main", &head, "Merge same-tree PR")
+            .await
+            .expect("merge commit preserving ancestry");
+
+        assert_ne!(merge, base);
+        assert!(git.is_ancestor(&bare, &head, &merge).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unchanged_tree_rebase_publishes_replayed_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("same-tree-rebase.git");
+        let work = tmp.path().join("same-tree-rebase-work");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "main").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "main",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+        run_git(&["clone", bare_s, work_s]).await.unwrap();
+        run_git(&["-C", work_s, "config", "user.email", FORGE_NOREPLY_EMAIL])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "config", "user.name", "Oxidean"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "checkout", "-b", "feature", "origin/main"])
+            .await
+            .unwrap();
+        tokio::fs::write(work.join("temporary.txt"), b"temporary\n")
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "add", "temporary.txt"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "add temporary file"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "rm", "temporary.txt"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "commit", "-m", "remove temporary file"])
+            .await
+            .unwrap();
+        run_git(&["-C", work_s, "push", "origin", "feature"])
+            .await
+            .unwrap();
+        let head = git.rev_parse(&bare, "refs/heads/feature").await.unwrap();
+        let base = git.rev_parse(&bare, "refs/heads/main").await.unwrap();
+
+        let result = git
+            .rebase_merge_at_base(&bare, "main", &base, &head)
+            .await
+            .expect("publish rebase history with unchanged tree");
+
+        assert_ne!(result, base);
+        assert_eq!(
+            git.rev_parse(&bare, "refs/heads/main").await.unwrap(),
+            result
+        );
+        assert_eq!(
+            git.rev_parse(&bare, &format!("{result}^{{tree}}"))
+                .await
+                .unwrap(),
+            git.rev_parse(&bare, &format!("{base}^{{tree}}"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn rebase_merge_fast_forwards_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("rebase.git");
+        let git = CliGitBackend::new();
+        git.init_bare(&bare, "oxidean-rebase-head").await.unwrap();
+        git.seed_commit(
+            &bare,
+            "oxidean-rebase-head",
+            "seed",
+            &[("a.txt".into(), b"base\n".to_vec())],
+        )
+        .await
+        .unwrap();
+        push_branch_with_file(
+            &bare,
+            "feature",
+            "oxidean-rebase-head",
+            "d.txt",
+            b"rb\n",
+            "rb",
+        )
+        .await;
+        let head = String::from_utf8_lossy(
+            &run_git_stdout(&[
+                "-C",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/feature",
+            ])
+            .await
+            .unwrap(),
+        )
+        .trim()
+        .to_string();
+        let base = git
+            .rev_parse(&bare, "refs/heads/oxidean-rebase-head")
+            .await
+            .unwrap();
         let sha = git
-            .rebase_merge(&bare, "main", &head)
+            .rebase_merge(&bare, "oxidean-rebase-head", &head)
             .await
             .expect("rebase_merge");
-        assert_eq!(sha.len(), 40);
+        assert_eq!(
+            git.rev_parse(&bare, "oxidean-rebase-head").await.unwrap(),
+            sha
+        );
+        assert!(git.is_ancestor(&bare, &base, &sha).await.unwrap());
     }
 
     #[tokio::test]

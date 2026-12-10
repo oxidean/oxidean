@@ -150,6 +150,25 @@ pub async fn enqueue(
     let accessible = resolve_capability(ctx, &req.owner, &req.name, Capability::Write).await?;
     oxidean_api_core::repo::units::require_unit_enabled(ctx, RepoUnit::Pulls, &accessible.row.id)
         .await?;
+    let bare = bare_repo_path(
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+    )?;
+    // The publication fence is keyed by repository id — `resolve_capability`
+    // snapshots owner/name, and a rename cannot split the fence.
+    let fence =
+        oxidean_api_core::git::merge_publication_fence_dir(&ctx.repos_dir, &accessible.row.id);
+    let publication_lock = ctx
+        .git
+        .lock_merge_publications(&fence)
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "merge_queue.internal",
+                format!("merge queue publication fence failed: {error}"),
+            )
+        })?;
     let pull = load_pull_in_repo(ctx, &accessible.row.id, req.number).await?;
     if pull.state != "open" {
         return Err(conflict(
@@ -174,11 +193,6 @@ pub async fn enqueue(
     {
         return Err(conflict("pull request is already queued"));
     }
-    let bare = bare_repo_path(
-        &ctx.repos_dir,
-        &accessible.owner_username,
-        &accessible.row.name,
-    )?;
     oxidean_api_core::pull::ensure_head_objects_in_base(
         &ctx.db,
         ctx.git.as_ref(),
@@ -190,8 +204,16 @@ pub async fn enqueue(
     // Same gate `pull.merge` runs — reviews, threads, required contexts,
     // up-to-date-head. The queue decides the method (`None` skips the
     // repo's allowed-methods check).
-    oxidean_api_core::pull::merge_ops::evaluate_merge_gate(ctx, &accessible, &eff, &pull, None)
-        .await?;
+    oxidean_api_core::pull::merge_ops::evaluate_merge_gate(
+        &ctx.db,
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &accessible,
+        &eff,
+        &pull,
+        None,
+    )
+    .await?;
     // GitHub's mergeable gate at enqueue: the PR must merge cleanly onto
     // the live base tip — mid-train conflicts surface at group formation.
     let base_sha = ctx
@@ -233,10 +255,13 @@ pub async fn enqueue(
             // enqueue landing between our check and INSERT surfaces here.
             if e.contains("unique") || e.contains("UNIQUE") {
                 conflict("pull request is already queued")
+            } else if e == oxidean_api_core::pull::PULL_MERGE_IN_PROGRESS {
+                conflict("merge publication is in progress; retry")
             } else {
                 db_err(e)
             }
         })?;
+    drop(publication_lock);
 
     let deps = MqDeps::from_ctx(ctx);
     let group = form_group(

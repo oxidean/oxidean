@@ -223,9 +223,13 @@ fn status_for_error(err: &AppError) -> StatusCode {
         }
         "db.not_configured" => StatusCode::SERVICE_UNAVAILABLE,
         "rpc.payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "pull.merge_conflict" | "release.tag_taken" | "auth.taken" | "email.taken" => {
-            StatusCode::CONFLICT
-        }
+        "pull.empty_squash" => StatusCode::UNPROCESSABLE_ENTITY,
+        "pull.merge_conflict"
+        | "pull.merge_in_progress"
+        | "merge_queue.conflict"
+        | "release.tag_taken"
+        | "auth.taken"
+        | "email.taken" => StatusCode::CONFLICT,
         "repo.branch_protection" => StatusCode::FORBIDDEN,
         _ => {
             if code.ends_with("forbidden") {
@@ -257,6 +261,17 @@ fn merge_fields(fields: Value, body: Value) -> Value {
 /// `{owner}/{repo}` path params → the RPC `{owner, name}` input convention.
 fn repo_ref(owner: &str, repo: &str) -> Value {
     serde_json::json!({ "owner": owner, "name": repo })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{status_for_error, AppError, StatusCode};
+
+    #[test]
+    fn merge_queue_conflicts_map_to_conflict_status() {
+        let error = AppError::new("merge_queue.conflict", "queue state changed");
+        assert_eq!(status_for_error(&error), StatusCode::CONFLICT);
+    }
 }
 
 /// Path params for `/{owner}/{repo}` routes.

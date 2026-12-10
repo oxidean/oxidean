@@ -429,7 +429,12 @@ async fn fetch_task(
             if let Err(e) = state.db.recompute_action_run_status(&j.run_id).await {
                 tracing::warn!("action run rollup after claim failed: {e}");
             }
-            crate::webhook::dispatch::notify_workflow_job(&state.db, &j.id, "in_progress").await;
+            crate::webhook::dispatch::notify_workflow_job_nonblocking_projection(
+                &state.db,
+                &j.id,
+                "in_progress",
+            )
+            .await;
             crate::webhook::dispatch::notify_deployment_job_status(&state.db, &j.id).await;
             let run = state
                 .db
@@ -1025,6 +1030,25 @@ pub(crate) async fn finalize_task_update(
     .await
     {
         tracing::warn!(error = %e, job_id = %job.id, "failed to publish job commit status");
+    }
+    if matches!(status, "success" | "failure" | "cancelled") {
+        if let Ok(Some(run)) = state.db.find_action_run_by_id(&job.run_id).await {
+            let deps = crate::merge_queue::MqDeps {
+                db: state.db.clone(),
+                git: state.git.clone(),
+                repos_dir: state.repos_dir.clone(),
+                pages_dir: state.pages_dir.clone(),
+                env_name: state.env_name.clone(),
+                job_token_actor: false,
+                actions_enabled: crate::actions::env_actions_enabled(),
+            };
+            let head_sha = crate::auto_merge::source_head_sha(
+                &run.event,
+                run.event_payload_json.as_deref(),
+                &run.head_sha,
+            );
+            crate::auto_merge::spawn_maybe_fire_for_head(deps, run.repository_id, head_sha);
+        }
     }
     // If the write didn't land the job was already terminal — tell the
     // runner when that's a cancel so it aborts instead of continuing.

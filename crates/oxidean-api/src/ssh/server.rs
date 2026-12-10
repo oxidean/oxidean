@@ -328,7 +328,7 @@ impl Handler for SshHandler {
                         .unwrap_or(1);
                         if let Some(bad) = pull_gate.forbidden_ref() {
                             let msg = format!(
-                                "ERROR: denying push to {bad} — refs/pull/* is a synthesized read-only namespace.\n"
+                                "ERROR: denying push to {bad} — forge-reserved refs (refs/pull/*, refs/actions/*, refs/oxidean/*) are read-only.\n"
                             );
                             let _ = handle.extended_data(channel, 1, msg.into_bytes()).await;
                         }
