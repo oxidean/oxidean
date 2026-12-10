@@ -177,17 +177,23 @@ current_api_deployed_commits() {
   [[ -n "$blob" && "$blob" != "null" ]] || return 1
   active="$(echo "$blob" | jq -c '.activeDeployments // empty')"
   [[ -n "$active" && "$active" != "null" && "$active" != "[]" ]] || return 1
-  # commitHash first; deployments whose meta only carries a sha- image tag
-  # fall back to scanning that deployment's own meta — never the
-  # service-level source.image.
+  # One line per active deployment: commitHash when present, else a sha-
+  # tag scanned from that deployment's own meta — never the service-level
+  # source.image. Deployments whose meta resolves to nothing emit a
+  # sentinel so the caller drains rather than silently dropping a possible
+  # pre-0112 writer from the all-migrated check.
   echo "$active" | jq -r '
-    [.[]?.meta | objects
-      | (.commitHash? // "") as $h
-      | if ($h | type) == "string" and $h != ""
-        then $h
-        else (tostring | [scan("sha-[0-9a-fA-F]{7,40}")] | .[0] // empty | sub("^sha-"; ""))
+    [.[]?
+      | .meta as $m
+      | if ($m | type) != "object" then "__unresolved__"
+        else (($m.commitHash? // "") as $h
+          | if ($h | type) == "string" and $h != ""
+            then $h
+            else (($m | tostring | [scan("sha-[0-9a-fA-F]{7,40}")] | .[0] // "") | sub("^sha-"; ""))
+            end
+          | if . == "" then "__unresolved__" else . end)
         end
-    ] | map(select(. != "" and . != null)) | unique | .[]
+    ] | unique | .[]
   ' 2>/dev/null || true
 }
 
@@ -211,8 +217,10 @@ release_requires_api_writer_drain() {
     return 0
   fi
   # Drain is skipped only when EVERY active deployment already contains
-  # 0112 — any unresolvable or pre-0112 writer keeps the drain.
-  for c in $commits; do
+  # 0112 — any unresolvable (__unresolved__ sentinel) or pre-0112 writer
+  # keeps the drain.
+  while IFS= read -r c; do
+    [[ -n "$c" ]] || continue
     if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
       git fetch --quiet origin main >/dev/null 2>&1 || true
     fi
@@ -223,7 +231,7 @@ release_requires_api_writer_drain() {
     if ! commit_has_drain_migration "$c"; then
       all_migrated=0
     fi
-  done
+  done <<< "$commits"
   if [[ "$all_migrated" == "1" ]]; then
     echo "promote: all live api deployments already contain 0112 — no drain needed" >&2
     return 1
