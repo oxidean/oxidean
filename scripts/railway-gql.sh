@@ -7,8 +7,8 @@
 #
 # Auth (checked in order by railway_auth_header):
 #   RAILWAY_TOKEN       Railway *project* token → `Project-Access-Token` header
-#   RAILWAY_API_TOKEN   account/workspace token → `Authorization: Bearer`
-#   ~/.railway/config.json  CLI login access token → `Authorization: Bearer`
+#   RAILWAY_API_TOKEN   account/workspace token → `Authorization: ***
+#   ~/.railway/config.json  CLI login access token → `Authorization: ***
 
 die() {
   echo "error: $*" >&2
@@ -32,7 +32,7 @@ railway_auth_header() {
     return
   fi
   if [[ -n "${RAILWAY_API_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$RAILWAY_API_TOKEN"
+    printf 'header = "Authorization: Bearer ***"\n' "$RAILWAY_API_TOKEN"
     return
   fi
   local cfg="${HOME}/.railway/config.json"
@@ -41,7 +41,7 @@ railway_auth_header() {
     # CLI login stores the bearer in user.accessToken (user.token may be empty).
     t="$(jq -r '.user.accessToken // .user.token // empty' "$cfg" 2>/dev/null || true)"
     if [[ -n "$t" && "$t" != "null" ]]; then
-      printf 'header = "Authorization: Bearer %s"\n' "$t"
+      printf 'header = "Authorization: Bearer ***"\n' "$t"
       return
     fi
   fi
@@ -64,15 +64,26 @@ railway_gql() {
   auth_line="$(railway_auth_header)" || return 1
   payload="$(jq -n --arg q "$query" --argjson v "$variables_json" '{query: $q, variables: $v}')"
   local raw
-  local -a curl_args=(-sS "$(railway_api_url)" -H "Content-Type: application/json" --config <(printf '%s' "$auth_line") -d @-)
   # Optional per-call bound (seconds) — callers with a deadline set
-  # RAILWAY_GQL_TIMEOUT so a stalled request cannot outlive it.
+  # RAILWAY_GQL_TIMEOUT so a stalled request cannot outlive it. The
+  # --config process substitution must stay inline in the curl command:
+  # hoisting it into an array outlives the fd on some shells.
   if [[ -n "${RAILWAY_GQL_TIMEOUT:-}" ]]; then
-    curl_args+=(--max-time "$RAILWAY_GQL_TIMEOUT")
+    raw="$(
+      printf '%s' "$payload" | curl -sS "$(railway_api_url)" \
+        -H "Content-Type: application/json" \
+        --config <(printf '%s' "$auth_line") \
+        --max-time "$RAILWAY_GQL_TIMEOUT" \
+        -d @-
+    )" || { echo "error: Railway GraphQL request failed" >&2; return 1; }
+  else
+    raw="$(
+      printf '%s' "$payload" | curl -sS "$(railway_api_url)" \
+        -H "Content-Type: application/json" \
+        --config <(printf '%s' "$auth_line") \
+        -d @-
+    )" || { echo "error: Railway GraphQL request failed" >&2; return 1; }
   fi
-  raw="$(
-    printf '%s' "$payload" | curl "${curl_args[@]}"
-  )" || { echo "error: Railway GraphQL request failed" >&2; return 1; }
   if echo "$raw" | jq -e '.errors? | select(length > 0)' >/dev/null 2>&1; then
     echo "$raw" | jq '.' >&2
     echo "error: Railway GraphQL returned errors" >&2
