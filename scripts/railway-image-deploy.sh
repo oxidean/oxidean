@@ -261,8 +261,15 @@ wait_for_deployments() {
 # writers is exactly what the drain exists to prevent.
 drain_api_service() {
   local env_id="$1" raw dep_id
+  # One 180s budget covers the deployment lookup, the stop mutation, and
+  # the stopped-poll — each request is bounded by the time remaining so a
+  # stalled call cannot outlive the drain deadline.
+  local deadline remaining probe
+  deadline=$((SECONDS + 180))
+  remaining=$((deadline - SECONDS))
+  (( remaining < 1 )) && remaining=1
   raw="$(
-    railway_gql '
+    RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
       query($input: DeploymentListInput!, $first: Int) {
         deployments(input: $input, first: $first) {
           edges { node { id status createdAt } }
@@ -280,7 +287,9 @@ drain_api_service() {
     return 0
   fi
   echo "drain api: stopping live api deployment ${dep_id:0:8}… (writer drain before migrations)"
-  railway_gql '
+  remaining=$((deadline - SECONDS))
+  (( remaining < 1 )) && die "drain api: drain deadline exhausted before deploymentStop for ${dep_id:0:8}…"
+  RAILWAY_GQL_TIMEOUT="$remaining" railway_gql '
     mutation($id: String!) {
       deploymentStop(id: $id)
     }
@@ -291,8 +300,6 @@ drain_api_service() {
   # on the deployment, so the drain is only complete once that field reports
   # true. Query failures are retried inside the same deadline — a transient
   # API error must not be mistaken for a confirmed stop.
-  local probe deadline remaining
-  deadline=$((SECONDS + 180))
   while (( SECONDS < deadline )); do
     remaining=$((deadline - SECONDS))
     (( remaining < 1 )) && break

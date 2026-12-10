@@ -18,8 +18,8 @@
 #                       `Project-Access-Token` header (scoped to one
 #                       environment; recommended for CI).
 #   RAILWAY_API_TOKEN   Railway *account/workspace* token — sent via
-#                       `Authorization: Bearer`.
-#   ~/.railway/config.json  CLI login access token — `Authorization: Bearer`.
+#                       `Authorization: ***
+#   ~/.railway/config.json  CLI login access token — `Authorization: ***
 #
 # Env overrides (defaults = Oxidean Cloud production):
 #   RAILWAY_PROJECT_ID, RAILWAY_ENVIRONMENT_ID
@@ -154,7 +154,7 @@ commit_has_drain_migration() {
 }
 
 current_api_deployed_commit() {
-  local raw blob commit tag
+  local raw blob commit tag active
   raw="$(
     railway_gql '
       query($serviceId: String!, $environmentId: String!) {
@@ -170,12 +170,16 @@ current_api_deployed_commit() {
   )" || return 1
   blob="$(echo "$raw" | jq -c '.data.serviceInstance // empty')"
   [[ -n "$blob" && "$blob" != "null" ]] || return 1
-  commit="$(echo "$blob" | jq -r '[.. | objects | .commitHash? // empty] | .[0] // empty' 2>/dev/null || true)"
+  # Only the active deployment's metadata identifies the running image —
+  # source.image is the desired pin and can be ahead of what is actually
+  # serving after an interrupted promote.
+  active="$(echo "$blob" | jq -c '.activeDeployments // empty')"
+  commit="$(echo "$active" | jq -r '[.[]?.meta.commitHash? // empty] | .[0] // empty' 2>/dev/null || true)"
   if [[ -n "$commit" ]]; then
     echo "$commit"
     return 0
   fi
-  tag="$(printf '%s' "$blob" | grep -oE 'sha-[0-9a-fA-F]{7,40}' | head -n1 || true)"
+  tag="$(printf '%s' "$active" | grep -oE 'sha-[0-9a-fA-F]{7,40}' | head -n1 || true)"
   tag="${tag#sha-}"
   [[ -n "$tag" ]] || return 1
   echo "$tag"
