@@ -357,7 +357,8 @@ async fn execute_claimed(
     }
     let mut publication = publication;
     publication.merge_sha = Some(sha.clone());
-    match try_publish_saved_merge_if_claimed(deps, scope, &publication).await {
+    let publication_lock = match try_publish_saved_merge_if_claimed(deps, scope, &publication).await
+    {
         Err(failure) if !failure.push_attempted => {
             // Definitive pre-push rejection: under the publication fence
             // the claim, live head, protection, actor, and full gate were
@@ -437,10 +438,26 @@ async fn execute_claimed(
                     format!("merge publication failed: {error_message}"),
                 ));
             }
+            // The push reported an error but the merge landed — record it
+            // under a freshly acquired fence so rejection cleanup cannot
+            // release the claim first.
+            let fence = crate::git::merge_publication_fence_dir(&deps.repos_dir, &scope.repo_id);
+            deps.git
+                .lock_merge_publications(&fence)
+                .await
+                .map_err(|lock_error| {
+                    AppError::new(
+                        "pull.merge_failed",
+                        format!("merge publication fence failed: {lock_error}"),
+                    )
+                })?
         }
-        Ok(()) => {}
-    }
-    finalize_publication(deps, scope, row, &publication).await
+        Ok(publication_lock) => publication_lock,
+    };
+    // The fence stays held through the claimed merge record — a rejected
+    // attempt's cleanup cannot release a claim this accepted publisher
+    // still needs. `finalize_publication` drops it before event fan-out.
+    finalize_publication(deps, scope, row, &publication, publication_lock).await
 }
 
 /// Retire a claim whose publication was definitively rejected — either a
@@ -724,13 +741,16 @@ pub async fn publish_saved_merge_if_claimed(
 /// [`publish_saved_merge_if_claimed`] with the push-attempt boundary
 /// surfaced: `push_attempted == false` failures are definitive pre-push
 /// rejections the caller may retire the claim for; `push_attempted ==
-/// true` failures are ambiguous and must stay recoverable.
+/// true` failures are ambiguous and must stay recoverable. On success the
+/// publication fence stays held — the caller must keep it through the
+/// claimed merge record so rejection cleanup cannot release a claim an
+/// accepted publisher still needs, and drop it before event fan-out.
 pub(crate) async fn try_publish_saved_merge_if_claimed(
     deps: &MqDeps,
     scope: &QueueScope,
     publication: &PullMergePublicationRow,
-) -> Result<(), Box<SavedPublishFailure>> {
-    let (path, _publication_lock) = saved_merge_publication_lock(deps, scope, publication)
+) -> Result<Box<dyn oxidean_git::backend::MergePublicationLock>, Box<SavedPublishFailure>> {
+    let (path, publication_lock) = saved_merge_publication_lock(deps, scope, publication)
         .await
         .map_err(|error| {
             Box::new(SavedPublishFailure {
@@ -745,7 +765,8 @@ pub(crate) async fn try_publish_saved_merge_if_claimed(
                 error,
                 push_attempted: true,
             })
-        })
+        })?;
+    Ok(publication_lock)
 }
 
 pub async fn recover_pending_publication(
@@ -1083,8 +1104,9 @@ async fn recover_pending_publication_mode(
             }
         }
     }
-    drop(_publication_lock);
-    finalize_publication(deps, scope, row, &publication)
+    // The fence stays held through the claimed merge record — see
+    // `finalize_publication`; it is dropped before event fan-out.
+    finalize_publication(deps, scope, row, &publication, _publication_lock)
         .await
         .map(Some)
 }
@@ -1250,11 +1272,17 @@ async fn prepare_with_lease(
     }
 }
 
+/// Record the merge and replay the post-merge fan-out. `publication_lock`
+/// is the fence the publisher held through the Git push — it stays held
+/// across [`Database::mark_claimed_pull_merged`] so a rejected attempt's
+/// claim cleanup cannot interleave between an accepted publish and the
+/// merge record, and is dropped before the event fan-out.
 async fn finalize_publication(
     deps: &MqDeps,
     scope: &QueueScope,
     row: &PullRow,
     publication: &PullMergePublicationRow,
+    publication_lock: Box<dyn oxidean_git::backend::MergePublicationLock>,
 ) -> Result<String, AppError> {
     let sha = publication
         .merge_sha
@@ -1316,6 +1344,10 @@ async fn finalize_publication(
             tracing::warn!(pull = %row.id, error = %error, "failed to remove prepared merge ref");
         }
     }
+    // The merge is recorded — release the publication fence before the
+    // event fan-out so queue resolution and webhook dispatch never wait
+    // on it.
+    drop(publication_lock);
 
     refs::sync_merge_ref(
         deps.git.as_ref(),
