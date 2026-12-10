@@ -715,6 +715,43 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             .await;
         }
     }
+    // The event's `base_sha` feeds `pull_request_target` workflow
+    // discovery — refresh the stored base tip first so a base that
+    // advanced since the last sync cannot leak a stale SHA into the
+    // dispatch. The guarded write preserves a concurrent retarget; when
+    // the base has not moved this is a no-op and dispatch is unchanged.
+    let event_pull = match oxidean_api_core::pull::resolve_branch_sha_at(
+        ctx.git.as_ref(),
+        &ctx.repos_dir,
+        &accessible.owner_username,
+        &accessible.row.name,
+        &updated.base_ref,
+    )
+    .await
+    {
+        Some(base_tip) if base_tip != updated.base_sha => {
+            if ctx
+                .db
+                .update_pull_base_sha_if_ref(&updated.id, &updated.base_ref, &base_tip)
+                .await
+                .map_err(db_err)?
+            {
+                let mut refreshed = updated.clone();
+                refreshed.base_sha = base_tip;
+                refreshed
+            } else {
+                // The guarded write refused — a concurrent retarget or a
+                // merge claim owns the row now; re-read so the event
+                // carries the committed base, not this snapshot.
+                ctx.db
+                    .find_pull_by_id(&updated.id)
+                    .await
+                    .map_err(db_err)?
+                    .unwrap_or_else(|| updated.clone())
+            }
+        }
+        _ => updated.clone(),
+    };
     let action = if head_changed {
         "synchronize"
     } else {
@@ -723,7 +760,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
     emit_pull_event(
         ctx,
         &accessible,
-        &updated,
+        &event_pull,
         action,
         &user.username,
         &user.id,
@@ -738,7 +775,7 @@ pub async fn update(ctx: &RpcCtx, input: serde_json::Value) -> Result<PullPublic
             &ctx.db,
             ctx.git.as_ref(),
             &ctx.repos_dir,
-            &updated,
+            &event_pull,
             &accessible.owner_username,
             &accessible.row.name,
             &accessible.owner_username,
