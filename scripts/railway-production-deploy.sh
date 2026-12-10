@@ -18,8 +18,8 @@
 #                       `Project-Access-Token` header (scoped to one
 #                       environment; recommended for CI).
 #   RAILWAY_API_TOKEN   Railway *account/workspace* token — sent via
-#                       `Authorization: ***
-#   ~/.railway/config.json  CLI login access token — `Authorization: ***
+#                       `Authorization: Bearer`.
+#   ~/.railway/config.json  CLI login access token — `Authorization: Bearer`.
 #
 # Env overrides (defaults = Oxidean Cloud production):
 #   RAILWAY_PROJECT_ID, RAILWAY_ENVIRONMENT_ID

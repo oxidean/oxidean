@@ -7,8 +7,8 @@
 #
 # Auth (checked in order by railway_auth_header):
 #   RAILWAY_TOKEN       Railway *project* token → `Project-Access-Token` header
-#   RAILWAY_API_TOKEN   account/workspace token → `Authorization: ***
-#   ~/.railway/config.json  CLI login access token → `Authorization: ***
+#   RAILWAY_API_TOKEN   account/workspace token → `Authorization: Bearer`
+#   ~/.railway/config.json  CLI login access token → `Authorization: Bearer`
 
 die() {
   echo "error: $*" >&2
@@ -32,7 +32,7 @@ railway_auth_header() {
     return
   fi
   if [[ -n "${RAILWAY_API_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer ***"\n' "$RAILWAY_API_TOKEN"
+    printf 'header = "Authorization: Bearer %s"\n' "$RAILWAY_API_TOKEN"
     return
   fi
   local cfg="${HOME}/.railway/config.json"
@@ -41,7 +41,7 @@ railway_auth_header() {
     # CLI login stores the bearer in user.accessToken (user.token may be empty).
     t="$(jq -r '.user.accessToken // .user.token // empty' "$cfg" 2>/dev/null || true)"
     if [[ -n "$t" && "$t" != "null" ]]; then
-      printf 'header = "Authorization: Bearer ***"\n' "$t"
+      printf 'header = "Authorization: Bearer %s"\n' "$t"
       return
     fi
   fi
