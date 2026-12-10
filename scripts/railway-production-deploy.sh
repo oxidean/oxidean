@@ -143,6 +143,75 @@ cmd_list() {
   done < <(service_pairs)
 }
 
+commit_has_drain_migration() {
+  local sha="$1" dialect
+  for dialect in postgres mysql sqlite; do
+    if git cat-file -e "${sha}:crates/oxidean-db/migrations/${dialect}/0112_actions_check_projection_attempt.sql" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+current_api_deployed_commit() {
+  local raw blob commit tag
+  raw="$(
+    railway_gql '
+      query($serviceId: String!, $environmentId: String!) {
+        serviceInstance(serviceId: $serviceId, environmentId: $environmentId) {
+          source { image }
+          activeDeployments { meta }
+        }
+      }
+    ' "$(jq -n \
+      --arg serviceId "$SERVICE_API_ID" \
+      --arg environmentId "$ENVIRONMENT_ID" \
+      '{serviceId:$serviceId, environmentId:$environmentId}')"
+  )" || return 1
+  blob="$(echo "$raw" | jq -c '.data.serviceInstance // empty')"
+  [[ -n "$blob" && "$blob" != "null" ]] || return 1
+  commit="$(echo "$blob" | jq -r '[.. | objects | .commitHash? // empty] | .[0] // empty' 2>/dev/null || true)"
+  if [[ -n "$commit" ]]; then
+    echo "$commit"
+    return 0
+  fi
+  tag="$(printf '%s' "$blob" | grep -oE 'sha-[0-9a-fA-F]{7,40}' | head -n1 || true)"
+  tag="${tag#sha-}"
+  [[ -n "$tag" ]] || return 1
+  echo "$tag"
+}
+
+release_requires_api_writer_drain() {
+  local target="$1" current
+  command -v git >/dev/null 2>&1 || return 1
+  if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+    git fetch --quiet origin main >/dev/null 2>&1 || true
+  fi
+  if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+    echo "promote: cannot inspect ${target:0:12} for drain-requiring migrations — pass --drain-api if this release needs it" >&2
+    return 1
+  fi
+  commit_has_drain_migration "$target" || return 1
+  current="$(current_api_deployed_commit)" || current=""
+  if [[ -z "$current" ]]; then
+    echo "promote: cannot prove the live api image predates 0112 — enabling --drain-api" >&2
+    return 0
+  fi
+  if ! git cat-file -e "${current}^{commit}" 2>/dev/null; then
+    git fetch --quiet origin main >/dev/null 2>&1 || true
+  fi
+  if ! git cat-file -e "${current}^{commit}" 2>/dev/null; then
+    echo "promote: cannot inspect live api commit ${current:0:12} — enabling --drain-api" >&2
+    return 0
+  fi
+  if commit_has_drain_migration "$current"; then
+    echo "promote: live api commit ${current:0:12} already contains 0112 — no drain needed" >&2
+    return 1
+  fi
+  echo "promote: release adds drain-requiring migration 0112 and live api commit ${current:0:12} predates it — enabling --drain-api" >&2
+  return 0
+}
+
 cmd_promote() {
   local sha="${1:-}"
   [[ -n "$sha" ]] || die "promote requires a commit SHA"
@@ -185,9 +254,14 @@ cmd_promote() {
   # skips it).
   local args=(--environment-id "$ENVIRONMENT_ID" --tag "sha-${sha}" --services "api,web,gateway" --channel-tag production --wait)
   # Releases whose migrations require a writer drain (e.g. 0112 — see
-  # docs/database.md) must be promoted with --drain-api so the old api
-  # deployment stops before the new binary applies migrations.
-  [[ "$DRAIN_API" == "1" ]] && args+=(--drain-api)
+  # docs/database.md) must stop the old api deployment before the new binary
+  # applies migrations. Detect that case from the live api image and the
+  # target commit; --drain-api remains the manual override/force.
+  local drain_api="$DRAIN_API"
+  if [[ "$drain_api" != "1" ]] && release_requires_api_writer_drain "$sha"; then
+    drain_api=1
+  fi
+  [[ "$drain_api" == "1" ]] && args+=(--drain-api)
   if [[ "$DRY_RUN" == "1" ]]; then
     args+=(--dry-run)
   fi
@@ -280,8 +354,9 @@ Usage:
   railway-production-deploy.sh list
 
   --drain-api   stop the api service's live deployment before the new
-                image rolls — required for releases whose migrations need
-                a writer drain (e.g. 0112, see docs/database.md)
+                image rolls — auto-enabled for releases whose migrations
+                need a writer drain (e.g. 0112, see docs/database.md);
+                pass explicitly to force the drain
 EOF
 }
 
