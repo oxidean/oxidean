@@ -54,14 +54,15 @@ export function DialogContent({
         @if (showCloseButton) {
           <DialogPrimitive.Close
             data-slot="dialog-close"
-            render={
+            render={(props) => (
               <Button
+                {...props}
                 variant="ghost"
                 size="icon"
                 className="absolute top-2 right-2"
                 aria-label="Close"
               />
-            }
+            )}
           >
             <X aria-hidden size={16} />
           </DialogPrimitive.Close>;
