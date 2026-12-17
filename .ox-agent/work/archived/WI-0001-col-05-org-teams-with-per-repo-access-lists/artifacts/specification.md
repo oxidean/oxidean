@@ -166,7 +166,11 @@ dispatch arms added in each crate's `dispatch.rs`.
 "Admin+ or maintainer" = `require_admin_plus` OR
 `find_team_member_role(team, caller) == maintainer` (maintainer path still
 requires org membership → `require_org_role` first, which also enforces the
-org-2FA gate).
+org-2FA gate). `org.teams.repos.{add,update,remove}` additionally require
+repo Admin capability on the target repo — after the team-authority check
+they resolve the repo through `load_admin_org_repo` →
+`resolve_repo_for_admin`, so a maintainer holding only Write on that repo
+cannot manage its team grant.
 
 ### repo.teams.* (`crates/oxidean-api-repo/src/teams.rs`)
 
@@ -272,8 +276,10 @@ COL-04).
 2. Team member add requires org membership (`org.member_not_found`
    otherwise); duplicates → `org.team_member_exists`; role ∈
    member|maintainer.
-3. Team maintainer can add/remove members, set roles, manage repo grants,
-   and update the team profile — but cannot delete the team.
+3. Team maintainer can add/remove members, set roles, and update the team
+   profile — but cannot delete the team. Managing repo grants additionally
+   requires repo Admin on the target repo (a maintainer with only Write
+   there gets the repo-side denial).
 4. Team repo grant on org-owned repo gives every team member that
    capability: read grant → `repo.get` (or equivalent read RPC) succeeds on
    private org repo; write grant → write RPC succeeds; admin grant → admin

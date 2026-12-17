@@ -26,7 +26,12 @@ emailed" — with zero new user-pref surface (that is the NOT-04 tail).
    fan-out event performs: batch address resolution → per-recipient
    `OutboundEmail` build → sequential `send` with per-send warn-and-
    continue. RPC latency and transaction posture are unchanged; mail
-   failure never fails the request.
+   failure never fails the request. Dispatch is best-effort: a semaphore
+   caps concurrent deliveries at 8 (`EMAIL_DELIVERY_SLOTS`), and when all
+   permits are occupied `maybe_spawn` logs a warning and returns without
+   spawning — that event's mail is dropped with no retry, and a later free
+   permit does not recover it. Inbox rows are unaffected; email delivery
+   is not guaranteed once rows insert.
 3. **Address policy** — recipient address is the user's **primary**
    `user_emails` row with `verified_at IS NOT NULL`. No verified primary →
    silently skip that recipient (inbox row still exists).
