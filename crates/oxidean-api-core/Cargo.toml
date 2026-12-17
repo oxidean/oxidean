@@ -39,7 +39,7 @@ rand = "0.10.3"
 uuid = { version = "1.29.0", features = ["v4"] }
 chrono = "0.4.45"
 cookie = "0.18.2"
-workos = "3.5"
+workos = "4.0"
 url = "2.5.8"
 openidconnect = { version = "4.0", features = ["reqwest"] }
 include_dir = "0.7.4"

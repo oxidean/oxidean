@@ -2929,9 +2929,9 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "10.3.0"
+version = "10.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0529410abe238729a60b108898784df8984c87f6054c9c4fcacc47e4803c1ce1"
+checksum = "eba32bfb4ffdeaca3e34431072faf01745c9b26d25504aa7a6cf5684334fc4fc"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2940,6 +2940,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signature 2.2.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -7765,9 +7766,9 @@ dependencies = [
 
 [[package]]
 name = "workos"
-version = "3.7.0"
+version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cd05f6616ef86b0a72432056b10bceff4e03a9e7c7223dcc8e96218359ce47a"
+checksum = "667af4ad3491535e3ac7524bf23ad4bddd508f9f06f828efe38f03392649d7f0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -7776,7 +7777,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
- "jsonwebtoken 10.3.0",
+ "jsonwebtoken 10.4.0",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
