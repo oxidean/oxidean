@@ -42,7 +42,7 @@ let x = corrected_value;
 ```
 
 - The PR author (or anyone with Write on the head branch — including fork heads) applies a suggestion, which splices the fenced content over the anchored lines at the head tip and commits to the head branch with a `Co-authored-by` trailer for the suggestion author.
-- Multiple suggestions batch-apply via `pull.suggestions.apply_batch`, which accepts one shared commit `message` for the whole batch (default: "Apply suggestions from code review") and applies only the **first** `suggestion` fence of each comment — extra fences in the same comment are skipped without error, so apply them individually via `pull.suggestions.apply` (default message: "Apply suggestion from code review").
+- Multiple suggestions batch-apply via `pull.suggestions.apply_batch`, which accepts one shared commit `message` for the whole batch (default: "Apply suggestions from code review") and applies only the **first** `suggestion` fence of each comment — extra fences in the same comment are skipped without error. After a successful batch the head has moved, so `pull.suggestions.apply` rejects those remaining fences as anchored to a different head commit; edit the leftover changes manually or leave a new suggestion anchored to the current head.
 - Suggestions render as diffs in the changes tab; stale, out-of-range, overlapping, or no-op suggestions are rejected with typed errors (`pull.suggestion_*`).
 - Applying respects branch protection and runs the normal receive-pack fan-out (synchronize events, webhooks, Actions, mirrors).
 
