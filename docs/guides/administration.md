@@ -82,7 +82,7 @@ Paste a list of addresses — commas, spaces, semicolons, and newlines all work.
 
 ### Rate limits
 
-Invite issuance is capped per scope: **20 issued per hour** (counted cumulatively — a bulk batch stops when the remaining budget is exhausted, and the rest fail per-recipient), **50 recipients per request**, and the 60-second per-email reissue interval above. These are code constants, not env vars.
+Invite issuance is capped per issuing admin within each scope: **20 issued per hour** per admin (counted cumulatively — a bulk batch stops when the remaining budget is exhausted, and the rest fail per-recipient), **50 recipients per request**, and the 60-second per-email reissue interval above. These are code constants, not env vars.
 
 ### Accepting
 
@@ -95,3 +95,9 @@ Invite issuance is capped per scope: **20 issued per hour** (counted cumulativel
 ## Auditing the instance
 
 Admins leave their own trail: every `admin.*` mutation, invite create/revoke/accept, and auth event lands in `audit_events` and is visible in the acting user's activity feed — there is no way to act silently. The feed is per-user; there is no global audit listing UI (query `audit_events` directly, or use `admin.users.getActivity` per user).
+
+## Notification email
+
+In-app notifications always work; outbound email is opt-in per instance. Set `OXIDEAN_NOTIFY_EMAIL_ENABLED=true` to also email recipients (primary verified address only) when activity notifies them — watched repos, assignments, mentions, releases, workflow runs, and pushes. Private-repo recipients are filtered by a read-access check once per event before sends run, and notification rows are still created when mail is off.
+
+Provider selection reads the stored `email_provider` setting in **Admin → Auth**, which defaults to `log` — the `log` provider writes each recipient, subject, and body (including repo names and issue/PR titles) to application logs. Set the matching secret in the API process environment **before** selecting the provider, and restart or recreate the API process so it picks the variable up — on Compose that means `docker compose up -d` to recreate the container; a plain `restart` reuses the old environment and never sees `.env` changes: `OXIDEAN_SMTP_URL` for SMTP via lettre, or `OXIDEAN_RESEND_API_KEY` for Resend. Selecting `smtp`/`resend` while its credential is absent drops mail to the `log` sink even though sends report success — and switching providers swaps the shared auth-mail sender too, so verify the new secret is live first. Setting only the ENV variables does not switch providers while the stored setting stays `log`. Environment precedence (Resend, then SMTP, then `log`) applies only when the settings lookup fails. Configure SMTP or Resend before enabling on a real instance. `OXIDEAN_NOTIFY_EMAIL_ENABLED=0` disables sending without affecting auth mail. See [CONFIGURATION.md](../CONFIGURATION.md).

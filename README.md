@@ -52,15 +52,15 @@ Shipped on the current mainline:
 
 - **Git hosting** over HTTPS (Smart HTTP + PATs) and SSH — protocol v2, partial clone/filter, shallow clone — with commit signature verification (SSH and GPG), author recognition, deploy keys, and repo size quotas
 - **Code browsing**: tree, blob, blame, commits, compare, branches, tags, a repo activity feed, contributor/commit insights, and Shiki syntax highlighting in files and markdown code fences
-- **Pull requests** with reviews, three merge strategies, a merge queue, a checks view, and **branch protection** rules (including required signed commits) plus protected tags
+- **Pull requests** with reviews, suggested-change blocks, three merge strategies, a merge queue, auto-merge-when-green, a checks view, and **branch protection** rules (including required signed commits, CODEOWNERS reviews, and protected tags)
 - **Issues** with comments, labels, assignees, milestones, reactions, comment attachments, templates, and pinning
 - **Discussions**, a per-repo **wiki** with revision history, and repo-scoped **project boards**
 - **CI actions** at near GitHub parity: cron / `workflow_run` / reusable workflows, `needs` / matrix / `concurrency`, artifacts and dependency caching, environments with protection rules, status badges, re-runs and debug logging, an OIDC issuer, and self-hosted runners (`oxidean-runner`, plus a stock `act_runner` bridge)
 - **Package registries** for OCI, npm, and generic/raw artifacts
 - **Git LFS** with quotas, **releases** with assets, repo archive flag, rename and transfer
-- **Notifications** (in-app, with watch/follow controls), Atom/RSS **feeds**, broad-event repo **webhooks**, and repository **forks** with sync-from-upstream
+- **Notifications** (in-app, with watch/follow controls and opt-in outbound email), Atom/RSS **feeds**, broad-event repo **webhooks**, and repository **forks** with sync-from-upstream
 - **Search** across repos, code, issues, users, and orgs, plus an **explore** feed with stars, watchers, topics, and social lists
-- **Organizations**, collaborators, invites, repository visibility / ACL, per-repo **unit toggles**, profile READMEs and contribution graphs
+- **Organizations**, org **teams** with per-repo access lists, collaborators, invites, repository visibility / ACL, per-repo **unit toggles**, profile READMEs and contribution graphs
 - **Repository mirroring** (push, pull, and two-way), **stack presets** and gitignore templates on `/new`, and in-browser **file editing** with a new-branch-PR flow
 - **Auth**: local accounts, TOTP 2FA and WebAuthn/passkeys, SSO via OIDC or WorkOS AuthKit; fine-grained PATs and SSH keys in user settings
 - **Integrations**: versioned REST API with an OpenAPI spec, OAuth apps ("sign in with Oxidean"), an instance **MCP** server plus WebMCP surface, and the **`ox` CLI** gated by a server-driven capability manifest
@@ -84,6 +84,7 @@ Canonical docs live under [`docs/`](docs/).
 - [`docs/database.md`](docs/database.md) — Postgres / MySQL / SQLite, migrations, dialect switching
 - [`docs/FEATURE-FLAGS.md`](docs/FEATURE-FLAGS.md) — per-user experiment flags (e.g. `pr-new-ui`)
 - [`docs/guides/administration.md`](docs/guides/administration.md) — sys-admin users, sessions, and invites
+- [`docs/guides/collaboration.md`](docs/guides/collaboration.md) — org teams, CODEOWNERS, merge queue & auto-merge, suggested changes
 
 **Product & API**
 

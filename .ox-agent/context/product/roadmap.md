@@ -69,8 +69,8 @@ The v1 loop (open, comment, review, merge, close) works. Parity is about the pla
 - [x] **COL-04** Pinned issues/PRs per repo and pinned repos on user/org profiles. User-profile pins shipped — `user_pinned_repos`, `user.listPinnedRepos`/`user.setPinnedRepos` (≤6, ordered, owned repos), the Pinned cards section and "Customize your pins" dialog. Repo issue/PR pinning shipped — `pinned_position` on `issues`/`pull_requests`, `issue.pin`/`issue.unpin` and `pull.pin`/`pull.unpin` (≤3 each, ordered, Write+), pinned boxes on the issues/PRs indexes and pin toggles on detail pages. Org-profile pins shipped — `org_pinned_repos`, `org.listPinnedRepos`/`org.setPinnedRepos` (≤6, ordered, org-owned repos, Admin+ edit), shared Pinned cards section on `/{org}`.
 - [x] **COL-05** Org teams: named groups with their own repo access lists. Shipped in [PR #288](https://github.com/oxidean/oxidean/pull/288) (work item `WI-0001`).
 - [x] **COL-06** CODEOWNERS-enforced review requests (COLLAB-V2-03). Shipped in [PR #290](https://github.com/oxidean/oxidean/pull/290) (work item `WI-0002`).
-- [~] **COL-07** Merge queue and auto-merge-when-green (COLLAB-V2-04). Merge queue shipped — `merge_queue.*` RPCs (enqueue/dequeue/get/list/groups), merge groups, branch-protection "must go through the merge queue" mode, merge-panel UI. Standalone auto-merge-when-green on plain PRs remains in [PR #287](https://github.com/oxidean/oxidean/pull/287) (work item `WI-0003`); CI and current-head review are pending.
-- [~] **COL-08** Suggested-change code blocks in review comments. Implementation is in [PR #286](https://github.com/oxidean/oxidean/pull/286) (work item `WI-0004`); CI and current-head review are pending.
+- [x] **COL-07** Merge queue and auto-merge-when-green (COLLAB-V2-04). Merge queue shipped — `merge_queue.*` RPCs (enqueue/dequeue/get/list/groups), merge groups, branch-protection "must go through the merge queue" mode, merge-panel UI. Auto-merge-when-green on plain PRs shipped in [PR #287](https://github.com/oxidean/oxidean/pull/287) (work item `WI-0003`): repo `allow_auto_merge` setting, `pull.auto_merge.enable`/`disable`, armed state on `pull.get`, disarm on push/retarget/close.
+- [x] **COL-08** Suggested-change code blocks in review comments. Shipped in [PR #286](https://github.com/oxidean/oxidean/pull/286) (work item `WI-0004`): ````suggestion` fence parsing, `pull.suggestions.apply`/`apply_batch` committing to the PR head branch, suggested-diff rendering and per-suggestion/batch apply UI.
 - [~] **COL-09** Discussions and gists/snippets as separate sharing surfaces. Discussions shipped end-to-end — `discussions.*` RPCs (categories, comments, answers, pin/lock/transfer), repo unit toggle, `/discussions` UI. Gists/snippets remain unshipped.
 - [~] **COL-10** Project boards / kanban scoped to repo or org (COLLAB-V2-01). Repo-scoped boards shipped — `projects.*`/`projects.columns.*`/`projects.cards.*` RPCs and the `/projects` kanban UI. Org/user-scoped boards remain open.
 - [x] **COL-11** Wiki per repository (COLLAB-V2-02). `wiki.pages.*`/`wiki.revisions.*` RPCs (REST mirror too), `/wiki` UI with revision history, repo-migrate sidecar support, per-repo unit toggle.
@@ -107,7 +107,7 @@ v1 runs push, pull_request, and manual dispatch on self-hosted runners. The Acti
 
 ## Notifications and email
 
-- [~] **NOT-01** Outbound email for watched/assigned/mentioned issue and PR activity. Implementation is in [PR #285](https://github.com/oxidean/oxidean/pull/285) (work item `WI-0005`): it sends to recipients with a primary verified address after successful notification inserts, rechecks read access for private repos, and can be disabled with `OXIDEAN_NOTIFY_EMAIL_ENABLED=0`. Follow-up review fixes are pushed; current-head review and CI are pending.
+- [x] **NOT-01** Outbound email for watched/assigned/mentioned issue and PR activity. Shipped in [PR #285](https://github.com/oxidean/oxidean/pull/285) (work item `WI-0005`): sends to recipients with a primary verified address after successful notification inserts, rechecks read access for private repos, disabled by default behind `OXIDEAN_NOTIFY_EMAIL_ENABLED` with Resend/SMTP/log providers.
 - [ ] **NOT-02** Email digests (COLLAB-V2-06).
 - [ ] **NOT-03** Reply-by-email: inbound replies append to the issue/PR thread.
 - [~] **NOT-04** Notification filters: watch levels (`all`/`participating`/`ignore` with mention suppression), `user.follow`, and auto-unwatch on access loss shipped (DEBT-06). Global mute, per-type filters, and email prefs remain open.
@@ -164,9 +164,9 @@ Carried from [.ox-agent/context/specs/_archive/gsd/PROJECT.md](../specs/_archive
 
 The v1 carry-overs, API/integration surface, daily-gap GIT items, most of the Actions CI surface, and the k8s/storage deploy tracks have all landed. What remains, roughly by leverage:
 
-**Promoted tranche (tracked under `.ox-agent/work/`):** WI-0001 org teams (shipped in #288) · WI-0002 CODEOWNERS review requests (shipped in #290) · WI-0003 auto-merge-when-green (PR #287) · WI-0004 suggested-change blocks (PR #286) · WI-0005 outbound notification email (PR #285).
+**Promoted tranche (tracked under `.ox-agent/work/`):** WI-0001 org teams (shipped in #288) · WI-0002 CODEOWNERS review requests (shipped in #290) · WI-0003 auto-merge-when-green (shipped in #287) · WI-0004 suggested-change blocks (shipped in #286) · WI-0005 outbound notification email (shipped in #285). All five merged and archived.
 
-1. **COL tails** — finish the promoted PRs above first; then gists (COL-09 tail), org-scoped boards (COL-10 tail), attachment UI on issue/release composers (COL-03 tail).
+1. **COL tails** — gists (COL-09 tail), org-scoped boards (COL-10 tail), attachment UI on issue/release composers (COL-03 tail).
 2. **NOT rest** — digests (NOT-02) and reply-by-email (NOT-03) build on WI-0005; global mute / per-type filters / email prefs (NOT-04 tail) pair naturally with it.
 3. **SEC** — OAuth social login, LDAP, self-service session controls, CAPTCHA, a real audit-log view, moderation queue, private-instance mode. SEC-08 (advisories/dependency graph) stays staged last.
 4. **SRCH-01 + SRCH-03** — the indexed cross-repo code search is the biggest remaining search gap; explore topic/org browsing is cheap after it.

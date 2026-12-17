@@ -1,5 +1,5 @@
 schema_version: 1
-generated_at: "2026-12-08T09:43:19Z"
+generated_at: "2026-12-10T11:05:34Z"
 files:
     - path: context/decisions/adr-2026-11-22-codeowners-enforced-review-requests.md
       sha256: 4e2207d69333a101475d9c80a068df4e13b1de47097c0f9521c2b2368bf754d1
@@ -14,8 +14,8 @@ files:
       bytes: 2240
       kind: decision
     - path: context/decisions/auto-merge-semantics.md
-      sha256: 7459807aebb00e417519f166ff17b3d3c1c53c7442d05102a4021dde5dfebb1c
-      bytes: 7568
+      sha256: 3ae6bdb65552d8518f86fb636bf37a750b3f50a1e9f7b5f2be683ceb2292f57b
+      bytes: 9224
       kind: decision
     - path: context/decisions/col-08-suggested-changes.md
       sha256: 910012a483baabdadf0794e58457830f9b2cc7b4a92691f8e60b3a5aa84a3f88
@@ -7884,6 +7884,26 @@ files:
     - path: context/specs/_archive/gsd/todos/completed/2026-09-11-fix-signed-in-home-flicker-on-load.md
       sha256: 29f79ef07e9b588f3ba92a25c67ed7512d1541f859cefeb2d348563163f07c40
       bytes: 2179
+      kind: spec
+    - path: context/specs/col-05-org-teams-with-per-repo-access-lists.md
+      sha256: 98eb63a0391d72e69ac65a604dffa8f6cbf476d484aa3b92902bb9905175a1b1
+      bytes: 16688
+      kind: spec
+    - path: context/specs/col-06-codeowners-enforced-review-requests.md
+      sha256: cbef5e166d2b2a96b3289917265ec0a26e8be17bdfc41c23e8236e3ff1192765
+      bytes: 7191
+      kind: spec
+    - path: context/specs/col-07-auto-merge-when-green-for-plain-prs.md
+      sha256: 04e1e0e92275073d9c2061395d736c8d5e50c39cd83c6e2eed59eebe4d385278
+      bytes: 10945
+      kind: spec
+    - path: context/specs/col-08-suggested-change-blocks-in-review-comment.md
+      sha256: e6d40c38e0d98c1b42417271a82e4774d9139f45adcb51284e7066e3d018dd65
+      bytes: 10326
+      kind: spec
+    - path: context/specs/not-01-outbound-notification-email.md
+      sha256: 6601a1a0ad54d793ab7ed389e5d82890bca724d5badbbef872473b9de37d8691
+      bytes: 6704
       kind: spec
     - path: context/standards/code-style.md
       sha256: c50ae8385c03b2109a48439b1097b831ab82223791d8210b8ae3b5128efe24e9
