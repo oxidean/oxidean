@@ -13,8 +13,8 @@
     "lint": "turbo run lint"
   },
   "devDependencies": {
-    "@tsrx/oxc": "^0.24.0",
-    "knip": "^6.55.0",
-    "turbo": "^2.11.14"
+    "@tsrx/oxc": "^0.25.0",
+    "knip": "^6.56.2",
+    "turbo": "^2.11.17"
   }
 }
