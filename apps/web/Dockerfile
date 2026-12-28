@@ -1,7 +1,7 @@
 # Web image: Astro static build → Rust (oxidean-web) middleware runtime.
 # No JS runtime in the serving path — the API-facing proxy, SPA fallback,
 # theme/meta injection, and auth gate all live in the Rust binary.
-FROM oven/bun:1.4-debian AS deps
+FROM oven/bun:1.5-debian AS deps
 WORKDIR /app
 COPY package.json bun.lock turbo.json ./
 COPY apps/web/package.json ./apps/web/
