@@ -323,6 +323,18 @@ Gated lanes: `rust-build` (cascades to `api-rust`, `db-dialects`,
 `coverage-weighted`, `build-metrics`, and `docker-ci-images` (cascades to
 `compose-smoke`, `smoke-protocol`, `helm`).
 
+**Matrix exception:** a job skipped via `needs` never expands its matrix,
+so the required per-leg checks (`api-rust (1..5)`,
+`compose-smoke (postgres|sqlite|mysql)`) would stay `Expected` and block
+the merge forever. `api-rust` and `compose-smoke` therefore always
+expand: on docs-only their job `if` still passes
+(`needs.<parent>.result == 'success' || docs_only == 'true'`) and every
+step is gated on `docs_only != 'true'`, so each leg reports `success`
+under its real name having done nothing. Non-matrix cascade-skipped jobs
+(`db-dialects`, `e2e-stack`, `smoke-protocol`, `helm`, …) report one
+skipped check under their own name — which is a required context and
+counts as passing.
+
 Always-on: `makefile-lint`, `changes`, `ci-image`, `commit-lint` (PR
 title/body lint must run on `edited` regardless), `rust-fmt`, `compose`,
 `selfhost-example` (cross-checks env vars against `docs/CONFIGURATION.md`),

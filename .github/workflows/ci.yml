@@ -353,9 +353,18 @@ jobs:
           path: target/nextest-archive.tar.zst
           if-no-files-found: error
 
+  # Matrix jobs can't ride the needs-skip cascade: a skipped matrix never
+  # expands, so the required per-leg checks (api-rust (1..5),
+  # compose-smoke (dialect)) would stay "Expected" and block docs-only PRs
+  # forever. Instead these legs always expand: on docs-only they run with
+  # every step gated off and report success under their real names.
   api-rust:
     name: api-rust
-    needs: [rust-build]
+    needs: [rust-build, changes]
+    # Run when rust-build produced artifacts, or on the docs lane where the
+    # parent skipped intentionally. !cancelled() suppresses the implicit
+    # success() so a skipped/failed need doesn't silently skip the matrix.
+    if: ${{ !cancelled() && (needs.rust-build.result == 'success' || needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -366,27 +375,34 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.docs_only != 'true'
       # archive test binaries embed the build container's workspace root (env!("CARGO_MANIFEST_DIR")); the alias makes those paths resolve on the host.
       - name: alias checkout at the archive's baked workspace root
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           sudo mkdir -p /__w/oxidean
           sudo ln -sfn "${{ github.workspace }}" /__w/oxidean/oxidean
       - name: free disk for test binaries
+        if: needs.changes.outputs.docs_only != 'true'
         run: ./scripts/ci-free-disk.sh
       # Toolchain stays installed so any test shelling out to cargo/rustc still
       # works; no compile is expected on shards (no mold/protoc/rust-cache).
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.docs_only != 'true'
       # Pinned to the version baked in the ci-base images — archive format is
       # produced by the same nextest that ran `cargo nextest archive`.
       - uses: taiki-e/install-action@v2
+        if: needs.changes.outputs.docs_only != 'true'
         with:
           tool: nextest@0.9.149
       - name: download nextest archive
+        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@v8
         with:
           name: nextest-archive
           path: target/
       - name: cargo nextest (shard ${{ matrix.shard }}/5)
+        if: needs.changes.outputs.docs_only != 'true'
         # Retry once on flake (the build is deterministic; flakes are run-side).
         run: |
           cargo nextest run --archive-file target/nextest-archive.tar.zst \
@@ -936,7 +952,8 @@ jobs:
   # Matrix legs: postgres (D-CI-01) + sqlite (D-CI-02) + mysql (D-CI-03).
   compose-smoke:
     name: compose-smoke (${{ matrix.dialect }})
-    needs: [docker-ci-images]
+    needs: [docker-ci-images, changes]
+    if: ${{ !cancelled() && (needs.docker-ci-images.result == 'success' || needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -945,16 +962,21 @@ jobs:
         dialect: [postgres, sqlite, mysql]
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.docs_only != 'true'
       - name: free disk for compose image load
+        if: needs.changes.outputs.docs_only != 'true'
         run: ./scripts/ci-free-disk.sh
       - name: download compose images
+        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/download-artifact@v8
         with:
           name: oxidean-ci-images
           path: /tmp/oxidean-ci-images
       - name: load compose images
+        if: needs.changes.outputs.docs_only != 'true'
         run: ./scripts/ci-load-compose-images.sh /tmp/oxidean-ci-images/oxidean-ci-images.tgz
       - name: Compose bring-up smoke (${{ matrix.dialect }})
+        if: needs.changes.outputs.docs_only != 'true'
         env:
           CI: "true"
           SMOKE_REQUIRE_STACK: "1"

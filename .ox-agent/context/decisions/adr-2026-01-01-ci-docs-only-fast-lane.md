@@ -36,19 +36,27 @@ workflow level; `build-metrics` already gates internally.
    `if: needs.changes.outputs.docs_only != 'true'` added to their `needs`.
    Skipped required checks report "skipped" → pass (rulesets treat skipped
    as success; the repo already relies on this for non-required jobs).
-   `needs:` cascades do the rest: `rust-build` skip → api-rust (×5),
-   db-dialects, vcs-server, e2e-stack, actions-e2e, rpc-sync,
+   `needs:` cascades do the rest for non-matrix consumers: `rust-build`
+   skip → db-dialects, vcs-server, e2e-stack, actions-e2e, rpc-sync,
    rust-artifacts-cleanup all skip; `docker-ci-images` skip →
-   compose-smoke (×3), smoke-protocol, helm skip.
-4. **Always-on set** (cheap, or consumes doc-adjacent inputs):
+   smoke-protocol, helm skip (matrix consumers handled in point 4).
+4. **Matrix legs can't needs-skip.** A skipped matrix job never expands,
+   so required per-leg checks (`api-rust (1..5)`,
+   `compose-smoke (postgres|sqlite|mysql)`) would sit at "Expected"
+   forever. `api-rust`/`compose-smoke` instead always expand: job `if`
+   passes on `parent.result == 'success' || docs_only == 'true'` and
+   every step is gated on `docs_only != 'true'` — docs-only legs report
+   success under their real names as no-ops. Non-matrix cascade skips
+   are unaffected (single skipped check = required context = pass).
+5. **Always-on set** (cheap, or consumes doc-adjacent inputs):
    makefile-lint, ci-image, commit-lint (PR title/body lint must run on
    `edited` regardless), rust-fmt, compose, selfhost-example (cross-checks
    env vars against `docs/CONFIGURATION.md`), route-coverage,
    browser-coverage.
-5. **`changes` joins the ruleset required list in the same PR.** A
+6. **`changes` joins the ruleset required list in the same PR.** A
    classifier failure must block merges, not silently skip every gated
    lane — this is also the repo's standing rule for new ci.yml jobs.
-6. **Hygiene bundle ships alongside:** `timeout-minutes` on every job
+7. **Hygiene bundle ships alongside:** `timeout-minutes` on every job
    (default 360 → bounded), and the six inline `rm -rf` disk-free blocks
    (e2e-stack, compose-smoke, smoke-protocol, helm, docker-ci-images,
    ci-base bake) replaced by `scripts/ci-free-disk.sh`.
