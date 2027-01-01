@@ -23,8 +23,9 @@ while IFS= read -r f; do
     docs/openapi.yaml|docs/CLI-PARITY.md|docs/FEATURE-FLAGS.md|\
 docs/actions/compatibility.md) exit 1 ;;
     # ox-agent materialized/functional assets — skills, schemas, workflows,
-    # pipelines, lifecycle, integrations, lock + config files.
-    .ox-agent/skills/*|.ox-agent/schemas/*|.ox-agent/workflows/*|\
+    # pipelines, lifecycle, integrations, lock + config files, and dotfiles
+    # (.gitignore/.gitattributes control what git tracks under .ox-agent/).
+    .ox-agent/.*|.ox-agent/skills/*|.ox-agent/schemas/*|.ox-agent/workflows/*|\
 .ox-agent/pipelines/*|.ox-agent/lifecycle/*|.ox-agent/integrations/*|\
 .ox-agent/assets.lock|.ox-agent/config.yaml|.ox-agent/framework.yaml|\
 .ox-agent/policy.yaml) exit 1 ;;
