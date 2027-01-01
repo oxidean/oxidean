@@ -1,6 +1,10 @@
 schema_version: 1
-generated_at: "2026-12-10T11:05:34Z"
+generated_at: "2027-01-01T07:19:35Z"
 files:
+    - path: context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md
+      sha256: 80bbc31effccdb33cdac6149b8dd7e4b94dc6b2725f341858f635a5b2f14f4c3
+      bytes: 3085
+      kind: decision
     - path: context/decisions/adr-2026-11-22-codeowners-enforced-review-requests.md
       sha256: 4e2207d69333a101475d9c80a068df4e13b1de47097c0f9521c2b2368bf754d1
       bytes: 5589
@@ -29,13 +33,17 @@ files:
       sha256: b557d51a295b0655c08d3f10b9cd7570208df2ba362dc1f08252c103f99df550
       bytes: 3085
       kind: decision
+    - path: context/product/ci.md
+      sha256: d08ac4147a8139d135a15ea05f039c0ad0b2126e2a17f49589d240821473bcd0
+      bytes: 1456
+      kind: other
     - path: context/product/mission.md
       sha256: ff0836b82ed91c0a5129464da29171352998d6e276e6f96522cae53c8297f40d
       bytes: 1718
       kind: other
     - path: context/product/roadmap.md
-      sha256: c7095f60f4dc5011cb87cf13203879ff3a5e5e507f4b6d36608e746bde11ee9a
-      bytes: 24960
+      sha256: 5b981aa26a83e914e980be5912c36ad068cd441c62faaa2f1480a59629cab07a
+      bytes: 25105
       kind: other
     - path: context/product/tech-stack.md
       sha256: efea7fb72bee455f870dc07463f39a188de11823b226b873b5b3d7edd2d65c2e

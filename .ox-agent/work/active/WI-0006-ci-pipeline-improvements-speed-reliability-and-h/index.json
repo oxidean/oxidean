@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "WI-0006",
+  "title": "CI pipeline improvements — speed, reliability, and hygiene",
+  "state": "verifying",
+  "profile": "normal",
+  "current_stage": "verification",
+  "created_at": "2027-01-01T07:15:34Z",
+  "updated_at": "2027-01-01T07:23:28Z",
+  "git_baseline": "cac1f7218638f1748d1f12f3d8c2e5f5fa7aec70"
+}

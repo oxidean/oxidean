@@ -290,8 +290,48 @@ Reports: `apps/web/coverage/{unit,integration}/` (`coverage-summary.json`, `lcov
 
 Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`name: CI`). Triggers: push to `main`, all pull requests. Concurrency cancels in-progress runs on the same ref.
 
+### Docs lane (path-aware gating)
+
+The `changes` job classifies the event diff and emits `docs_only`. When
+every changed path is documentation/records, the heavy lanes skip — a
+skipped required check reports `skipped` and counts as passing, so the
+merge gate is unaffected. The classifier
+([`scripts/ci-docs-only.sh`](../scripts/ci-docs-only.sh)) can only
+over-run: any uncertainty resolves `docs_only=false` → full CI.
+
+Docs lane = every changed path matches:
+
+- `docs/**` — **except `docs/openapi.yaml`** (generated; `rpc-sync`
+  drift-checks it, so it always forces full CI)
+- `*.md` / `*.mdx` / `*.mdc` anywhere — **except inside `crates/`,
+  `apps/`, `packages/`, `scripts/`, `deploy/`, `docker/`, `.github/`,
+  `.config/`** (e.g. `crates/oxidean-cli/skill/SKILL.md` is
+  `include_str!`'d into binaries)
+- `.ox-agent/` records — `work/`, `context/`, `discussions/`,
+  `state/input/`, root markdown — but **not** the materialized/functional
+  assets (`skills/`, `schemas/`, `workflows/`, `pipelines/`, `lifecycle/`,
+  `integrations/`, `assets.lock`, `config.yaml`, `framework.yaml`,
+  `policy.yaml`)
+- `LICENSE*` / `COPYING*` / `NOTICE*`
+
+Gated lanes: `rust-build` (cascades to `api-rust`, `db-dialects`,
+`vcs-server`, `e2e-stack`, `actions-e2e`, `rpc-sync`,
+`rust-artifacts-cleanup`), `web-octane`, `web-browser`, `dead-code`,
+`coverage-weighted`, `build-metrics`, and `docker-ci-images` (cascades to
+`compose-smoke`, `smoke-protocol`, `helm`).
+
+Always-on: `makefile-lint`, `changes`, `ci-image`, `commit-lint` (PR
+title/body lint must run on `edited` regardless), `rust-fmt`, `compose`,
+`selfhost-example` (cross-checks env vars against `docs/CONFIGURATION.md`),
+`route-coverage`, `browser-coverage`.
+
+`workflow_dispatch`, branch-creation pushes, and empty diffs always run
+full CI. Decision record:
+[`.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md`](../.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md).
+
 | Job | What it runs |
 |-----|----------------|
+| `changes` | Docs-lane classifier (`scripts/ci-docs-only.sh` over the event diff) → `docs_only` output gating the heavy lanes (see above) |
 | `commit-lint` | `versioning commit-check` on the PR commit range + PR title; `versioning check` registry completeness |
 | `rust-build` | `cargo build --workspace --bins` + `cargo nextest archive --workspace --features server` → uploads `rust-bins` + `nextest-archive` artifacts (same-run only; `rust-artifacts-cleanup` deletes them at run end) |
 | `api-rust` | 5-way matrix: download `nextest-archive` → `cargo nextest run --archive-file … --profile ci --partition count:N/5` (build happens once in `rust-build`) |
