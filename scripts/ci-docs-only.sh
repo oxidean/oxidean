@@ -15,8 +15,13 @@ while IFS= read -r f; do
   [ -z "$f" ] && continue
   saw=1
   case "$f" in
-    # Generated artifact drift-checked by rpc-sync — never docs lane.
-    docs/openapi.yaml) exit 1 ;;
+    # Validated by checks that live in gated lanes — a docs-only edit must
+    # still run them: docs/openapi.yaml → rpc-sync openapi-sync;
+    # docs/CLI-PARITY.md → rpc-sync check-cli-parity;
+    # docs/FEATURE-FLAGS.md → oxidean-core experiment_docs test (api-rust);
+    # docs/actions/compatibility.md → oxidean-api actions_compat_doc test.
+    docs/openapi.yaml|docs/CLI-PARITY.md|docs/FEATURE-FLAGS.md|\
+docs/actions/compatibility.md) exit 1 ;;
     # ox-agent materialized/functional assets — skills, schemas, workflows,
     # pipelines, lifecycle, integrations, lock + config files.
     .ox-agent/skills/*|.ox-agent/schemas/*|.ox-agent/workflows/*|\

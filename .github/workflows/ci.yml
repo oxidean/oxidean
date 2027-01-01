@@ -87,7 +87,7 @@ jobs:
             RANGE="$PUSH_BEFORE..$PUSH_AFTER"
           fi
           if [ -n "${RANGE:-}" ] \
-             && git diff --name-only "$RANGE" | ./scripts/ci-docs-only.sh; then
+             && git diff --no-renames --name-only "$RANGE" | ./scripts/ci-docs-only.sh; then
             docs_only=true
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"

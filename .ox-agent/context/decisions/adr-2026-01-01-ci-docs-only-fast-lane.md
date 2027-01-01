@@ -12,18 +12,26 @@ workflow level; `build-metrics` already gates internally.
 ## Decisions
 
 1. **New `changes` job** in `ci.yml` classifies the event diff
-   (`pull_request.base.sha..head.sha`, `push.before..after`,
-   `workflow_dispatch` → always full). Emits `docs_only=true|false`.
+   (`pull_request.base.sha...head.sha` three-dot merge-base for PRs so a
+   stale base can't smuggle main's newer commits into the classification,
+   `push.before..after` two-dot, `workflow_dispatch` → always full).
+   Emits `docs_only=true|false`.
    Unknown/zero-diff/edge cases resolve to full CI — the classifier can
    only ever over-run, never under-run.
 2. **Docs-lane allowlist** (every changed path must match):
-   `docs/**` except `docs/openapi.yaml` (generated; `rpc-sync` drift-checks
-   it), `*.md`/`*.mdx`/`*.mdc` anywhere except `.ox-agent` materialized
+   `docs/**` except files validated by gated-lane checks —
+   `docs/openapi.yaml` (rpc-sync openapi-sync), `docs/CLI-PARITY.md`
+   (rpc-sync check-cli-parity), `docs/FEATURE-FLAGS.md` (oxidean-core
+   experiment_docs test), `docs/actions/compatibility.md` (oxidean-api
+   actions_compat_doc test) — `*.md`/`*.mdx`/`*.mdc` anywhere except code
+   trees and `.ox-agent` materialized
    dirs (`skills`, `schemas`, `workflows`, `pipelines`, `lifecycle`,
    `integrations`), `.ox-agent/work/**`, `.ox-agent/context/**`,
    `LICENSE*`. `.github/**`, `scripts/**`, `crates/**`, `apps/**`,
    `packages/**`, `deploy/**`, `docker/**`, manifests, and everything else
-   force full CI.
+   force full CI. The diff runs `git diff --no-renames` so a rename's
+   source path is classified too — `crates/x.rs → docs/x.md` cannot
+   sneak a code-tree deletion into the docs lane.
 3. **Gate mechanism:** heavy lanes get
    `if: needs.changes.outputs.docs_only != 'true'` added to their `needs`.
    Skipped required checks report "skipped" → pass (rulesets treat skipped

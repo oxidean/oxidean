@@ -1,8 +1,12 @@
 # CI pipeline reference
 
 Merge gate: `.github/workflows/ci.yml` — every job is a required check
-(ruleset 22764294) plus `images.yml`'s `meta`. No path filtering: all PRs
-and main pushes run the full suite (~35–45 min wall; measured 2026-12-17).
+(ruleset 22764294) plus `images.yml`'s `meta`. A `changes` job classifies
+each event diff (`scripts/ci-docs-only.sh`): docs/records-only changes
+skip the heavy lanes (skipped required checks count as passing — see
+`docs/TESTING.md` "Docs lane" and
+`context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md`); everything
+else runs the full suite (~35–45 min wall; measured 2026-12-17).
 
 Long poles (main run 50154512919): `coverage-weighted` 27m (llvm-cov
 instrumented suite + web coverage, floor 0.70), `db-dialects` 22m (pg/mysql

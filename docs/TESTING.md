@@ -301,8 +301,11 @@ over-run: any uncertainty resolves `docs_only=false` → full CI.
 
 Docs lane = every changed path matches:
 
-- `docs/**` — **except `docs/openapi.yaml`** (generated; `rpc-sync`
-  drift-checks it, so it always forces full CI)
+- `docs/**` — **except** the files validated by gated-lane checks:
+  `docs/openapi.yaml` (rpc-sync openapi-sync), `docs/CLI-PARITY.md`
+  (rpc-sync check-cli-parity), `docs/FEATURE-FLAGS.md`
+  (`oxidean-core` experiment_docs test), `docs/actions/compatibility.md`
+  (`oxidean-api` actions_compat_doc test)
 - `*.md` / `*.mdx` / `*.mdc` anywhere — **except inside `crates/`,
   `apps/`, `packages/`, `scripts/`, `deploy/`, `docker/`, `.github/`,
   `.config/`** (e.g. `crates/oxidean-cli/skill/SKILL.md` is
