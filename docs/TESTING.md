@@ -290,8 +290,67 @@ Reports: `apps/web/coverage/{unit,integration}/` (`coverage-summary.json`, `lcov
 
 Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`name: CI`). Triggers: push to `main`, all pull requests. Concurrency cancels in-progress runs on the same ref.
 
+### Docs lane (path-aware gating)
+
+The `changes` job classifies the event diff and emits `docs_only`. When
+every changed path is documentation/records, the heavy lanes skip — a
+skipped required check reports `skipped` and counts as passing, so the
+merge gate is unaffected. The classifier
+([`scripts/ci-docs-only.sh`](../scripts/ci-docs-only.sh)) can only
+over-run: any uncertainty resolves `docs_only=false` → full CI.
+
+Docs lane = every changed path matches:
+
+- `docs/**` — **except** the files validated by gated-lane checks:
+  `docs/openapi.yaml` (rpc-sync openapi-sync), `docs/CLI-PARITY.md`
+  (rpc-sync check-cli-parity), `docs/FEATURE-FLAGS.md`
+  (`oxidean-core` experiment_docs test), `docs/actions/compatibility.md`
+  (`oxidean-api` actions_compat_doc test)
+- `*.md` / `*.mdx` / `*.mdc` anywhere — **except inside `crates/`,
+  `apps/`, `packages/`, `scripts/`, `deploy/`, `docker/`, `.github/`,
+  `.config/`** (e.g. `crates/oxidean-cli/skill/SKILL.md` is
+  `include_str!`'d into binaries)
+- `.ox-agent/` records — `work/`, `context/`, `discussions/`,
+  `state/input/`, root markdown — but **not** the materialized/functional
+  assets (`skills/`, `schemas/`, `workflows/`, `pipelines/`, `lifecycle/`,
+  `integrations/`, `assets.lock`, `config.yaml`, `framework.yaml`,
+  `policy.yaml`)
+- `LICENSE*` / `COPYING*` / `NOTICE*`
+
+Gated lanes: `rust-build` (cascades to `api-rust`, `db-dialects`,
+`vcs-server`, `e2e-stack`, `actions-e2e`, `rpc-sync`,
+`rust-artifacts-cleanup`), `web-octane`, `web-browser`, `dead-code`,
+`coverage-weighted`, `build-metrics`, and `docker-ci-images` (cascades to
+`compose-smoke`, `smoke-protocol`, `helm`).
+
+**Matrix exception:** a job skipped via `needs` never expands its matrix,
+so the required per-leg checks (`api-rust (1..5)`,
+`compose-smoke (postgres|sqlite|mysql)`) would stay `Expected` and block
+the merge forever. `api-rust` and `compose-smoke` therefore always
+expand: on docs-only their job `if` still passes
+(`needs.<parent>.result == 'success' || docs_only == 'true'`) and every
+step is gated on `docs_only != 'true'`, so each leg reports `success`
+under its real name having done nothing. Non-matrix cascade-skipped jobs
+(`db-dialects`, `e2e-stack`, `smoke-protocol`, `helm`, …) report one
+skipped check under their own name — which is a required context and
+counts as passing.
+
+Always-on: `makefile-lint`, `changes`, `ci-image`, `commit-lint` (PR
+title/body lint must run on `edited` regardless), `rust-fmt`, `compose`,
+`selfhost-example` (cross-checks env vars against `docs/CONFIGURATION.md`),
+`route-coverage`, `browser-coverage`.
+
+The lane is **PR-only**: pushes to `main` always run full CI. A
+docs-only push can cancel or supersede a pending run for code that just
+landed, and `scripts/last-green-main-commit.sh` +
+`production-deploy.yml`'s "Require CI success on SHA" trust the main
+conclusion — the merged tree must always be verified. Empty diffs also
+run full CI. Decision record:
+[`.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md`](../.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md).
+
 | Job | What it runs |
 |-----|----------------|
+| `changes` | Docs-lane classifier (`scripts/ci-docs-only.sh` over the event diff) → `docs_only` output gating the heavy lanes (see above) |
 | `commit-lint` | `versioning commit-check` on the PR commit range + PR title; `versioning check` registry completeness |
 | `rust-build` | `cargo build --workspace --bins` + `cargo nextest archive --workspace --features server` → uploads `rust-bins` + `nextest-archive` artifacts (same-run only; `rust-artifacts-cleanup` deletes them at run end) |
 | `api-rust` | 5-way matrix: download `nextest-archive` → `cargo nextest run --archive-file … --profile ci --partition count:N/5` (build happens once in `rust-build`) |
