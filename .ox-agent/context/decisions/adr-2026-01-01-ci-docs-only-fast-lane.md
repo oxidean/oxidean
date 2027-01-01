@@ -11,11 +11,14 @@ workflow level; `build-metrics` already gates internally.
 
 ## Decisions
 
-1. **New `changes` job** in `ci.yml` classifies the event diff
-   (`pull_request.base.sha...head.sha` three-dot merge-base for PRs so a
-   stale base can't smuggle main's newer commits into the classification,
-   `push.before..after` two-dot, `workflow_dispatch` → always full).
-   Emits `docs_only=true|false`.
+1. **New `changes` job** in `ci.yml` classifies the event diff —
+   **PR events only**: `pull_request.base.sha...head.sha` three-dot
+   merge-base so a stale base can't smuggle main's newer commits into
+   the classification. Pushes, `workflow_dispatch`, and branch creation
+   always run full CI: a docs-only push can cancel/supersede a pending
+   run for code that just landed, and `last-green-main-commit.sh` +
+   `production-deploy.yml` trust the main conclusion — the merged tree
+   must always be verified. Emits `docs_only=true|false`.
    Unknown/zero-diff/edge cases resolve to full CI — the classifier can
    only ever over-run, never under-run.
 2. **Docs-lane allowlist** (every changed path must match):

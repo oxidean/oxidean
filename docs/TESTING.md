@@ -340,8 +340,12 @@ title/body lint must run on `edited` regardless), `rust-fmt`, `compose`,
 `selfhost-example` (cross-checks env vars against `docs/CONFIGURATION.md`),
 `route-coverage`, `browser-coverage`.
 
-`workflow_dispatch`, branch-creation pushes, and empty diffs always run
-full CI. Decision record:
+The lane is **PR-only**: pushes to `main` always run full CI. A
+docs-only push can cancel or supersede a pending run for code that just
+landed, and `scripts/last-green-main-commit.sh` +
+`production-deploy.yml`'s "Require CI success on SHA" trust the main
+conclusion — the merged tree must always be verified. Empty diffs also
+run full CI. Decision record:
 [`.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md`](../.ox-agent/context/decisions/adr-2026-01-01-ci-docs-only-fast-lane.md).
 
 | Job | What it runs |

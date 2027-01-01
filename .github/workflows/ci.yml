@@ -51,8 +51,10 @@ jobs:
       - name: makefile lint (GNU Make parse + checkmake)
         run: make makefile-lint
 
-  # Docs-lane classifier: when every changed path is documentation/records,
-  # the heavy lanes skip (a skipped required check counts as passing). The
+  # Docs-lane classifier (pull_request events only — pushes always run full
+  # CI so main's conclusion always covers the merged tree): when every
+  # changed path is documentation/records, the heavy lanes skip (a skipped
+  # required check counts as passing). The
   # classifier can only over-run — any uncertainty resolves docs_only=false
   # → full CI. Path contract: scripts/ci-docs-only.sh +
   # docs/TESTING.md + adr-2026-01-01-ci-docs-only-fast-lane.
@@ -72,19 +74,17 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           docs_only=false
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             # Three-dot = merge-base diff: only what the PR itself changes,
             # so a stale base can't smuggle main's newer commits into the
-            # classification. Push keeps two-dot (before..after is the push).
+            # classification. Pushes always run full CI: a docs-only push
+            # can cancel/supersede a pending run for code that just landed,
+            # and last-green-main-commit.sh + production-deploy trust the
+            # main conclusion — the merged tree must always be verified.
             RANGE="$PR_BASE...$PR_HEAD"
-          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${PUSH_BEFORE:-}" ] \
-               && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            RANGE="$PUSH_BEFORE..$PUSH_AFTER"
           fi
           if [ -n "${RANGE:-}" ] \
              && git diff --no-renames --name-only "$RANGE" | ./scripts/ci-docs-only.sh; then
